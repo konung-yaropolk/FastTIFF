@@ -48,17 +48,6 @@ pub(crate) struct Src<'a, 'f> {
     pub order: ByteOrder,
 }
 
-impl<'a, 'f> Src<'a, 'f> {
-    /// A frame of a whole file in memory.
-    pub(crate) fn new(file: &'a [u8], info: &'f FrameInfo, order: ByteOrder) -> Self {
-        Src {
-            bytes: FrameBytes::whole(file),
-            info,
-            order,
-        }
-    }
-}
-
 /// A conversion from a piece's stored samples into the destinations:
 /// `(native, parts, first_plane, at, n)` converts the `n` whole pixels of
 /// `native` into elements `at..at + n` (in pixels) of every part, part `i`
@@ -397,8 +386,7 @@ pub(crate) fn refuse_4bit_for_display(frame: &FrameInfo, method: &str) -> Result
     if frame.bits_per_sample == 4 && frame.samples_per_pixel <= 1 {
         bail!(
             InvalidInput,
-            "{method} does not read 4-bit samples; read_plane_u8 and read_plane_f32 give them \
-             as they are"
+            "{method} takes no 4-bit samples; Stored and File reads give them as they are"
         );
     }
     Ok(())

@@ -769,7 +769,8 @@ fn a_short_strip_fails_before_its_predictor_runs() {
     }
     frame.strip_offsets = offsets.into();
     frame.strip_byte_counts = counts.into();
-    let src = Src::new(&file, &frame, ByteOrder::Little);
+    let whole = crate::Frame::new(&file, &frame, ByteOrder::Little);
+    let src = whole.src();
     let plan = StripPlan::of(&frame);
     let row_bytes = w as usize * 2;
     for (k, short) in [(0usize, false), (1, true), (2, false)] {

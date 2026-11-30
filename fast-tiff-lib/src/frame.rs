@@ -137,6 +137,59 @@ impl TiffStack {
     pub fn frame_count(&self) -> usize {
         self.frames.len()
     }
+
+    /// Plane 0 of every frame in `units`, all decoded at once into buffers of
+    /// their own: for a caller that needs the whole stack in memory (batch
+    /// processing, say) rather than a frame at a time as it is shown.
+    ///
+    /// Parallel across frames, with one [`DecodeScratch`] for each piece of
+    /// the work rayon splits off, whatever the
+    /// [hint](crate::set_parallel_decode) says (which governs the split
+    /// *within* a frame: for a whole stack the split across frames is the one
+    /// that scales, so leaving the hint off avoids nesting one in the other).
+    /// Serial on wasm32, which has no threads.
+    ///
+    /// It holds the whole decoded stack at once: frames x one plane's
+    /// [`plane_len`](Frame::plane_len) samples. A [`Stored`] preload is for 4-
+    /// and 8-bit stacks, the bytes being their samples (4-bit indices one per
+    /// byte): the bytes of wider samples in a `Vec<u8>` are not aligned for
+    /// their type, so reading them back would mean copying them again, and
+    /// such a stack is [`ErrorKind::InvalidInput`] here — read it in
+    /// [`File`](crate::units::File) units, or a frame at a time with
+    /// [`Frame::read`]. The first frame that fails to decode fails the call.
+    ///
+    /// [`Stored`]: crate::units::Stored
+    /// [`ErrorKind::InvalidInput`]: crate::ErrorKind::InvalidInput
+    pub fn preload<U: Units>(&self, units: U) -> Result<Vec<Vec<U::Sample>>> {
+        let one = |scratch: &mut DecodeScratch, index: usize| -> Result<Vec<U::Sample>> {
+            let frame = self.frame(index)?;
+            units.preloads(frame.info(), sealed::Private)?;
+            let mut out = Vec::new();
+            // A plane the file already holds as it is comes back borrowed, and
+            // is copied once into a buffer of its own; any other is decoded
+            // into `out`, which is that buffer.
+            let source = match frame.read(units, 0, &mut out, scratch)? {
+                (Pixels::Borrowed(px), _) => Some(px.to_vec()),
+                (Pixels::Decoded(_), _) => None,
+            };
+            Ok(source.unwrap_or(out))
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            use rayon::prelude::*;
+            (0..self.frames.len())
+                .into_par_iter()
+                .map_init(DecodeScratch::new, one)
+                .collect()
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let mut scratch = DecodeScratch::new();
+            (0..self.frames.len())
+                .map(|index| one(&mut scratch, index))
+                .collect()
+        }
+    }
 }
 
 impl<'a> Frame<'a> {

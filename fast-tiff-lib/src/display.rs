@@ -1,24 +1,26 @@
-//! The `u16` "display space" the `*_u16` readers decode into, as a value.
+//! The `u16` "display space" a [`Display`](crate::units::Display) read
+//! decodes into, as a value.
 //!
-//! [`read_plane_u16`](crate::read_plane_u16) and its siblings put every bit
-//! depth on one `0..=65535` scale, so a renderer can treat every channel
+//! A [`Display`](crate::units::Display) read puts every bit depth on one
+//! `0..=65535` scale, so a renderer can treat every channel
 //! alike. That scale is not the file's: an 8-bit 200 comes back as 51400, a
 //! signed 16-bit -1 as 32767, a float as a fraction of the range the caller
 //! asked for. Code that needs the file's value back, or the display value of a
 //! file value (a contrast window, a histogram bin edge), asks a [`DisplayMap`]
 //! rather than restating 257 or 32768 itself.
 //!
-//! The file's own units come from [`read_plane_f32`](crate::read_plane_f32)
-//! and its siblings, for every bit depth.
+//! The file's own units come from a [`File`](crate::units::File) read, for
+//! every bit depth.
 
 use crate::{FrameInfo, SampleFormat};
 
-/// How one frame's samples are mapped onto the `u16` the `*_u16` readers
-/// return.
+/// How one frame's samples are mapped onto the `u16` a
+/// [`Display`](crate::units::Display) read gives.
 ///
-/// [`DisplayMap::of`] says which map a frame gets; the readers that take a
-/// caller's buffer also return the map they applied, which is the only way to
-/// learn it for a wide frame read with an auto range.
+/// [`DisplayMap::of`] says which map a frame gets; every
+/// [`Display`](crate::units::Display) read also reports the maps it applied
+/// ([`DisplayMaps`](crate::DisplayMaps)), which is the only way to learn them
+/// for a wide frame read with an auto range.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum DisplayMap {
     /// Unsigned 16-bit: the value is the sample.
