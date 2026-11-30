@@ -1190,15 +1190,17 @@ impl TiffStack {
 /// strip's offset on.
 ///
 /// Writers do get this wrong — a zero from one that did not know the count,
-/// or no value at all, one row's bytes from one that wrote the first row's —
-/// and libtiff reads such files: for a stripped, uncompressed frame of one
-/// strip whose count is short of its rows, it ignores the count and works the
-/// length out from the image ("Bogus StripByteCounts field, ignoring and
-/// calculating from imagelength"). So does this, once, here, so that every
-/// read of the frame agrees; before, the single-strip borrow alone trusted the
-/// frame over the count, and every other reader refused the frame as short. A
-/// strip whose bytes the file does not hold is left as it is, and fails as
-/// short.
+/// or a StripByteCounts entry that holds no values, one row's bytes from one
+/// that wrote the first row's — and libtiff reads such files: for a stripped,
+/// uncompressed frame of one strip whose count is short of its rows, it
+/// ignores the count and works the length out from the image ("Bogus
+/// StripByteCounts field, ignoring and calculating from imagelength"). So
+/// does this, once, here, so that every read of the frame agrees; before, the
+/// single-strip borrow alone trusted the frame over the count, and every other
+/// reader refused the frame as short. A strip whose bytes the file does not
+/// hold is left as it is, and fails as short. An IFD with no StripByteCounts
+/// tag at all is not repaired here: the open refuses it as malformed, though
+/// libtiff estimates that one too.
 fn repair_undersold_strips(frames: &mut [FrameInfo], file_len: usize) {
     for f in frames.iter_mut() {
         if f.is_tiled()
@@ -1209,7 +1211,7 @@ fn repair_undersold_strips(frames: &mut [FrameInfo], file_len: usize) {
             continue;
         }
         let Ok(need) = f.decoded_len() else { continue };
-        // A StripByteCounts with no value counts as one of zero.
+        // A StripByteCounts entry with no values counts as one of zero.
         let count = f.strip_byte_counts.first().copied().unwrap_or(0);
         let offset = f.strip_offsets[0];
         let need = need as u64;

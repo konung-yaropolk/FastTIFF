@@ -30,11 +30,14 @@
 //! profile).
 //!
 //! A frame is decoded straight into the caller's buffer, cut into one
-//! destination per plane for [`Frame::read_into`](crate::Frame::read_into):
-//! strips decompress into it, on several cores for a big frame, and an
-//! uncompressed frame is one `memcpy` out of the mapping, since a zero-copy
-//! borrow of the mapping cannot cross into C. What a decode needs on the way
-//! (a strip's decompressed bytes, for a few reads a whole frame) is a
+//! destination per plane for [`Frame::read_into`](crate::Frame::read_into),
+//! on several cores for a big frame: strips decompress into it when their
+//! samples are already the values asked for, and otherwise into a
+//! strip-sized piece that is converted into it (8-bit widened to `u16`, CMYK
+//! made RGB, interleaved samples gathered into planes). An uncompressed frame
+//! is copied, or converted, out of the mapping once, since a zero-copy borrow
+//! of the mapping cannot cross into C. What a decode needs on the way (those
+//! pieces, and for a few reads a whole frame assembled first) is a
 //! [`DecodeScratch`] the stack keeps from call to call, one for each call in
 //! flight on it, so reading frame after frame allocates nothing frame-sized
 //! once warm. The price of writing into the caller's buffer directly is that
@@ -42,6 +45,12 @@
 //! status but `FTL_OK` its contents are unspecified. A call refused before
 //! decoding (a buffer too small, a frame the reader does not take) writes
 //! nothing.
+//!
+//! The buffer has to be aligned for its values and hold initialized memory
+//! (from `calloc`, or written once before, as a buffer reused from read to
+//! read is): the decode takes it as a Rust slice of values, which Rust's rules
+//! allow only over initialized ones. What was there before is never read. The
+//! plugin ABI asks the same of a plugin's buffer.
 
 use fast_tiff_c_api_support::{status, Errors};
 use std::cell::RefCell;
@@ -1193,8 +1202,8 @@ fn with_planes<T, R>(
 ///
 /// # Safety
 ///
-/// `s` is null or a live stack; `out` is null or points to `len` writable
-/// values.
+/// `s` is null or a live stack; `out` is null or points to `len` writable,
+/// initialized values.
 unsafe fn read_into<U: Units>(
     s: *const FtlStack,
     index: usize,
@@ -1257,6 +1266,14 @@ unsafe fn read_into<U: Units>(
                 ),
             );
         }
+        // SAFETY: `out` is not NULL and is aligned (both checked above), and
+        // the caller promises `len >= needed` writable values. A slice asks
+        // too that they be initialized, which a fresh `malloc` is not: the
+        // header asks C for initialized memory, as the plugin ABI asks a
+        // plugin, rather than the core decoding into `MaybeUninit`. Nothing
+        // here reads a value of `out` the decode did not write first, so what
+        // the buffer held cannot change what it gets (the oracle's dirty
+        // buffers check that).
         let out = std::slice::from_raw_parts_mut(out, needed);
         // Reading ZSTD without the codec comes back as the build's limit, not
         // the file's fault: the decoder says `Unavailable`, the status writing
@@ -1284,8 +1301,8 @@ unsafe fn read_into<U: Units>(
 ///
 /// # Safety
 ///
-/// `s` is null or a live stack; `out` is null or points to `len` writable
-/// bytes.
+/// `s` is null or a live stack; `out` is null or points to `len` writable,
+/// initialized bytes.
 #[no_mangle]
 pub unsafe extern "C" fn ftl_read_u8(
     s: *const FtlStack,
@@ -1317,7 +1334,7 @@ pub unsafe extern "C" fn ftl_read_u8(
 /// # Safety
 ///
 /// `s` is null or a live stack; `range` is null or points to two floats;
-/// `out` is null or points to `len` writable values.
+/// `out` is null or points to `len` writable, initialized values.
 #[no_mangle]
 pub unsafe extern "C" fn ftl_read_u16(
     s: *const FtlStack,
@@ -1358,8 +1375,8 @@ pub unsafe extern "C" fn ftl_read_u16(
 ///
 /// # Safety
 ///
-/// `s` is null or a live stack; `out` is null or points to `len` writable
-/// floats.
+/// `s` is null or a live stack; `out` is null or points to `len` writable,
+/// initialized floats.
 #[no_mangle]
 pub unsafe extern "C" fn ftl_read_f32(
     s: *const FtlStack,
@@ -1377,8 +1394,8 @@ pub unsafe extern "C" fn ftl_read_f32(
 ///
 /// # Safety
 ///
-/// `s` is null or a live stack; `out` is null or points to `len` writable
-/// bytes.
+/// `s` is null or a live stack; `out` is null or points to `len` writable,
+/// initialized bytes.
 #[no_mangle]
 pub unsafe extern "C" fn ftl_read_rgb_u8(
     s: *const FtlStack,
@@ -1394,8 +1411,8 @@ pub unsafe extern "C" fn ftl_read_rgb_u8(
 ///
 /// # Safety
 ///
-/// `s` is null or a live stack; `out` is null or points to `len` writable
-/// values.
+/// `s` is null or a live stack; `out` is null or points to `len` writable,
+/// initialized values.
 #[no_mangle]
 pub unsafe extern "C" fn ftl_read_rgb_u16(
     s: *const FtlStack,
