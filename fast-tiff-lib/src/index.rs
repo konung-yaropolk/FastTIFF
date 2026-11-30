@@ -1185,29 +1185,20 @@ impl TiffStack {
     }
 }
 
-/// Reject frames whose declared geometry or strip locations are impossible for
-/// a file of this size. Runs once at index time, on the final frame list, so
-/// the decoders can treat a `FrameInfo` as already-sane rather than re-deriving
-/// the same checks per call.
-///
-/// Deliberately *not* checked here: an exotic `bits_per_sample` (1-bit bilevel,
-/// say). Those have always opened fine and only failed at decode, and metadata
-/// readers legitimately open such files without ever decoding pixels — so
-/// rejecting them at `open` would be a regression. Their geometry is checked
-/// only if the depth is one we can actually decode.
 /// Give a lone uncompressed strip whose StripByteCounts undersells its frame
 /// the length the frame needs, when the file holds that many bytes from the
 /// strip's offset on.
 ///
 /// Writers do get this wrong — a zero from one that did not know the count,
 /// or no value at all, one row's bytes from one that wrote the first row's —
-/// and libtiff reads such files: for a stripped, uncompressed frame of one strip whose count is
-/// short of its rows, it ignores the count and works the length out from the
-/// image ("Bogus StripByteCounts field, ignoring and calculating from
-/// imagelength"). So does this, once, here, so that every read of the frame
-/// agrees; before, the single-strip borrow alone trusted the frame over the
-/// count, and every other reader refused the frame as short. A strip whose
-/// bytes the file does not hold is left as it is, and fails as short.
+/// and libtiff reads such files: for a stripped, uncompressed frame of one
+/// strip whose count is short of its rows, it ignores the count and works the
+/// length out from the image ("Bogus StripByteCounts field, ignoring and
+/// calculating from imagelength"). So does this, once, here, so that every
+/// read of the frame agrees; before, the single-strip borrow alone trusted the
+/// frame over the count, and every other reader refused the frame as short. A
+/// strip whose bytes the file does not hold is left as it is, and fails as
+/// short.
 fn repair_undersold_strips(frames: &mut [FrameInfo], file_len: usize) {
     for f in frames.iter_mut() {
         if f.is_tiled()
@@ -1234,6 +1225,16 @@ fn repair_undersold_strips(frames: &mut [FrameInfo], file_len: usize) {
     }
 }
 
+/// Reject frames whose declared geometry or strip locations are impossible for
+/// a file of this size. Runs once at index time, on the final frame list, so
+/// the decoders can treat a `FrameInfo` as already-sane rather than re-deriving
+/// the same checks per call.
+///
+/// Deliberately *not* checked here: an exotic `bits_per_sample` (1-bit bilevel,
+/// say). Those have always opened fine and only failed at decode, and metadata
+/// readers legitimately open such files without ever decoding pixels — so
+/// rejecting them at `open` would be a regression. Their geometry is checked
+/// only if the depth is one we can actually decode.
 fn validate_frames(frames: &[FrameInfo], file_len: usize) -> Result<()> {
     for (i, f) in frames.iter().enumerate() {
         if f.width == 0 || f.height == 0 {
