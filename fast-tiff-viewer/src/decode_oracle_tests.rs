@@ -725,6 +725,21 @@ impl Outcome {
     }
 }
 
+impl Outcome {
+    /// Which answers are the file's own bytes, rather than a copy.
+    fn digest_borrows(&self, h: &mut Fnv) {
+        match self {
+            Outcome::Failed => h.byte(0),
+            Outcome::Read { borrowed, .. } => {
+                h.byte(1);
+                for &b in borrowed {
+                    h.byte(b as u8);
+                }
+            }
+        }
+    }
+}
+
 /// 64-bit FNV-1a.
 struct Fnv(u64);
 
@@ -1223,9 +1238,15 @@ const DIGESTS: &[(&str, u64)] = &[
 
 /// Every case of one file: the old decode, the new one into fresh buffers,
 /// and the new one into `warm`, a set left dirty by the cases before. Returns
-/// the digest of the old answers and how many cases there were.
-fn check_file(name: &str, tiff: &TiffStack, warm: &mut (ChannelBufs, ReadScratch)) -> (u64, usize) {
+/// the digest of the old answers, the digest of which of the new answers are
+/// the file's own bytes, and how many cases there were.
+fn check_file(
+    name: &str,
+    tiff: &TiffStack,
+    warm: &mut (ChannelBufs, ReadScratch),
+) -> (u64, u64, usize) {
     let mut h = Fnv::new();
+    let mut b = Fnv::new();
     let mut cases = 0;
     for (l, jobs) in job_lists(tiff).iter().enumerate() {
         for crop in crops(tiff) {
@@ -1260,6 +1281,7 @@ fn check_file(name: &str, tiff: &TiffStack, warm: &mut (ChannelBufs, ReadScratch
                     );
                 }
             }
+            fresh.digest_borrows(&mut b);
             dirty(&mut warm.0, l * 5 + cases);
             let again = new_decode(tiff, jobs, &crop, &mut warm.0, &mut warm.1);
             assert!(
@@ -1271,7 +1293,38 @@ fn check_file(name: &str, tiff: &TiffStack, warm: &mut (ChannelBufs, ReadScratch
             cases += 1;
         }
     }
-    (h.0, cases)
+    (h.0, b.0, cases)
+}
+
+/// `name`'s entry in `table`, if it has one.
+fn stored(table: &[(&str, u64)], name: &str) -> Option<u64> {
+    table.iter().find(|(n, _)| *n == name).map(|&(_, d)| d)
+}
+
+/// What `FASTTIFF_PRINT_DIGESTS` prints: `rows` as the source of a `const`
+/// named `name`.
+fn print_table(name: &str, rows: impl Iterator<Item = (String, u64)>) {
+    let rows: Vec<String> = rows
+        .map(|(file, digest)| format!("    ({file:?}, {digest:#018x}),"))
+        .collect();
+    println!("const {name}: &[(&str, u64)] = &[\n{}\n];", rows.join("\n"));
+}
+
+/// Every stored entry of `table` was checked, not only those of the files
+/// that opened: once the old decode is gone these are the oracle, and a file
+/// that stopped opening (which `files_in` passes over) must not quietly take
+/// its answer out of the comparison.
+fn all_checked(table: &[(&str, u64)], checked: &[String], what: &str) {
+    let unchecked: Vec<&str> = table
+        .iter()
+        .map(|&(name, _)| name)
+        .filter(|name| !checked.iter().any(|n| n == name))
+        .collect();
+    assert!(
+        unchecked.is_empty(),
+        "stored {what} no file was checked against (missing, or no longer opening): \
+         {unchecked:?}"
+    );
 }
 
 #[test]
@@ -1287,7 +1340,7 @@ fn the_viewer_decode_equals_the_one_it_replaced() {
     // keeps one for every frame.
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get().min(8));
     let chunk = files.len().div_ceil(threads);
-    let results: Vec<(String, u64, usize)> = std::thread::scope(|s| {
+    let results: Vec<(String, u64, u64, usize)> = std::thread::scope(|s| {
         let handles: Vec<_> = files
             .chunks(chunk)
             .map(|part| {
@@ -1295,8 +1348,8 @@ fn the_viewer_decode_equals_the_one_it_replaced() {
                     let mut warm = (ChannelBufs::default(), ReadScratch::default());
                     part.iter()
                         .map(|(name, tiff)| {
-                            let (digest, cases) = check_file(name, tiff, &mut warm);
-                            (name.clone(), digest, cases)
+                            let (digest, borrows, cases) = check_file(name, tiff, &mut warm);
+                            (name.clone(), digest, borrows, cases)
                         })
                         .collect::<Vec<_>>()
                 })
@@ -1308,34 +1361,25 @@ fn the_viewer_decode_equals_the_one_it_replaced() {
             .collect()
     });
     if std::env::var_os("FASTTIFF_PRINT_DIGESTS").is_some() {
-        let rows: Vec<String> = results
-            .iter()
-            .map(|(name, digest, _)| format!("    ({name:?}, {digest:#018x}),"))
-            .collect();
-        println!(
-            "const DIGESTS: &[(&str, u64)] = &[\n{}\n];",
-            rows.join("\n")
+        print_table("DIGESTS", results.iter().map(|r| (r.0.clone(), r.1)));
+        print_table("BORROWS", results.iter().map(|r| (r.0.clone(), r.2)));
+    }
+    for (name, digest, borrows, _) in &results {
+        assert_eq!(
+            stored(DIGESTS, name),
+            Some(*digest),
+            "{name}: not what the old decode gave"
+        );
+        assert_eq!(
+            stored(BORROWS, name),
+            Some(*borrows),
+            "{name}: the file's own bytes are not handed over where they were"
         );
     }
-    for (name, digest, _) in &results {
-        let want = DIGESTS.iter().find(|(n, _)| n == name).map(|&(_, d)| d);
-        assert_eq!(want, Some(*digest), "{name}: not what the old decode gave");
-    }
-    // And every stored answer was checked, not only those of the files that
-    // opened: once the old decode is gone these are the oracle, and a file
-    // that stopped opening (which `files_in` passes over) must not quietly
-    // take its answer out of the comparison.
-    let unchecked: Vec<&str> = DIGESTS
-        .iter()
-        .map(|&(name, _)| name)
-        .filter(|name| !results.iter().any(|(n, _, _)| n == name))
-        .collect();
-    assert!(
-        unchecked.is_empty(),
-        "stored answers no file was checked against (missing, or no longer opening): \
-         {unchecked:?}"
-    );
-    let cases: usize = results.iter().map(|r| r.2).sum();
+    let names: Vec<String> = results.iter().map(|r| r.0.clone()).collect();
+    all_checked(DIGESTS, &names, "answers");
+    all_checked(BORROWS, &names, "borrows");
+    let cases: usize = results.iter().map(|r| r.3).sum();
     assert!(cases > 80_000, "only {cases} cases");
 }
 
@@ -1343,7 +1387,9 @@ fn the_viewer_decode_equals_the_one_it_replaced() {
 /// range and the same map, for every channel stride.
 #[test]
 fn the_contrast_scans_equal_the_ones_they_replaced() {
+    let mut results = Vec::new();
     for (name, tiff) in every_file() {
+        let mut h = Fnv::new();
         let n = tiff.frames.len();
         for step in 1..=3usize {
             for channel in 0..step.min(n) {
@@ -1358,6 +1404,7 @@ fn the_contrast_scans_equal_the_ones_they_replaced() {
                     format!("{new:?}"),
                     "{name}: channel {channel} of {step}"
                 );
+                h.bytes(format!("{new:?}").as_bytes());
                 let old = old::channel_float_minmax(&tiff, channel, step);
                 let new = crate::channels::channel_float_minmax(&tiff, channel, step);
                 assert_eq!(
@@ -1365,7 +1412,663 @@ fn the_contrast_scans_equal_the_ones_they_replaced() {
                     format!("{new:?}"),
                     "{name}: float channel {channel} of {step}"
                 );
+                h.bytes(format!("{new:?}").as_bytes());
             }
         }
+        results.push((name, h.0));
     }
+    if std::env::var_os("FASTTIFF_PRINT_DIGESTS").is_some() {
+        print_table("CONTRASTS", results.iter().cloned());
+    }
+    for (name, digest) in &results {
+        assert_eq!(
+            stored(CONTRASTS, name),
+            Some(*digest),
+            "{name}: not the contrast the old scans found"
+        );
+    }
+    let names: Vec<String> = results.iter().map(|r| r.0.clone()).collect();
+    all_checked(CONTRASTS, &names, "contrasts");
 }
+
+/// Per file, which of the new decode's answers were the file's own bytes,
+/// case by case, taken where every one the old decode borrowed was checked
+/// to be among them: see the module docs. Printed with [`DIGESTS`].
+const BORROWS: &[(&str, u64)] = &[
+    ("fixtures/ij_u16_spp1_p6_hyperstack.tif", 0x261ecce8630adfc1),
+    ("fixtures/pil_u16_spp1_p1_lzw.tif", 0xe9b5d4f2946213d4),
+    ("fixtures/pil_u8_spp1_p1_lzw.tif", 0xe27361bf4128104d),
+    ("fixtures/pil_u8_spp1_p1_pb.tif", 0xe27361bf4128104d),
+    ("fixtures/pil_u8_spp3_p1_zip.tif", 0x90b3465fe730ab89),
+    ("fixtures/pil_u8_spp4_p1_cmyk-lzw.tif", 0x10225efbdb233047),
+    (
+        "fixtures/tff_f32_spp1_p1_tiled-zip-pred3.tif",
+        0x5a14f6ddf52c9094,
+    ),
+    ("fixtures/tff_f32_spp1_p2_lzw-pred3.tif", 0xb85091f86426c5a7),
+    ("fixtures/tff_f32_spp1_p2_none-le.tif", 0x05f81b1a6eb3d641),
+    (
+        "fixtures/tff_f32_spp1_p2_zip-pred3-be.tif",
+        0xb85091f86426c5a7,
+    ),
+    ("fixtures/tff_f32_spp1_p2_zip-pred3.tif", 0xb85091f86426c5a7),
+    ("fixtures/tff_i16_spp1_p2_lzw-pred2.tif", 0xb85091f86426c5a7),
+    ("fixtures/tff_i16_spp1_p2_none-be.tif", 0x0c7b9b02c751adc8),
+    ("fixtures/tff_i16_spp1_p2_none-le.tif", 0x0c7b9b02c751adc8),
+    ("fixtures/tff_i32_spp1_p2_none-le.tif", 0x0c7b9b02c751adc8),
+    ("fixtures/tff_i8_spp1_p2_none-le.tif", 0xdb205de130976c0e),
+    ("fixtures/tff_u16_spp1_p1_tiled.tif", 0x5a14f6ddf52c9094),
+    (
+        "fixtures/tff_u16_spp1_p2_lzw-pred2-be.tif",
+        0xb85091f86426c5a7,
+    ),
+    (
+        "fixtures/tff_u16_spp1_p2_lzw-pred2-rps4.tif",
+        0xb85091f86426c5a7,
+    ),
+    ("fixtures/tff_u16_spp1_p2_lzw-rps4.tif", 0xb85091f86426c5a7),
+    ("fixtures/tff_u16_spp1_p2_none-be.tif", 0x0c7b9b02c751adc8),
+    ("fixtures/tff_u16_spp1_p2_none-le.tif", 0x261ecce8630adfc1),
+    ("fixtures/tff_u16_spp1_p2_pb-rps4.tif", 0xb85091f86426c5a7),
+    ("fixtures/tff_u16_spp1_p2_zip-pred2.tif", 0xb85091f86426c5a7),
+    ("fixtures/tff_u16_spp1_p2_zip-rps4.tif", 0xb85091f86426c5a7),
+    ("fixtures/tff_u16_spp3_p2_zip-pred2.tif", 0x17c14e49e0fe29ab),
+    (
+        "fixtures/tff_u16_spp4_p1_cmyk-zip-pred2.tif",
+        0xadf27dd4a82baf67,
+    ),
+    ("fixtures/tff_u16_spp4_p1_cmyk.tif", 0xadf27dd4a82baf67),
+    ("fixtures/tff_u32_spp1_p2_none-le.tif", 0x0c7b9b02c751adc8),
+    ("fixtures/tff_u32_spp1_p2_zip-pred2.tif", 0xb85091f86426c5a7),
+    ("fixtures/tff_u8_spp1_p2_none-le.tif", 0xdb205de130976c0e),
+    ("fixtures/tff_u8_spp1_p2_zip-pred2.tif", 0x91791d1646067db1),
+    (
+        "fixtures/tff_u8_spp3_p1_tiled-lzw-pred2.tif",
+        0xdd36cdd96ee0b259,
+    ),
+    ("fixtures/tff_u8_spp3_p2_lzw-pred2.tif", 0xd4cbbce8341c8ad9),
+    ("fixtures/tff_u8_spp3_p2_none.tif", 0xd4cbbce8341c8ad9),
+    ("fixtures/tff_u8_spp4_p1_cmyk-lzw.tif", 0x10225efbdb233047),
+    ("fixtures/tff_u8_spp4_p1_cmyk.tif", 0x10225efbdb233047),
+    (
+        "fixtures/tff_u8_spp4_p2_cmyk-planar.tif",
+        0x588e2f0a13cc52fd,
+    ),
+    ("fixtures/tld_u16_spp1_p1_grid-lzw.tif", 0x5a14f6ddf52c9094),
+    ("fixtures/tld_u16_spp1_p1_grid.tif", 0x5a14f6ddf52c9094),
+    (
+        "fixtures/tld_u8_spp3_p1_grid-planar.tif",
+        0xdd36cdd96ee0b259,
+    ),
+    ("fixtures/tld_u8_spp3_p1_grid-pred2.tif", 0xdd36cdd96ee0b259),
+    (
+        "fuzz-regressions/overflow-crop-rows-height-u32max.tif",
+        0xff0377e1732b483f,
+    ),
+    (
+        "fuzz-regressions/overflow-strip-band-h4g-rps2g.tif",
+        0xff0377e1732b483f,
+    ),
+    (
+        "fuzz-regressions/overflow-tiled-crop-h4g-tile2g.tif",
+        0xff0377e1732b483f,
+    ),
+    (
+        "fuzz-regressions/overflow-w2g-h2g-spp4.tif",
+        0xaeaa33db06881a27,
+    ),
+    ("fuzz-regressions/slow-tall-tile.tif", 0xfcb78a8038457959),
+    ("fuzz-regressions/slow-tile-grid.tif", 0x9d983d98a33e25bf),
+    ("seeds/bigtiff.tif", 0x1237f3933194106b),
+    ("seeds/cmyk16_lzw.tif", 0xadf27dd4a82baf67),
+    ("seeds/cmyk_chunky.tif", 0x10225efbdb233047),
+    ("seeds/cmyk_planar.tif", 0x10225efbdb233047),
+    ("seeds/float32.tif", 0xcb691aefae0220e8),
+    ("seeds/float32_zlib_pred.tif", 0xe9b5d4f2946213d4),
+    ("seeds/gray16.tif", 0x1237f3933194106b),
+    ("seeds/gray16_be.tif", 0x1d34bcd561cf1ad0),
+    ("seeds/gray16_lzw.tif", 0xe9b5d4f2946213d4),
+    ("seeds/gray16_packbits.tif", 0xe9b5d4f2946213d4),
+    ("seeds/gray16_strips.tif", 0x48130db566304e47),
+    ("seeds/gray16_zlib.tif", 0xe9b5d4f2946213d4),
+    ("seeds/gray16_zlib_pred.tif", 0xe9b5d4f2946213d4),
+    ("seeds/gray8.tif", 0x2569114b3ca634ec),
+    ("seeds/imagej_hyperstack.tif", 0x261ecce8630adfc1),
+    ("seeds/imagej_lut.tif", 0x1237f3933194106b),
+    ("seeds/ome.tif", 0x261ecce8630adfc1),
+    ("seeds/palette4.tif", 0xcd2ea2bdba00c9e4),
+    ("seeds/palette8.tif", 0x2569114b3ca634ec),
+    ("seeds/regression-oom-huge-width.tif", 0xff0377e1732b483f),
+    ("seeds/rgb_chunky.tif", 0x90b3465fe730ab89),
+    ("seeds/rgb_planar.tif", 0x9233bb87d86c2400),
+    ("seeds/stack3.tif", 0x78d694c1be251781),
+    ("seeds/tiled16.tif", 0x5a14f6ddf52c9094),
+    ("seeds/tiled16_lzw.tif", 0x5a14f6ddf52c9094),
+    ("seeds/tiled_planar.tif", 0xdd36cdd96ee0b259),
+    ("seeds/tiled_rgb_pred.tif", 0xdd36cdd96ee0b259),
+    ("synthetic/U8 spp1 None rps10", 0xdb205de130976c0e),
+    ("synthetic/U8 spp1 None rps3", 0x7c26cb38639507be),
+    ("synthetic/U8 spp1 Lzw rps10", 0x91791d1646067db1),
+    ("synthetic/U8 spp1 Lzw rps3", 0x91791d1646067db1),
+    ("synthetic/U8 spp1 Lzw+pred rps10", 0x91791d1646067db1),
+    ("synthetic/U8 spp1 Lzw+pred rps3", 0x91791d1646067db1),
+    ("synthetic/U8 spp2 None rps10", 0x086c3cb6336be699),
+    ("synthetic/U8 spp2 None rps3", 0x086c3cb6336be699),
+    ("synthetic/U8 spp2 Lzw rps10", 0x086c3cb6336be699),
+    ("synthetic/U8 spp2 Lzw rps3", 0x086c3cb6336be699),
+    ("synthetic/U8 spp2 Lzw+pred rps10", 0x086c3cb6336be699),
+    ("synthetic/U8 spp2 Lzw+pred rps3", 0x086c3cb6336be699),
+    ("synthetic/U8 spp3 None rps10", 0xd4cbbce8341c8ad9),
+    ("synthetic/U8 spp3 None rps3", 0xd4cbbce8341c8ad9),
+    ("synthetic/U8 spp3 Lzw rps10", 0xd4cbbce8341c8ad9),
+    ("synthetic/U8 spp3 Lzw rps3", 0xd4cbbce8341c8ad9),
+    ("synthetic/U8 spp3 Lzw+pred rps10", 0xd4cbbce8341c8ad9),
+    ("synthetic/U8 spp3 Lzw+pred rps3", 0xd4cbbce8341c8ad9),
+    ("synthetic/U8 spp3 planar None rps10", 0xf11d5db889f6195e),
+    ("synthetic/U8 spp3 planar None rps3", 0x782af3345538804e),
+    ("synthetic/U8 spp3 planar Lzw rps10", 0xd4cbbce8341c8ad9),
+    ("synthetic/U8 spp3 planar Lzw rps3", 0xd4cbbce8341c8ad9),
+    (
+        "synthetic/U8 spp3 planar Lzw+pred rps10",
+        0xd4cbbce8341c8ad9,
+    ),
+    ("synthetic/U8 spp3 planar Lzw+pred rps3", 0xd4cbbce8341c8ad9),
+    ("synthetic/U8 spp4 planar None rps10", 0xd1982f9c7753b39e),
+    ("synthetic/U8 spp4 planar None rps3", 0x95eececdd72e9a4e),
+    ("synthetic/U8 spp4 planar Lzw rps10", 0x864643fa98cb8cb1),
+    ("synthetic/U8 spp4 planar Lzw rps3", 0x864643fa98cb8cb1),
+    (
+        "synthetic/U8 spp4 planar Lzw+pred rps10",
+        0x864643fa98cb8cb1,
+    ),
+    ("synthetic/U8 spp4 planar Lzw+pred rps3", 0x864643fa98cb8cb1),
+    ("synthetic/U16 spp1 None rps10", 0x261ecce8630adfc1),
+    ("synthetic/U16 spp1 None rps3", 0x681247118f943209),
+    ("synthetic/U16 spp1 Lzw rps10", 0xb85091f86426c5a7),
+    ("synthetic/U16 spp1 Lzw rps3", 0xb85091f86426c5a7),
+    ("synthetic/U16 spp1 Lzw+pred rps10", 0xb85091f86426c5a7),
+    ("synthetic/U16 spp1 Lzw+pred rps3", 0xb85091f86426c5a7),
+    ("synthetic/U16 spp2 None rps10", 0x0f0c95bd5f7eb37d),
+    ("synthetic/U16 spp2 None rps3", 0x0f0c95bd5f7eb37d),
+    ("synthetic/U16 spp2 Lzw rps10", 0x0f0c95bd5f7eb37d),
+    ("synthetic/U16 spp2 Lzw rps3", 0x0f0c95bd5f7eb37d),
+    ("synthetic/U16 spp2 Lzw+pred rps10", 0x0f0c95bd5f7eb37d),
+    ("synthetic/U16 spp2 Lzw+pred rps3", 0x0f0c95bd5f7eb37d),
+    ("synthetic/U16 spp3 None rps10", 0x17c14e49e0fe29ab),
+    ("synthetic/U16 spp3 None rps3", 0x17c14e49e0fe29ab),
+    ("synthetic/U16 spp3 Lzw rps10", 0x17c14e49e0fe29ab),
+    ("synthetic/U16 spp3 Lzw rps3", 0x17c14e49e0fe29ab),
+    ("synthetic/U16 spp3 Lzw+pred rps10", 0x17c14e49e0fe29ab),
+    ("synthetic/U16 spp3 Lzw+pred rps3", 0x17c14e49e0fe29ab),
+    ("synthetic/U16 spp3 planar None rps10", 0xca740a6e45409a99),
+    ("synthetic/U16 spp3 planar None rps3", 0xc94fd2223f3f13e1),
+    ("synthetic/U16 spp3 planar Lzw rps10", 0x17c14e49e0fe29ab),
+    ("synthetic/U16 spp3 planar Lzw rps3", 0x17c14e49e0fe29ab),
+    (
+        "synthetic/U16 spp3 planar Lzw+pred rps10",
+        0x17c14e49e0fe29ab,
+    ),
+    (
+        "synthetic/U16 spp3 planar Lzw+pred rps3",
+        0x17c14e49e0fe29ab,
+    ),
+    ("synthetic/U16 spp4 planar None rps10", 0xecee12d0d0d05dc1),
+    ("synthetic/U16 spp4 planar None rps3", 0x5bf1a996a6ba5aa9),
+    ("synthetic/U16 spp4 planar Lzw rps10", 0x162d90171ba59ce9),
+    ("synthetic/U16 spp4 planar Lzw rps3", 0x162d90171ba59ce9),
+    (
+        "synthetic/U16 spp4 planar Lzw+pred rps10",
+        0x162d90171ba59ce9,
+    ),
+    (
+        "synthetic/U16 spp4 planar Lzw+pred rps3",
+        0x162d90171ba59ce9,
+    ),
+    ("synthetic/I16 spp1 None rps10", 0x0c7b9b02c751adc8),
+    ("synthetic/I16 spp1 None rps3", 0x9c1c2536d3f919c8),
+    ("synthetic/I16 spp1 Lzw rps10", 0xb85091f86426c5a7),
+    ("synthetic/I16 spp1 Lzw rps3", 0xb85091f86426c5a7),
+    ("synthetic/I16 spp1 Lzw+pred rps10", 0xb85091f86426c5a7),
+    ("synthetic/I16 spp1 Lzw+pred rps3", 0xb85091f86426c5a7),
+    ("synthetic/I16 spp2 None rps10", 0x0f0c95bd5f7eb37d),
+    ("synthetic/I16 spp2 None rps3", 0x0f0c95bd5f7eb37d),
+    ("synthetic/I16 spp2 Lzw rps10", 0x0f0c95bd5f7eb37d),
+    ("synthetic/I16 spp2 Lzw rps3", 0x0f0c95bd5f7eb37d),
+    ("synthetic/I16 spp2 Lzw+pred rps10", 0x0f0c95bd5f7eb37d),
+    ("synthetic/I16 spp2 Lzw+pred rps3", 0x0f0c95bd5f7eb37d),
+    ("synthetic/I16 spp3 None rps10", 0x17c14e49e0fe29ab),
+    ("synthetic/I16 spp3 None rps3", 0x17c14e49e0fe29ab),
+    ("synthetic/I16 spp3 Lzw rps10", 0x17c14e49e0fe29ab),
+    ("synthetic/I16 spp3 Lzw rps3", 0x17c14e49e0fe29ab),
+    ("synthetic/I16 spp3 Lzw+pred rps10", 0x17c14e49e0fe29ab),
+    ("synthetic/I16 spp3 Lzw+pred rps3", 0x17c14e49e0fe29ab),
+    ("synthetic/I16 spp3 planar None rps10", 0x0bca399626f94a94),
+    ("synthetic/I16 spp3 planar None rps3", 0xfc1955e068154d04),
+    ("synthetic/I16 spp3 planar Lzw rps10", 0x17c14e49e0fe29ab),
+    ("synthetic/I16 spp3 planar Lzw rps3", 0x17c14e49e0fe29ab),
+    (
+        "synthetic/I16 spp3 planar Lzw+pred rps10",
+        0x17c14e49e0fe29ab,
+    ),
+    (
+        "synthetic/I16 spp3 planar Lzw+pred rps3",
+        0x17c14e49e0fe29ab,
+    ),
+    ("synthetic/I16 spp4 planar None rps10", 0x0af57719950efd9e),
+    ("synthetic/I16 spp4 planar None rps3", 0x40ad2444a4b1dd8e),
+    ("synthetic/I16 spp4 planar Lzw rps10", 0x162d90171ba59ce9),
+    ("synthetic/I16 spp4 planar Lzw rps3", 0x162d90171ba59ce9),
+    (
+        "synthetic/I16 spp4 planar Lzw+pred rps10",
+        0x162d90171ba59ce9,
+    ),
+    (
+        "synthetic/I16 spp4 planar Lzw+pred rps3",
+        0x162d90171ba59ce9,
+    ),
+    ("synthetic/U32 spp1 None rps10", 0x0c7b9b02c751adc8),
+    ("synthetic/U32 spp1 None rps3", 0x9c1c2536d3f919c8),
+    ("synthetic/U32 spp1 Lzw rps10", 0xb85091f86426c5a7),
+    ("synthetic/U32 spp1 Lzw rps3", 0xb85091f86426c5a7),
+    ("synthetic/U32 spp1 Lzw+pred rps10", 0xb85091f86426c5a7),
+    ("synthetic/U32 spp1 Lzw+pred rps3", 0xb85091f86426c5a7),
+    ("synthetic/U32 spp2 None rps10", 0x0f0c95bd5f7eb37d),
+    ("synthetic/U32 spp2 None rps3", 0x0f0c95bd5f7eb37d),
+    ("synthetic/U32 spp2 Lzw rps10", 0x0f0c95bd5f7eb37d),
+    ("synthetic/U32 spp2 Lzw rps3", 0x0f0c95bd5f7eb37d),
+    ("synthetic/U32 spp2 Lzw+pred rps10", 0x0f0c95bd5f7eb37d),
+    ("synthetic/U32 spp2 Lzw+pred rps3", 0x0f0c95bd5f7eb37d),
+    ("synthetic/U32 spp3 None rps10", 0x17c14e49e0fe29ab),
+    ("synthetic/U32 spp3 None rps3", 0x17c14e49e0fe29ab),
+    ("synthetic/U32 spp3 Lzw rps10", 0x17c14e49e0fe29ab),
+    ("synthetic/U32 spp3 Lzw rps3", 0x17c14e49e0fe29ab),
+    ("synthetic/U32 spp3 Lzw+pred rps10", 0x17c14e49e0fe29ab),
+    ("synthetic/U32 spp3 Lzw+pred rps3", 0x17c14e49e0fe29ab),
+    ("synthetic/U32 spp3 planar None rps10", 0x0bca399626f94a94),
+    ("synthetic/U32 spp3 planar None rps3", 0xfc1955e068154d04),
+    ("synthetic/U32 spp3 planar Lzw rps10", 0x17c14e49e0fe29ab),
+    ("synthetic/U32 spp3 planar Lzw rps3", 0x17c14e49e0fe29ab),
+    (
+        "synthetic/U32 spp3 planar Lzw+pred rps10",
+        0x17c14e49e0fe29ab,
+    ),
+    (
+        "synthetic/U32 spp3 planar Lzw+pred rps3",
+        0x17c14e49e0fe29ab,
+    ),
+    ("synthetic/U32 spp4 planar None rps10", 0x0af57719950efd9e),
+    ("synthetic/U32 spp4 planar None rps3", 0x40ad2444a4b1dd8e),
+    ("synthetic/U32 spp4 planar Lzw rps10", 0x162d90171ba59ce9),
+    ("synthetic/U32 spp4 planar Lzw rps3", 0x162d90171ba59ce9),
+    (
+        "synthetic/U32 spp4 planar Lzw+pred rps10",
+        0x162d90171ba59ce9,
+    ),
+    (
+        "synthetic/U32 spp4 planar Lzw+pred rps3",
+        0x162d90171ba59ce9,
+    ),
+    ("synthetic/F32 spp1 None rps10", 0x05f81b1a6eb3d641),
+    ("synthetic/F32 spp1 None rps3", 0xfd7d39c6fc59a6f9),
+    ("synthetic/F32 spp1 Lzw rps10", 0xb85091f86426c5a7),
+    ("synthetic/F32 spp1 Lzw rps3", 0xb85091f86426c5a7),
+    ("synthetic/F32 spp1 Lzw+pred rps10", 0xb85091f86426c5a7),
+    ("synthetic/F32 spp1 Lzw+pred rps3", 0xb85091f86426c5a7),
+    ("synthetic/F32 spp2 None rps10", 0x0f0c95bd5f7eb37d),
+    ("synthetic/F32 spp2 None rps3", 0x0f0c95bd5f7eb37d),
+    ("synthetic/F32 spp2 Lzw rps10", 0x0f0c95bd5f7eb37d),
+    ("synthetic/F32 spp2 Lzw rps3", 0x0f0c95bd5f7eb37d),
+    ("synthetic/F32 spp2 Lzw+pred rps10", 0x0f0c95bd5f7eb37d),
+    ("synthetic/F32 spp2 Lzw+pred rps3", 0x0f0c95bd5f7eb37d),
+    ("synthetic/F32 spp3 None rps10", 0x17c14e49e0fe29ab),
+    ("synthetic/F32 spp3 None rps3", 0x17c14e49e0fe29ab),
+    ("synthetic/F32 spp3 Lzw rps10", 0x17c14e49e0fe29ab),
+    ("synthetic/F32 spp3 Lzw rps3", 0x17c14e49e0fe29ab),
+    ("synthetic/F32 spp3 Lzw+pred rps10", 0x17c14e49e0fe29ab),
+    ("synthetic/F32 spp3 Lzw+pred rps3", 0x17c14e49e0fe29ab),
+    ("synthetic/F32 spp3 planar None rps10", 0x497afa869bd9225d),
+    ("synthetic/F32 spp3 planar None rps3", 0x0574fa71409dfae5),
+    ("synthetic/F32 spp3 planar Lzw rps10", 0x17c14e49e0fe29ab),
+    ("synthetic/F32 spp3 planar Lzw rps3", 0x17c14e49e0fe29ab),
+    (
+        "synthetic/F32 spp3 planar Lzw+pred rps10",
+        0x17c14e49e0fe29ab,
+    ),
+    (
+        "synthetic/F32 spp3 planar Lzw+pred rps3",
+        0x17c14e49e0fe29ab,
+    ),
+    ("synthetic/F32 spp4 planar None rps10", 0x9d0f719e8168a5a7),
+    ("synthetic/F32 spp4 planar None rps3", 0x9af3be337642fb2f),
+    ("synthetic/F32 spp4 planar Lzw rps10", 0x162d90171ba59ce9),
+    ("synthetic/F32 spp4 planar Lzw rps3", 0x162d90171ba59ce9),
+    (
+        "synthetic/F32 spp4 planar Lzw+pred rps10",
+        0x162d90171ba59ce9,
+    ),
+    (
+        "synthetic/F32 spp4 planar Lzw+pred rps3",
+        0x162d90171ba59ce9,
+    ),
+];
+
+/// Per file, what the auto-contrast scans found for every channel stride,
+/// taken where they were checked against the old scans. Printed with
+/// [`DIGESTS`].
+const CONTRASTS: &[(&str, u64)] = &[
+    ("fixtures/ij_u16_spp1_p6_hyperstack.tif", 0x478959ca932d30a5),
+    ("fixtures/pil_u16_spp1_p1_lzw.tif", 0x1594fad510fc5c14),
+    ("fixtures/pil_u8_spp1_p1_lzw.tif", 0x2e4eed762ddfec89),
+    ("fixtures/pil_u8_spp1_p1_pb.tif", 0x2e4eed762ddfec89),
+    ("fixtures/pil_u8_spp3_p1_zip.tif", 0x2d769dde13649068),
+    ("fixtures/pil_u8_spp4_p1_cmyk-lzw.tif", 0xea0af86ffb32de71),
+    (
+        "fixtures/tff_f32_spp1_p1_tiled-zip-pred3.tif",
+        0xff2f25d83542d166,
+    ),
+    ("fixtures/tff_f32_spp1_p2_lzw-pred3.tif", 0x76529c1ec2874248),
+    ("fixtures/tff_f32_spp1_p2_none-le.tif", 0x76529c1ec2874248),
+    (
+        "fixtures/tff_f32_spp1_p2_zip-pred3-be.tif",
+        0x76529c1ec2874248,
+    ),
+    ("fixtures/tff_f32_spp1_p2_zip-pred3.tif", 0x76529c1ec2874248),
+    ("fixtures/tff_i16_spp1_p2_lzw-pred2.tif", 0x63652789b733ca9a),
+    ("fixtures/tff_i16_spp1_p2_none-be.tif", 0x63652789b733ca9a),
+    ("fixtures/tff_i16_spp1_p2_none-le.tif", 0x63652789b733ca9a),
+    ("fixtures/tff_i32_spp1_p2_none-le.tif", 0x2a428080ac607cb7),
+    ("fixtures/tff_i8_spp1_p2_none-le.tif", 0xf5945640622fcc37),
+    ("fixtures/tff_u16_spp1_p1_tiled.tif", 0x1594fad510fc5c14),
+    (
+        "fixtures/tff_u16_spp1_p2_lzw-pred2-be.tif",
+        0xb1a4a595c7bae2f2,
+    ),
+    (
+        "fixtures/tff_u16_spp1_p2_lzw-pred2-rps4.tif",
+        0xb1a4a595c7bae2f2,
+    ),
+    ("fixtures/tff_u16_spp1_p2_lzw-rps4.tif", 0xb1a4a595c7bae2f2),
+    ("fixtures/tff_u16_spp1_p2_none-be.tif", 0xb1a4a595c7bae2f2),
+    ("fixtures/tff_u16_spp1_p2_none-le.tif", 0xb1a4a595c7bae2f2),
+    ("fixtures/tff_u16_spp1_p2_pb-rps4.tif", 0xb1a4a595c7bae2f2),
+    ("fixtures/tff_u16_spp1_p2_zip-pred2.tif", 0xb1a4a595c7bae2f2),
+    ("fixtures/tff_u16_spp1_p2_zip-rps4.tif", 0xb1a4a595c7bae2f2),
+    ("fixtures/tff_u16_spp3_p2_zip-pred2.tif", 0xc6eb6d071ffa139c),
+    (
+        "fixtures/tff_u16_spp4_p1_cmyk-zip-pred2.tif",
+        0x1699a9270f9982b7,
+    ),
+    ("fixtures/tff_u16_spp4_p1_cmyk.tif", 0x1699a9270f9982b7),
+    ("fixtures/tff_u32_spp1_p2_none-le.tif", 0x64da99c103ba7df7),
+    ("fixtures/tff_u32_spp1_p2_zip-pred2.tif", 0x64da99c103ba7df7),
+    ("fixtures/tff_u8_spp1_p2_none-le.tif", 0x1431af24b26baf29),
+    ("fixtures/tff_u8_spp1_p2_zip-pred2.tif", 0x1431af24b26baf29),
+    (
+        "fixtures/tff_u8_spp3_p1_tiled-lzw-pred2.tif",
+        0x2d769dde13649068,
+    ),
+    ("fixtures/tff_u8_spp3_p2_lzw-pred2.tif", 0xf66ffafed721f4de),
+    ("fixtures/tff_u8_spp3_p2_none.tif", 0xf66ffafed721f4de),
+    ("fixtures/tff_u8_spp4_p1_cmyk-lzw.tif", 0xea0af86ffb32de71),
+    ("fixtures/tff_u8_spp4_p1_cmyk.tif", 0xea0af86ffb32de71),
+    (
+        "fixtures/tff_u8_spp4_p2_cmyk-planar.tif",
+        0x1431af24b26baf29,
+    ),
+    ("fixtures/tld_u16_spp1_p1_grid-lzw.tif", 0xbb2ea0f83b90d68c),
+    ("fixtures/tld_u16_spp1_p1_grid.tif", 0xbb2ea0f83b90d68c),
+    (
+        "fixtures/tld_u8_spp3_p1_grid-planar.tif",
+        0x2d769dde13649068,
+    ),
+    ("fixtures/tld_u8_spp3_p1_grid-pred2.tif", 0x2d769dde13649068),
+    (
+        "fuzz-regressions/overflow-crop-rows-height-u32max.tif",
+        0x2cdd6f10297936ad,
+    ),
+    (
+        "fuzz-regressions/overflow-strip-band-h4g-rps2g.tif",
+        0x2cdd6f10297936ad,
+    ),
+    (
+        "fuzz-regressions/overflow-tiled-crop-h4g-tile2g.tif",
+        0x2cdd6f10297936ad,
+    ),
+    (
+        "fuzz-regressions/overflow-w2g-h2g-spp4.tif",
+        0x2cdd6f10297936ad,
+    ),
+    ("fuzz-regressions/slow-tall-tile.tif", 0x2cdd6f10297936ad),
+    ("fuzz-regressions/slow-tile-grid.tif", 0x2cdd6f10297936ad),
+    ("seeds/bigtiff.tif", 0xdd7b87f974442867),
+    ("seeds/cmyk16_lzw.tif", 0x8407edd114f3e916),
+    ("seeds/cmyk_chunky.tif", 0x71dbdf4ae8495452),
+    ("seeds/cmyk_planar.tif", 0xffb9b121553c8ad9),
+    ("seeds/float32.tif", 0x2ccc639d86f6a9c2),
+    ("seeds/float32_zlib_pred.tif", 0x2ccc639d86f6a9c2),
+    ("seeds/gray16.tif", 0xdd7b87f974442867),
+    ("seeds/gray16_be.tif", 0xdd7b87f974442867),
+    ("seeds/gray16_lzw.tif", 0xdd7b87f974442867),
+    ("seeds/gray16_packbits.tif", 0xdd7b87f974442867),
+    ("seeds/gray16_strips.tif", 0xdd7b87f974442867),
+    ("seeds/gray16_zlib.tif", 0xdd7b87f974442867),
+    ("seeds/gray16_zlib_pred.tif", 0xdd7b87f974442867),
+    ("seeds/gray8.tif", 0x95ef8453412fc7d8),
+    ("seeds/imagej_hyperstack.tif", 0x6c2918ae29bb1df8),
+    ("seeds/imagej_lut.tif", 0xdd7b87f974442867),
+    ("seeds/ome.tif", 0x6c2918ae29bb1df8),
+    ("seeds/palette4.tif", 0x2cdd6f10297936ad),
+    ("seeds/palette8.tif", 0x95ef8453412fc7d8),
+    ("seeds/regression-oom-huge-width.tif", 0x2cdd6f10297936ad),
+    ("seeds/rgb_chunky.tif", 0x0f7c3aeb5216981d),
+    ("seeds/rgb_planar.tif", 0x0f7c3aeb5216981d),
+    ("seeds/stack3.tif", 0xe77ef193122e7ded),
+    ("seeds/tiled16.tif", 0x27fc19ef7a1fbc6d),
+    ("seeds/tiled16_lzw.tif", 0x27fc19ef7a1fbc6d),
+    ("seeds/tiled_planar.tif", 0x2d769dde13649068),
+    ("seeds/tiled_rgb_pred.tif", 0x2d769dde13649068),
+    ("synthetic/U8 spp1 None rps10", 0xc56776cbce7fc072),
+    ("synthetic/U8 spp1 None rps3", 0xc56776cbce7fc072),
+    ("synthetic/U8 spp1 Lzw rps10", 0xc56776cbce7fc072),
+    ("synthetic/U8 spp1 Lzw rps3", 0xc56776cbce7fc072),
+    ("synthetic/U8 spp1 Lzw+pred rps10", 0xc56776cbce7fc072),
+    ("synthetic/U8 spp1 Lzw+pred rps3", 0xc56776cbce7fc072),
+    ("synthetic/U8 spp2 None rps10", 0x98a73cc245eb5f6d),
+    ("synthetic/U8 spp2 None rps3", 0x98a73cc245eb5f6d),
+    ("synthetic/U8 spp2 Lzw rps10", 0x98a73cc245eb5f6d),
+    ("synthetic/U8 spp2 Lzw rps3", 0x98a73cc245eb5f6d),
+    ("synthetic/U8 spp2 Lzw+pred rps10", 0x98a73cc245eb5f6d),
+    ("synthetic/U8 spp2 Lzw+pred rps3", 0x98a73cc245eb5f6d),
+    ("synthetic/U8 spp3 None rps10", 0x98a73cc245eb5f6d),
+    ("synthetic/U8 spp3 None rps3", 0x98a73cc245eb5f6d),
+    ("synthetic/U8 spp3 Lzw rps10", 0x98a73cc245eb5f6d),
+    ("synthetic/U8 spp3 Lzw rps3", 0x98a73cc245eb5f6d),
+    ("synthetic/U8 spp3 Lzw+pred rps10", 0x98a73cc245eb5f6d),
+    ("synthetic/U8 spp3 Lzw+pred rps3", 0x98a73cc245eb5f6d),
+    ("synthetic/U8 spp3 planar None rps10", 0xc56776cbce7fc072),
+    ("synthetic/U8 spp3 planar None rps3", 0xc56776cbce7fc072),
+    ("synthetic/U8 spp3 planar Lzw rps10", 0xc56776cbce7fc072),
+    ("synthetic/U8 spp3 planar Lzw rps3", 0xc56776cbce7fc072),
+    (
+        "synthetic/U8 spp3 planar Lzw+pred rps10",
+        0xc56776cbce7fc072,
+    ),
+    ("synthetic/U8 spp3 planar Lzw+pred rps3", 0xc56776cbce7fc072),
+    ("synthetic/U8 spp4 planar None rps10", 0xc56776cbce7fc072),
+    ("synthetic/U8 spp4 planar None rps3", 0xc56776cbce7fc072),
+    ("synthetic/U8 spp4 planar Lzw rps10", 0xc56776cbce7fc072),
+    ("synthetic/U8 spp4 planar Lzw rps3", 0xc56776cbce7fc072),
+    (
+        "synthetic/U8 spp4 planar Lzw+pred rps10",
+        0xc56776cbce7fc072,
+    ),
+    ("synthetic/U8 spp4 planar Lzw+pred rps3", 0xc56776cbce7fc072),
+    ("synthetic/U16 spp1 None rps10", 0x40d4c84625abccf0),
+    ("synthetic/U16 spp1 None rps3", 0x40d4c84625abccf0),
+    ("synthetic/U16 spp1 Lzw rps10", 0x40d4c84625abccf0),
+    ("synthetic/U16 spp1 Lzw rps3", 0x40d4c84625abccf0),
+    ("synthetic/U16 spp1 Lzw+pred rps10", 0x40d4c84625abccf0),
+    ("synthetic/U16 spp1 Lzw+pred rps3", 0x40d4c84625abccf0),
+    ("synthetic/U16 spp2 None rps10", 0x6880bcaf0be1a3c9),
+    ("synthetic/U16 spp2 None rps3", 0x6880bcaf0be1a3c9),
+    ("synthetic/U16 spp2 Lzw rps10", 0x6880bcaf0be1a3c9),
+    ("synthetic/U16 spp2 Lzw rps3", 0x6880bcaf0be1a3c9),
+    ("synthetic/U16 spp2 Lzw+pred rps10", 0x6880bcaf0be1a3c9),
+    ("synthetic/U16 spp2 Lzw+pred rps3", 0x6880bcaf0be1a3c9),
+    ("synthetic/U16 spp3 None rps10", 0xd38403328f099d2d),
+    ("synthetic/U16 spp3 None rps3", 0xd38403328f099d2d),
+    ("synthetic/U16 spp3 Lzw rps10", 0xd38403328f099d2d),
+    ("synthetic/U16 spp3 Lzw rps3", 0xd38403328f099d2d),
+    ("synthetic/U16 spp3 Lzw+pred rps10", 0xd38403328f099d2d),
+    ("synthetic/U16 spp3 Lzw+pred rps3", 0xd38403328f099d2d),
+    ("synthetic/U16 spp3 planar None rps10", 0x40d4c84625abccf0),
+    ("synthetic/U16 spp3 planar None rps3", 0x40d4c84625abccf0),
+    ("synthetic/U16 spp3 planar Lzw rps10", 0x40d4c84625abccf0),
+    ("synthetic/U16 spp3 planar Lzw rps3", 0x40d4c84625abccf0),
+    (
+        "synthetic/U16 spp3 planar Lzw+pred rps10",
+        0x40d4c84625abccf0,
+    ),
+    (
+        "synthetic/U16 spp3 planar Lzw+pred rps3",
+        0x40d4c84625abccf0,
+    ),
+    ("synthetic/U16 spp4 planar None rps10", 0x40d4c84625abccf0),
+    ("synthetic/U16 spp4 planar None rps3", 0x40d4c84625abccf0),
+    ("synthetic/U16 spp4 planar Lzw rps10", 0x40d4c84625abccf0),
+    ("synthetic/U16 spp4 planar Lzw rps3", 0x40d4c84625abccf0),
+    (
+        "synthetic/U16 spp4 planar Lzw+pred rps10",
+        0x40d4c84625abccf0,
+    ),
+    (
+        "synthetic/U16 spp4 planar Lzw+pred rps3",
+        0x40d4c84625abccf0,
+    ),
+    ("synthetic/I16 spp1 None rps10", 0xdbe1e7493a120561),
+    ("synthetic/I16 spp1 None rps3", 0xdbe1e7493a120561),
+    ("synthetic/I16 spp1 Lzw rps10", 0xdbe1e7493a120561),
+    ("synthetic/I16 spp1 Lzw rps3", 0xdbe1e7493a120561),
+    ("synthetic/I16 spp1 Lzw+pred rps10", 0xdbe1e7493a120561),
+    ("synthetic/I16 spp1 Lzw+pred rps3", 0xdbe1e7493a120561),
+    ("synthetic/I16 spp2 None rps10", 0xa8d89870066263cd),
+    ("synthetic/I16 spp2 None rps3", 0xa8d89870066263cd),
+    ("synthetic/I16 spp2 Lzw rps10", 0xa8d89870066263cd),
+    ("synthetic/I16 spp2 Lzw rps3", 0xa8d89870066263cd),
+    ("synthetic/I16 spp2 Lzw+pred rps10", 0xa8d89870066263cd),
+    ("synthetic/I16 spp2 Lzw+pred rps3", 0xa8d89870066263cd),
+    ("synthetic/I16 spp3 None rps10", 0xc9da5d34433557d9),
+    ("synthetic/I16 spp3 None rps3", 0xc9da5d34433557d9),
+    ("synthetic/I16 spp3 Lzw rps10", 0xc9da5d34433557d9),
+    ("synthetic/I16 spp3 Lzw rps3", 0xc9da5d34433557d9),
+    ("synthetic/I16 spp3 Lzw+pred rps10", 0xc9da5d34433557d9),
+    ("synthetic/I16 spp3 Lzw+pred rps3", 0xc9da5d34433557d9),
+    ("synthetic/I16 spp3 planar None rps10", 0xdbe1e7493a120561),
+    ("synthetic/I16 spp3 planar None rps3", 0xdbe1e7493a120561),
+    ("synthetic/I16 spp3 planar Lzw rps10", 0xdbe1e7493a120561),
+    ("synthetic/I16 spp3 planar Lzw rps3", 0xdbe1e7493a120561),
+    (
+        "synthetic/I16 spp3 planar Lzw+pred rps10",
+        0xdbe1e7493a120561,
+    ),
+    (
+        "synthetic/I16 spp3 planar Lzw+pred rps3",
+        0xdbe1e7493a120561,
+    ),
+    ("synthetic/I16 spp4 planar None rps10", 0xdbe1e7493a120561),
+    ("synthetic/I16 spp4 planar None rps3", 0xdbe1e7493a120561),
+    ("synthetic/I16 spp4 planar Lzw rps10", 0xdbe1e7493a120561),
+    ("synthetic/I16 spp4 planar Lzw rps3", 0xdbe1e7493a120561),
+    (
+        "synthetic/I16 spp4 planar Lzw+pred rps10",
+        0xdbe1e7493a120561,
+    ),
+    (
+        "synthetic/I16 spp4 planar Lzw+pred rps3",
+        0xdbe1e7493a120561,
+    ),
+    ("synthetic/U32 spp1 None rps10", 0xc1a260fe4c590e94),
+    ("synthetic/U32 spp1 None rps3", 0xc1a260fe4c590e94),
+    ("synthetic/U32 spp1 Lzw rps10", 0xc1a260fe4c590e94),
+    ("synthetic/U32 spp1 Lzw rps3", 0xc1a260fe4c590e94),
+    ("synthetic/U32 spp1 Lzw+pred rps10", 0xc1a260fe4c590e94),
+    ("synthetic/U32 spp1 Lzw+pred rps3", 0xc1a260fe4c590e94),
+    ("synthetic/U32 spp2 None rps10", 0x33334db6bd3bad04),
+    ("synthetic/U32 spp2 None rps3", 0x33334db6bd3bad04),
+    ("synthetic/U32 spp2 Lzw rps10", 0x33334db6bd3bad04),
+    ("synthetic/U32 spp2 Lzw rps3", 0x33334db6bd3bad04),
+    ("synthetic/U32 spp2 Lzw+pred rps10", 0x33334db6bd3bad04),
+    ("synthetic/U32 spp2 Lzw+pred rps3", 0x33334db6bd3bad04),
+    ("synthetic/U32 spp3 None rps10", 0x2764ebee96b77b46),
+    ("synthetic/U32 spp3 None rps3", 0x2764ebee96b77b46),
+    ("synthetic/U32 spp3 Lzw rps10", 0x2764ebee96b77b46),
+    ("synthetic/U32 spp3 Lzw rps3", 0x2764ebee96b77b46),
+    ("synthetic/U32 spp3 Lzw+pred rps10", 0x2764ebee96b77b46),
+    ("synthetic/U32 spp3 Lzw+pred rps3", 0x2764ebee96b77b46),
+    ("synthetic/U32 spp3 planar None rps10", 0x3550f36d03618c9a),
+    ("synthetic/U32 spp3 planar None rps3", 0x3550f36d03618c9a),
+    ("synthetic/U32 spp3 planar Lzw rps10", 0x3550f36d03618c9a),
+    ("synthetic/U32 spp3 planar Lzw rps3", 0x3550f36d03618c9a),
+    (
+        "synthetic/U32 spp3 planar Lzw+pred rps10",
+        0x3550f36d03618c9a,
+    ),
+    (
+        "synthetic/U32 spp3 planar Lzw+pred rps3",
+        0x3550f36d03618c9a,
+    ),
+    ("synthetic/U32 spp4 planar None rps10", 0x3550f36d03618c9a),
+    ("synthetic/U32 spp4 planar None rps3", 0x3550f36d03618c9a),
+    ("synthetic/U32 spp4 planar Lzw rps10", 0x3550f36d03618c9a),
+    ("synthetic/U32 spp4 planar Lzw rps3", 0x3550f36d03618c9a),
+    (
+        "synthetic/U32 spp4 planar Lzw+pred rps10",
+        0x3550f36d03618c9a,
+    ),
+    (
+        "synthetic/U32 spp4 planar Lzw+pred rps3",
+        0x3550f36d03618c9a,
+    ),
+    ("synthetic/F32 spp1 None rps10", 0x1cd51d8bbaa85bbb),
+    ("synthetic/F32 spp1 None rps3", 0x1cd51d8bbaa85bbb),
+    ("synthetic/F32 spp1 Lzw rps10", 0x1cd51d8bbaa85bbb),
+    ("synthetic/F32 spp1 Lzw rps3", 0x1cd51d8bbaa85bbb),
+    ("synthetic/F32 spp1 Lzw+pred rps10", 0x1cd51d8bbaa85bbb),
+    ("synthetic/F32 spp1 Lzw+pred rps3", 0x1cd51d8bbaa85bbb),
+    ("synthetic/F32 spp2 None rps10", 0xd968425567820fe3),
+    ("synthetic/F32 spp2 None rps3", 0xd968425567820fe3),
+    ("synthetic/F32 spp2 Lzw rps10", 0xd968425567820fe3),
+    ("synthetic/F32 spp2 Lzw rps3", 0xd968425567820fe3),
+    ("synthetic/F32 spp2 Lzw+pred rps10", 0xd968425567820fe3),
+    ("synthetic/F32 spp2 Lzw+pred rps3", 0xd968425567820fe3),
+    ("synthetic/F32 spp3 None rps10", 0x076389b54e3fbc99),
+    ("synthetic/F32 spp3 None rps3", 0x076389b54e3fbc99),
+    ("synthetic/F32 spp3 Lzw rps10", 0x076389b54e3fbc99),
+    ("synthetic/F32 spp3 Lzw rps3", 0x076389b54e3fbc99),
+    ("synthetic/F32 spp3 Lzw+pred rps10", 0x076389b54e3fbc99),
+    ("synthetic/F32 spp3 Lzw+pred rps3", 0x076389b54e3fbc99),
+    ("synthetic/F32 spp3 planar None rps10", 0x4d11f7ec7700118f),
+    ("synthetic/F32 spp3 planar None rps3", 0x4d11f7ec7700118f),
+    ("synthetic/F32 spp3 planar Lzw rps10", 0x4d11f7ec7700118f),
+    ("synthetic/F32 spp3 planar Lzw rps3", 0x4d11f7ec7700118f),
+    (
+        "synthetic/F32 spp3 planar Lzw+pred rps10",
+        0x4d11f7ec7700118f,
+    ),
+    (
+        "synthetic/F32 spp3 planar Lzw+pred rps3",
+        0x4d11f7ec7700118f,
+    ),
+    ("synthetic/F32 spp4 planar None rps10", 0x4d11f7ec7700118f),
+    ("synthetic/F32 spp4 planar None rps3", 0x4d11f7ec7700118f),
+    ("synthetic/F32 spp4 planar Lzw rps10", 0x4d11f7ec7700118f),
+    ("synthetic/F32 spp4 planar Lzw rps3", 0x4d11f7ec7700118f),
+    (
+        "synthetic/F32 spp4 planar Lzw+pred rps10",
+        0x4d11f7ec7700118f,
+    ),
+    (
+        "synthetic/F32 spp4 planar Lzw+pred rps3",
+        0x4d11f7ec7700118f,
+    ),
+];
