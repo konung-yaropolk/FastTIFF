@@ -8,6 +8,11 @@
 use fast_tiff_lib::TiffStack;
 use std::path::Path;
 
+/// Whole planes and frames read into buffers of their own, as the unit tests
+/// read them: one file for both (see its header).
+#[path = "../../src/test_reads.rs"]
+pub mod reads;
+
 /// Open a TIFF from a path, whichever way this build can.
 ///
 /// The suites that use this write a temp file (or read a fixture) and then open

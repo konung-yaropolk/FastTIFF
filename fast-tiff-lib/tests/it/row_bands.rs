@@ -2,9 +2,10 @@
 //!
 //! This exists so a frame far too large to hold in memory can still be looked
 //! at: the viewer shows a window of it, and decoding the rest is the dominant
-//! cost of moving that window. `crop_rows` turns a frame into a smaller frame
-//! covering only the strips it names, which every reader then handles as if it
-//! were an ordinary file.
+//! cost of moving that window. `Frame::crop` with `Crop::Rows` turns a frame
+//! into a smaller frame covering only the strips it names, which every read
+//! then handles as if it were an ordinary file; `Crop::Sampled` keeps only
+//! every `step`-th of those strips.
 //!
 //! Two properties carry the whole idea, and both are checked against a *full*
 //! decode of the same file rather than against restated arithmetic:
@@ -17,7 +18,11 @@
 //! A band that quietly returned the wrong rows would be the worst kind of bug
 //! here: the picture would look perfectly plausible and be of somewhere else.
 
-use fast_tiff_lib::{Compression, SampleType, TiffStack, TiffWriter, WriterOptions};
+use crate::common::reads;
+use fast_tiff_lib::units::{CmykRgb8, Stored};
+use fast_tiff_lib::{
+    Compression, Coverage, Crop, Frame, SampleType, TiffStack, TiffWriter, WriterOptions,
+};
 use std::io::Cursor;
 
 const W: u32 = 37; // deliberately not a multiple of anything
@@ -46,24 +51,40 @@ fn build(
     w.finish().unwrap().into_inner()
 }
 
+/// Rows a crop covers.
+fn len(cov: &Coverage) -> u32 {
+    cov.rows.end - cov.rows.start
+}
+
+/// `frame` cropped to the strips covering `rows`, and what it covers.
+fn band<'a>(frame: &Frame<'a>, rows: std::ops::Range<u32>) -> (Frame<'a>, Coverage) {
+    frame.crop(Crop::Rows(rows)).unwrap()
+}
+
+/// Every `step`-th strip of `frame` from the one covering `rows.start`.
+fn sampled<'a>(frame: &Frame<'a>, rows: std::ops::Range<u32>, step: u32) -> (Frame<'a>, Coverage) {
+    frame.crop(Crop::Sampled { rows, step }).unwrap()
+}
+
 /// Decode a whole frame, and the same rows as a band, and compare.
 fn check(bytes: Vec<u8>, want_rows: std::ops::Range<u32>, label: &str) {
     let stack = TiffStack::from_bytes(bytes).unwrap();
-    let frame = &stack.frames[0];
-    let full = fast_tiff_lib::read_planes_u8(&stack.data, frame, stack.byte_order).unwrap();
+    let frame = stack.frame(0).unwrap();
+    let order = stack.byte_order;
+    let full = reads::all(&frame, Stored(order)).unwrap();
 
-    let band = frame.crop_rows(want_rows.clone()).unwrap();
-    let cut = fast_tiff_lib::read_planes_u8(&stack.data, &band.frame, stack.byte_order).unwrap();
+    let (cropped, cov) = band(&frame, want_rows.clone());
+    let cut = reads::all(&cropped, Stored(order)).unwrap();
 
     // Snapped outward, never inward: the band must contain what was asked for.
     assert!(
-        band.rows.start <= want_rows.start && band.rows.end >= want_rows.end.min(H),
+        cov.rows.start <= want_rows.start && cov.rows.end >= want_rows.end.min(H),
         "{label}: band {:?} does not cover the requested {want_rows:?}",
-        band.rows
+        cov.rows
     );
     assert_eq!(
-        band.frame.height,
-        band.len(),
+        cropped.info().height,
+        len(&cov),
         "{label}: height must match the row range"
     );
     assert_eq!(cut.len(), full.len(), "{label}: plane count");
@@ -72,15 +93,15 @@ fn check(bytes: Vec<u8>, want_rows: std::ops::Range<u32>, label: &str) {
     for (p, (cut_plane, full_plane)) in cut.iter().zip(&full).enumerate() {
         assert_eq!(
             cut_plane.len(),
-            w * band.len() as usize,
+            w * len(&cov) as usize,
             "{label}: plane {p} is not the band size"
         );
-        let from = band.rows.start as usize * w;
+        let from = cov.rows.start as usize * w;
         assert_eq!(
             cut_plane,
             &full_plane[from..from + cut_plane.len()],
             "{label}: plane {p} does not match rows {:?} of the whole frame",
-            band.rows
+            cov.rows
         );
     }
 }
@@ -159,13 +180,13 @@ fn bands_work_for_chunky_multi_sample_frames() {
 #[test]
 fn a_request_is_snapped_outward_to_strip_boundaries() {
     let stack = TiffStack::from_bytes(build(8, Compression::None, false, false, 1)).unwrap();
-    let band = stack.frames[0].crop_rows(10..20).unwrap();
+    let (cropped, cov) = band(&stack.frame(0).unwrap(), 10..20);
     assert_eq!(
-        band.rows,
+        cov.rows,
         8..24,
         "rows 10..20 live in the strips covering 8..24"
     );
-    assert_eq!(band.frame.height, 16);
+    assert_eq!(cropped.info().height, 16);
 }
 
 /// The last strip of a frame is usually short. A band ending there must stop at
@@ -173,9 +194,9 @@ fn a_request_is_snapped_outward_to_strip_boundaries() {
 #[test]
 fn a_band_at_the_end_stops_at_the_last_row() {
     let stack = TiffStack::from_bytes(build(8, Compression::None, false, false, 1)).unwrap();
-    let band = stack.frames[0].crop_rows(H - 3..H).unwrap();
-    assert_eq!(band.rows.end, H, "the band cannot run past the frame");
-    assert_eq!(band.frame.height, band.len());
+    let (cropped, cov) = band(&stack.frame(0).unwrap(), H - 3..H);
+    assert_eq!(cov.rows.end, H, "the band cannot run past the frame");
+    assert_eq!(cropped.info().height, len(&cov));
     check(
         build(8, Compression::None, false, false, 1),
         H - 3..H,
@@ -188,20 +209,20 @@ fn a_band_at_the_end_stops_at_the_last_row() {
 #[test]
 fn degenerate_requests_still_yield_a_decodable_band() {
     let stack = TiffStack::from_bytes(build(4, Compression::None, false, false, 1)).unwrap();
-    let frame = &stack.frames[0];
+    let frame = stack.frame(0).unwrap();
     // The last one is backwards on purpose — built rather than written as a
     // literal, which the lints reject as a mistake. Here it is the input a
     // frontend produces when a drag inverts, and it must not be a panic.
     let backwards = std::ops::Range { start: 20, end: 5 };
     for rows in [0..0, H..H, H + 100..H + 200, backwards] {
-        let band = frame
-            .crop_rows(rows.clone())
+        let (cropped, cov) = frame
+            .crop(Crop::Rows(rows.clone()))
             .unwrap_or_else(|e| panic!("{rows:?}: {e:#}"));
-        assert!(!band.is_empty(), "{rows:?} produced an empty band");
-        assert_eq!(band.frame.height, band.len());
-        let cut = fast_tiff_lib::read_planes_u8(&stack.data, &band.frame, stack.byte_order)
+        assert!(len(&cov) > 0, "{rows:?} produced an empty band");
+        assert_eq!(cropped.info().height, len(&cov));
+        let cut = reads::all(&cropped, Stored(stack.byte_order))
             .unwrap_or_else(|e| panic!("{rows:?} did not decode: {e:#}"));
-        assert_eq!(cut[0].len(), W as usize * band.len() as usize);
+        assert_eq!(cut[0].len(), W as usize * len(&cov) as usize);
     }
 }
 
@@ -209,10 +230,13 @@ fn degenerate_requests_still_yield_a_decodable_band() {
 #[test]
 fn asking_for_everything_returns_everything() {
     let stack = TiffStack::from_bytes(build(4, Compression::Lzw, false, false, 1)).unwrap();
-    let frame = &stack.frames[0];
-    let band = frame.crop_rows(0..H).unwrap();
-    assert_eq!(band.rows, 0..H);
-    assert_eq!(band.frame.strip_offsets.len(), frame.strip_offsets.len());
+    let frame = stack.frame(0).unwrap();
+    let (cropped, cov) = band(&frame, 0..H);
+    assert_eq!(cov.rows, 0..H);
+    assert_eq!(
+        cropped.info().strip_offsets.len(),
+        frame.info().strip_offsets.len()
+    );
 }
 
 /// A strip table too short to describe the frame is refused. The table comes
@@ -227,13 +251,14 @@ fn a_strip_table_that_does_not_describe_the_frame_is_refused() {
     assert!(full > 2, "need a few strips for this to mean anything");
 
     frame.strip_offsets.truncate(full - 1);
-    let err = frame.crop_rows(0..H).unwrap_err().to_string();
+    let crop = |info| Frame::new(&stack.data, info, stack.byte_order).crop(Crop::Rows(0..H));
+    let err = crop(&frame).unwrap_err().to_string();
     assert!(err.contains("strip table"), "unhelpful error: {err}");
 
     let mut frame = stack.frames[0].clone();
     frame.strip_byte_counts.truncate(full - 1);
     assert!(
-        frame.crop_rows(0..H).is_err(),
+        crop(&frame).is_err(),
         "a short byte-count table is just as wrong"
     );
 }
@@ -253,18 +278,17 @@ fn a_band_of_a_cmyk_frame_still_converts() {
     w.write_frame_u8(&px).unwrap();
     let stack = TiffStack::from_bytes(w.finish().unwrap().into_inner()).unwrap();
 
-    let frame = &stack.frames[0];
-    assert!(frame.is_cmyk());
-    let band = frame.crop_rows(8..20).unwrap();
+    let frame = stack.frame(0).unwrap();
+    assert!(frame.info().is_cmyk());
+    let (cropped, cov) = band(&frame, 8..20);
     assert!(
-        band.frame.is_cmyk(),
+        cropped.info().is_cmyk(),
         "a band keeps the frame's photometric identity"
     );
 
-    let full = fast_tiff_lib::read_planes_rgb_u8(&stack.data, frame, stack.byte_order).unwrap();
-    let cut =
-        fast_tiff_lib::read_planes_rgb_u8(&stack.data, &band.frame, stack.byte_order).unwrap();
-    let from = band.rows.start as usize * W as usize;
+    let full = reads::all(&frame, CmykRgb8).unwrap();
+    let cut = reads::all(&cropped, CmykRgb8).unwrap();
+    let from = cov.rows.start as usize * W as usize;
     for (c, (cut_plane, full_plane)) in cut.iter().zip(&full).enumerate() {
         assert_eq!(
             cut_plane,
@@ -285,19 +309,19 @@ fn a_band_of_a_cmyk_frame_still_converts() {
 fn a_stepped_band_holds_the_rows_of_the_strips_it_took() {
     let bytes = build(2, Compression::Lzw, false, false, 1);
     let stack = TiffStack::from_bytes(bytes).unwrap();
-    let frame = &stack.frames[0];
-    let full = fast_tiff_lib::read_planes_u8(&stack.data, frame, stack.byte_order).unwrap();
+    let frame = stack.frame(0).unwrap();
+    let full = reads::all(&frame, Stored(stack.byte_order)).unwrap();
 
     let step = 4; // every 4th strip of 2 rows: source rows 0,1, 8,9, 16,17, ...
-    let band = frame.crop_rows_step(0..H, step).unwrap();
-    let cut = fast_tiff_lib::read_planes_u8(&stack.data, &band.frame, stack.byte_order).unwrap();
-    assert_eq!(band.rows_per_piece, 2);
-    assert_eq!(band.step, step);
+    let (cropped, cov) = sampled(&frame, 0..H, step);
+    let cut = reads::all(&cropped, Stored(stack.byte_order)).unwrap();
+    assert_eq!(cov.rows_per_piece, 2);
+    assert_eq!(cov.step, step);
 
     let w = W as usize;
-    for piece in 0..band.pieces as usize {
-        for r in 0..band.rows_per_piece as usize {
-            let src_row = band.first_row as usize + piece * step as usize * 2 + r;
+    for piece in 0..cov.pieces as usize {
+        for r in 0..cov.rows_per_piece as usize {
+            let src_row = cov.first_row as usize + piece * step as usize * 2 + r;
             if src_row >= H as usize {
                 break;
             }
@@ -315,7 +339,7 @@ fn a_stepped_band_holds_the_rows_of_the_strips_it_took() {
 #[test]
 fn decoded_row_of_finds_sampled_rows_and_refuses_skipped_ones() {
     let stack = TiffStack::from_bytes(build(2, Compression::None, false, false, 1)).unwrap();
-    let band = stack.frames[0].crop_rows_step(0..H, 4).unwrap();
+    let (_, band) = sampled(&stack.frame(0).unwrap(), 0..H, 4);
 
     // Strips 0, 4, 8... were taken; each holds 2 rows.
     assert_eq!(band.decoded_row_of(0), Some(0));
@@ -350,10 +374,11 @@ fn decoded_row_of_stays_inside_the_frame_it_built() {
     let stack = TiffStack::from_bytes(build(2, Compression::None, false, false, 1)).unwrap();
     // Step 5 over 26 strips takes strips 0, 5, 10, 15, 20, 25 — and 25 is the
     // short one, holding only row 50.
-    let band = stack.frames[0].crop_rows_step(0..H, 5).unwrap();
+    let (cropped, band) = sampled(&stack.frame(0).unwrap(), 0..H, 5);
+    let height = cropped.info().height;
     assert_eq!(
         band.decoded_row_of(50),
-        Some(band.frame.height - 1),
+        Some(height - 1),
         "the short strip's one row"
     );
 
@@ -362,9 +387,8 @@ fn decoded_row_of_stays_inside_the_frame_it_built() {
     for source in 0..H + 4 {
         if let Some(row) = band.decoded_row_of(source) {
             assert!(
-                row < band.frame.height,
-                "source row {source} answered {row}, but the band is only {} rows",
-                band.frame.height
+                row < height,
+                "source row {source} answered {row}, but the band is only {height} rows"
             );
         }
     }
@@ -390,10 +414,12 @@ fn a_frame_claiming_more_rows_per_strip_than_it_has() {
     assert_eq!(frame.height, 1);
     frame.rows_per_strip = 2; // the file says its one strip holds two rows
 
+    let frame = Frame::new(&stack.data, &frame, stack.byte_order);
     for step in [1u32, 2, 3] {
-        let band = frame.crop_rows_step(0..1, step).unwrap();
+        let (cropped, band) = sampled(&frame, 0..1, step);
         assert_eq!(
-            band.frame.height, 1,
+            cropped.info().height,
+            1,
             "step {step}: the file only has one row"
         );
         assert_eq!(band.decoded_row_of(0), Some(0), "step {step}");
@@ -409,15 +435,10 @@ fn a_frame_claiming_more_rows_per_strip_than_it_has() {
 #[test]
 fn stepping_decodes_proportionally_fewer_strips() {
     let stack = TiffStack::from_bytes(build(2, Compression::None, false, false, 1)).unwrap();
-    let frame = &stack.frames[0];
-    let all = frame.crop_rows(0..H).unwrap().frame.strip_offsets.len();
+    let frame = stack.frame(0).unwrap();
+    let all = band(&frame, 0..H).0.info().strip_offsets.len();
     for step in [2u32, 4, 8] {
-        let taken = frame
-            .crop_rows_step(0..H, step)
-            .unwrap()
-            .frame
-            .strip_offsets
-            .len();
+        let taken = sampled(&frame, 0..H, step).0.info().strip_offsets.len();
         assert!(
             taken <= all.div_ceil(step as usize) + 1,
             "step {step}: took {taken} of {all} strips, expected about {}",
@@ -432,12 +453,12 @@ fn stepping_decodes_proportionally_fewer_strips() {
 #[test]
 fn a_step_of_one_is_the_ordinary_crop() {
     let stack = TiffStack::from_bytes(build(4, Compression::Lzw, true, false, 3)).unwrap();
-    let frame = &stack.frames[0];
-    let plain = frame.crop_rows(8..24).unwrap();
-    let stepped = frame.crop_rows_step(8..24, 1).unwrap();
-    assert_eq!(stepped.first_row, plain.rows.start);
-    assert_eq!(stepped.frame.height, plain.frame.height);
-    assert_eq!(stepped.frame.strip_offsets, plain.frame.strip_offsets);
+    let frame = stack.frame(0).unwrap();
+    let (plain, plain_cov) = band(&frame, 8..24);
+    let (stepped, stepped_cov) = sampled(&frame, 8..24, 1);
+    assert_eq!(stepped_cov, plain_cov);
+    assert_eq!(stepped.info().height, plain.info().height);
+    assert_eq!(stepped.info().strip_offsets, plain.info().strip_offsets);
 }
 
 /// Stepping over a *tiled* frame would skip columns as well as rows, because a
@@ -445,12 +466,16 @@ fn a_step_of_one_is_the_ordinary_crop() {
 /// scrambling the image.
 #[test]
 fn stepping_a_tiled_frame_is_refused() {
-    let mut frame = TiffStack::from_bytes(build(4, Compression::None, false, false, 1))
-        .unwrap()
-        .frames[0]
-        .clone();
+    let stack = TiffStack::from_bytes(build(4, Compression::None, false, false, 1)).unwrap();
+    let mut frame = stack.frames[0].clone();
     frame.tile_size = Some((16, 16));
-    let err = frame.crop_rows_step(0..H, 4).unwrap_err().to_string();
+    let err = Frame::new(&stack.data, &frame, stack.byte_order)
+        .crop(Crop::Sampled {
+            rows: 0..H,
+            step: 4,
+        })
+        .unwrap_err()
+        .to_string();
     assert!(err.contains("stripped frames"), "unhelpful error: {err}");
 }
 
@@ -458,16 +483,17 @@ fn stepping_a_tiled_frame_is_refused() {
 #[test]
 fn a_step_past_the_frame_still_yields_one_piece() {
     let stack = TiffStack::from_bytes(build(4, Compression::None, false, false, 1)).unwrap();
-    let frame = &stack.frames[0];
+    let frame = stack.frame(0).unwrap();
     for step in [1u32, 1_000, u32::MAX] {
-        let band = frame.crop_rows_step(0..H, step).unwrap();
+        let (cropped, band) = sampled(&frame, 0..H, step);
+        let height = cropped.info().height;
         assert!(band.pieces >= 1, "step {step} took nothing");
         // The final strip of a frame is usually short, so the height is at most
         // the round number and the decode has to agree with whichever it is.
-        assert!(band.frame.height <= band.pieces * band.rows_per_piece);
-        assert!(band.frame.height > (band.pieces - 1) * band.rows_per_piece);
-        let cut = fast_tiff_lib::read_planes_u8(&stack.data, &band.frame, stack.byte_order)
+        assert!(height <= band.pieces * band.rows_per_piece);
+        assert!(height > (band.pieces - 1) * band.rows_per_piece);
+        let cut = reads::all(&cropped, Stored(stack.byte_order))
             .unwrap_or_else(|e| panic!("step {step} did not decode: {e:#}"));
-        assert_eq!(cut[0].len(), W as usize * band.frame.height as usize);
+        assert_eq!(cut[0].len(), W as usize * height as usize);
     }
 }

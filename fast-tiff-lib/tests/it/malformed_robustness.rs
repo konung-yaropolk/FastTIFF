@@ -136,18 +136,18 @@ fn exercise(bytes: &[u8]) {
         return;
     };
     let (data, order) = (&stack.data, stack.byte_order);
-    let _ = fast_tiff_lib::read_frame_u16(data, frame, order, None);
-    let _ = fast_tiff_lib::read_frame_u8(data, frame, order);
-    let _ = fast_tiff_lib::read_frame_f32(data, frame, order);
-    let _ = fast_tiff_lib::frame_float_minmax(data, frame, order);
+    let _ = reads::plane(&Frame::new(data, frame, order), Display::default(), 0);
+    let _ = reads::stored_frame(&Frame::new(data, frame, order), order);
+    let _ = reads::plane(&Frame::new(data, frame, order), File, 0);
+    let _ = Frame::new(data, frame, order).value_range(&mut DecodeScratch::new());
     for plane in [0usize, 1, 5] {
-        let _ = fast_tiff_lib::read_plane_u16(data, frame, order, None, plane);
-        let _ = fast_tiff_lib::read_plane_u8(data, frame, order, plane);
-        let _ = fast_tiff_lib::read_plane_f32(data, frame, order, plane);
+        let _ = reads::plane(&Frame::new(data, frame, order), Display::default(), plane);
+        let _ = reads::plane(&Frame::new(data, frame, order), Stored(order), plane);
+        let _ = reads::plane(&Frame::new(data, frame, order), File, plane);
     }
-    let _ = fast_tiff_lib::read_planes_u16(data, frame, order, None);
-    let _ = fast_tiff_lib::read_planes_u8(data, frame, order);
-    let _ = fast_tiff_lib::read_planes_f32(data, frame, order);
+    let _ = reads::all(&Frame::new(data, frame, order), Display::default());
+    let _ = reads::all(&Frame::new(data, frame, order), Stored(order));
+    let _ = reads::all(&Frame::new(data, frame, order), File);
 }
 
 /// Run `exercise` with unwinding caught, so one panicking case reports its input
@@ -191,8 +191,12 @@ fn tiny_file_declaring_huge_dimensions_is_rejected() {
         if let Ok(stack) = TiffStack::from_bytes(bytes.clone()) {
             if let Some(frame) = stack.frames.first() {
                 assert!(
-                    fast_tiff_lib::read_frame_u16(&stack.data, frame, stack.byte_order, None)
-                        .is_err(),
+                    reads::plane(
+                        &Frame::new(&stack.data, frame, stack.byte_order),
+                        Display::default(),
+                        0
+                    )
+                    .is_err(),
                     "{label}: decoded pixels that cannot exist in a {}-byte file",
                     bytes.len()
                 );
@@ -231,9 +235,8 @@ fn compressed_frame_with_inflated_rows_per_strip_is_rejected_fast() {
             "panicked on {w}x{h} compression={compression}"
         );
         let stack = TiffStack::from_bytes(bytes).expect("header itself is well-formed");
-        let err =
-            fast_tiff_lib::read_frame_u16(&stack.data, &stack.frames[0], stack.byte_order, None)
-                .expect_err("a 130-byte file cannot supply a multi-gigabyte frame");
+        let err = reads::plane(&stack.frame(0).unwrap(), Display::default(), 0)
+            .expect_err("a 130-byte file cannot supply a multi-gigabyte frame");
         let msg = err.to_string();
         assert!(
             msg.contains("refusing to allocate") || msg.contains("beyond any real codec"),
@@ -380,8 +383,12 @@ fn the_valid_seed_still_decodes() {
     let stack = TiffStack::from_bytes(valid_tiff()).expect("seed must open");
     let frame = &stack.frames[0];
     assert_eq!((frame.width, frame.height), (4, 4));
-    let px = fast_tiff_lib::read_frame_u16(&stack.data, frame, stack.byte_order, None)
-        .expect("seed must decode");
+    let px = reads::plane(
+        &Frame::new(&stack.data, frame, stack.byte_order),
+        Display::default(),
+        0,
+    )
+    .expect("seed must decode");
     assert_eq!(px.len(), 16);
     assert_eq!(px[0], 0);
     assert_eq!(px[1], 4000);
@@ -489,7 +496,10 @@ fn a_long_acyclic_chain_is_not_mistaken_for_a_loop() {
 // is valid. Nothing else in the suite decodes a broken frame and a good one
 // through the same context.
 
+use crate::common::reads;
+use fast_tiff_lib::units::{Display, File, Stored};
 use fast_tiff_lib::{Compression, SampleType, TiffWriter, WriterOptions};
+use fast_tiff_lib::{DecodeScratch, Frame};
 use std::io::Cursor;
 
 /// `frames` identical 64x64 u16 frames, in memory.
@@ -514,16 +524,14 @@ fn compressed_stack(comp: Compression, predictor: bool, frames: usize) -> Vec<u8
 
 fn frame_checksum(stack: &TiffStack, i: usize) -> Option<u64> {
     let mut out: Vec<u16> = Vec::new();
-    fast_tiff_lib::read_frame_u16_into(
-        &stack.data,
-        &stack.frames[i],
-        stack.byte_order,
-        None,
-        &mut out,
-    )
-    .ok()?;
+    let (pixels, _) = stack
+        .frame(i)
+        .ok()?
+        .read(Display::default(), 0, &mut out, &mut DecodeScratch::new())
+        .ok()?;
     Some(
-        out.iter()
+        pixels
+            .iter()
             .fold(0u64, |a, &v| a.wrapping_mul(31).wrapping_add(v as u64)),
     )
 }

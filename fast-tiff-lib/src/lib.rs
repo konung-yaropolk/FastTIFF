@@ -88,6 +88,13 @@ pub mod index;
 pub mod metadata;
 pub mod units;
 
+// The test reads (`test_reads.rs`) name the crate as its integration suites
+// do, so one file serves both.
+#[cfg(test)]
+extern crate self as fast_tiff_lib;
+#[cfg(test)]
+mod test_reads;
+
 pub use decode::{
     parallel_decode_enabled, parallel_decode_scope, set_parallel_decode,
     set_thread_parallel_decode, ParallelDecodeScope, PARALLEL_MIN_PIXELS,

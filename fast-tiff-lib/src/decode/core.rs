@@ -680,7 +680,7 @@ pub(crate) fn require_f32_samples(frame: &FrameInfo, method: &str) -> Result<()>
     match (frame.bits_per_sample, frame.sample_format) {
         (8 | 16, SampleFormat::Float) => bail!(
             Unsupported,
-            "{method} does not read {}-bit floating-point samples",
+            "{method} takes no {}-bit floating-point samples",
             frame.bits_per_sample
         ),
         (8 | 16 | 32 | 64, _) => Ok(()),

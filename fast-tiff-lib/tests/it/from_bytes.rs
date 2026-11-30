@@ -5,7 +5,7 @@
 //! Everything here writes a stack in memory and reads it straight back, with no
 //! temp file anywhere.
 
-use fast_tiff_lib::{read_frame_u16, Bytes, Compression, SampleType, TiffStack, WriterOptions};
+use fast_tiff_lib::{Bytes, Compression, SampleType, TiffStack, WriterOptions};
 use std::io::Cursor;
 use std::sync::Arc;
 
@@ -19,6 +19,8 @@ fn write(width: u32, height: u32, frames: &[Vec<u16>], compression: Compression)
     }
     w.finish().unwrap().into_inner()
 }
+use crate::common::reads;
+use fast_tiff_lib::units::Display;
 use fast_tiff_lib::TiffWriter as TiffWriterAlias;
 
 #[test]
@@ -34,8 +36,8 @@ fn round_trips_a_multi_frame_stack_with_no_filesystem() {
     assert!(!stack.data.is_empty(), "the backing bytes are retained");
 
     for (i, want) in frames.iter().enumerate() {
-        let got = read_frame_u16(&stack.data, &stack.frames[i], stack.byte_order, None).unwrap();
-        assert_eq!(got.as_ref(), &want[..], "frame {i}");
+        let got = reads::plane(&stack.frame(i).unwrap(), Display::default(), 0).unwrap();
+        assert_eq!(&got[..], &want[..], "frame {i}");
     }
 }
 
@@ -53,8 +55,8 @@ fn pure_rust_codecs_decode_from_bytes() {
     ] {
         let bytes = write(w, h, std::slice::from_ref(&pixels), compression);
         let stack = TiffStack::from_bytes(bytes).unwrap();
-        let got = read_frame_u16(&stack.data, &stack.frames[0], stack.byte_order, None).unwrap();
-        assert_eq!(got.as_ref(), &pixels[..], "{compression:?}");
+        let got = reads::plane(&stack.frame(0).unwrap(), Display::default(), 0).unwrap();
+        assert_eq!(&got[..], &pixels[..], "{compression:?}");
     }
 }
 
@@ -95,12 +97,10 @@ fn a_shared_buffer_is_held_rather_than_copied() {
 
     assert_eq!(stack.frames.len(), owned.frames.len());
     for (i, want) in frames.iter().enumerate() {
-        let from_shared =
-            read_frame_u16(&stack.data, &stack.frames[i], stack.byte_order, None).unwrap();
-        let from_owned =
-            read_frame_u16(&owned.data, &owned.frames[i], owned.byte_order, None).unwrap();
-        assert_eq!(from_shared.as_ref(), &want[..], "frame {i}");
-        assert_eq!(from_shared.as_ref(), from_owned.as_ref(), "frame {i}");
+        let from_shared = reads::plane(&stack.frame(i).unwrap(), Display::default(), 0).unwrap();
+        let from_owned = reads::plane(&owned.frame(i).unwrap(), Display::default(), 0).unwrap();
+        assert_eq!(&from_shared[..], &want[..], "frame {i}");
+        assert_eq!(&from_shared[..], &from_owned[..], "frame {i}");
     }
 
     // And the reference goes when the stack does.
