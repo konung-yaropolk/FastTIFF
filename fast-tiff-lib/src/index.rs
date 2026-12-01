@@ -742,8 +742,8 @@ impl FrameInfo {
 
     /// Bytes one sample occupies at this frame's bit depth, or an error for a
     /// depth this crate can't decode. 4-bit is *not* included: its samples are
-    /// sub-byte and take a dedicated unpacking path
-    /// (`decode::read_frame_u8`), never the byte-oriented one this feeds.
+    /// sub-byte and take a dedicated unpacking path (`decode/core.rs`'s 4-bit
+    /// reader), never the byte-oriented one this feeds.
     pub fn sample_bytes(&self) -> Result<usize> {
         match self.bits_per_sample {
             8 => Ok(1),
@@ -841,8 +841,8 @@ impl FrameInfo {
     /// bounds the image regardless of codec — no compression-ratio guesswork,
     /// and no false positives, because a well-formed frame always declares
     /// enough strips to cover its own rows (that is what makes it decodable).
-    /// Mirrors `decode::strip_dest_lens`'s row geometry, including the planar
-    /// case where a "row" is one sample plane's worth.
+    /// Mirrors the strip plan's row geometry (`decode/pieces.rs`), including
+    /// the planar case where a "row" is one sample plane's worth.
     pub(crate) fn strip_coverable_bytes(&self) -> Result<u64> {
         let sample_bytes = self.sample_bytes()? as u64;
         let per_row_samples = if self.is_planar() {
@@ -1127,6 +1127,8 @@ impl TiffStack {
             }
         }
 
+        repair_undersold_strips(&mut frames, mmap.len());
+
         // Everything above trusted the file's own numbers. Vet them once, here,
         // so every `FrameInfo` a caller can reach carries the invariants the
         // decoders rely on: a non-empty image, geometry that fits in `usize`,
@@ -1193,6 +1195,43 @@ impl TiffStack {
 /// readers legitimately open such files without ever decoding pixels — so
 /// rejecting them at `open` would be a regression. Their geometry is checked
 /// only if the depth is one we can actually decode.
+/// Give a lone uncompressed strip whose StripByteCounts undersells its frame
+/// the length the frame needs, when the file holds that many bytes from the
+/// strip's offset on.
+///
+/// Writers do get this wrong — a zero from one that did not know the count,
+/// one row's bytes from one that wrote the first row's — and libtiff reads
+/// such files: for a stripped, uncompressed frame of one strip whose count is
+/// short of its rows, it ignores the count and works the length out from the
+/// image ("Bogus StripByteCounts field, ignoring and calculating from
+/// imagelength"). So does this, once, here, so that every read of the frame
+/// agrees; before, the single-strip borrow alone trusted the frame over the
+/// count, and every other reader refused the frame as short. A strip whose
+/// bytes the file does not hold is left as it is, and fails as short.
+fn repair_undersold_strips(frames: &mut [FrameInfo], file_len: usize) {
+    for f in frames.iter_mut() {
+        if f.is_tiled()
+            || f.compression != Compression::None
+            || f.strip_offsets.len() != 1
+            || f.strip_byte_counts.len() != 1
+        {
+            continue;
+        }
+        let Ok(need) = f.decoded_len() else { continue };
+        let (offset, count) = (f.strip_offsets[0], f.strip_byte_counts[0]);
+        let need = need as u64;
+        if count >= need || offset == 0 {
+            continue;
+        }
+        if offset
+            .checked_add(need)
+            .is_some_and(|end| end <= file_len as u64)
+        {
+            f.strip_byte_counts = Strips::One(need);
+        }
+    }
+}
+
 fn validate_frames(frames: &[FrameInfo], file_len: usize) -> Result<()> {
     for (i, f) in frames.iter().enumerate() {
         if f.width == 0 || f.height == 0 {
@@ -1291,28 +1330,12 @@ impl TiffStack {
     /// which is cheap on Linux but costs real time on Windows; calling this
     /// from a background thread (e.g. a decode-ahead worker) for the *next*
     /// frame absorbs those faults off the latency-critical path. Purely a
-    /// performance hint — safe to skip, safe to repeat.
+    /// performance hint — safe to skip, safe to repeat. [`Frame::touch`] by
+    /// another name.
+    ///
+    /// [`Frame::touch`]: crate::Frame::touch
     pub fn prefetch_frame(&self, frame: &FrameInfo) {
-        const PAGE: usize = 4096;
-        for (&off, &len) in frame
-            .strip_offsets
-            .iter()
-            .zip(frame.strip_byte_counts.iter())
-        {
-            let start = off as usize;
-            let end = start.saturating_add(len as usize).min(self.data.len());
-            let Some(strip) = self.data.get(start..end) else {
-                continue;
-            };
-            let mut i = 0;
-            while i < strip.len() {
-                std::hint::black_box(strip[i]);
-                i += PAGE;
-            }
-            if let Some(&last) = strip.last() {
-                std::hint::black_box(last);
-            }
-        }
+        crate::Frame::new(&self.data, frame, self.byte_order).touch();
     }
 }
 

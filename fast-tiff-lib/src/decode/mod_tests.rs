@@ -734,3 +734,166 @@ fn parallel_decoding_is_chosen_per_thread() {
     assert!(parallel_decode_enabled(), "and did not decide for this one");
     set_thread_parallel_decode(None);
 }
+
+/// The strip stage checks a strip filled its rows *before* anything runs over
+/// them: a strip that decodes short is `Malformed`, and the predictor undo —
+/// which would otherwise treat whatever the destination held as data — never
+/// sees it.
+#[test]
+fn a_short_strip_fails_before_its_predictor_runs() {
+    use crate::decode::core::Src;
+    use crate::decode::pieces::{decode_strip, StripPlan};
+    use std::cell::Cell;
+
+    let (w, h) = (16u32, 9u32);
+    let mut frame = make_frame(w, h, 2);
+    frame.compression = Compression::Lzw;
+    frame.rows_per_strip = 3;
+    // Three LZW strips of three rows; the middle one cut short.
+    let mut file = Vec::new();
+    let (mut offsets, mut counts) = (Vec::new(), Vec::new());
+    for k in 0..3 {
+        let rows: Vec<u8> = (0..w * 3 * 2).map(|i| (i * 3 + k * 50) as u8).collect();
+        let mut packed = Vec::new();
+        weezl::encode::Encoder::with_tiff_size_switch(weezl::BitOrder::Msb, 8)
+            .into_stream(&mut packed)
+            .encode_all(&rows[..])
+            .status
+            .unwrap();
+        if k == 1 {
+            packed.truncate(packed.len() / 3);
+        }
+        offsets.push(file.len() as u64);
+        counts.push(packed.len() as u64);
+        file.extend_from_slice(&packed);
+    }
+    frame.strip_offsets = offsets.into();
+    frame.strip_byte_counts = counts.into();
+    let src = Src::new(&file, &frame, ByteOrder::Little);
+    let plan = StripPlan::of(&frame);
+    let row_bytes = w as usize * 2;
+    for (k, short) in [(0usize, false), (1, true), (2, false)] {
+        let strip = plan.strip(0, k);
+        let mut dest = vec![0xA5u8; strip.rows * row_bytes];
+        let ran = Cell::new(false);
+        let r = decode_strip(&src, &strip, &mut dest, |_| {
+            ran.set(true);
+            Ok(())
+        });
+        if short {
+            assert_eq!(r.unwrap_err().kind(), crate::ErrorKind::Malformed);
+            assert!(!ran.get(), "the predictor ran over a short strip");
+        } else {
+            r.unwrap();
+            assert!(ran.get());
+        }
+    }
+    // And through every reader: the frame is refused, not decoded with a hole.
+    assert_eq!(
+        read_plane_u16(&file, &frame, ByteOrder::Little, None, 0)
+            .unwrap_err()
+            .kind(),
+        crate::ErrorKind::Malformed
+    );
+}
+
+/// The conversions round with `x + 0.5` in `f64`, truncated, instead of
+/// calling `roundf`: the same answer for every value they meet (checked
+/// exhaustively over every `f32` in `0.0..=65535.0` when it was written), here
+/// at and either side of every half.
+#[test]
+fn the_rounding_shortcut_is_round_exactly() {
+    use super::convert::{round_u16, round_u8};
+    for i in 0..=131_070u32 {
+        let half = i as f32 * 0.5;
+        for x in [half.next_down(), half, half.next_up()] {
+            if x < 0.0 || x > 65535.0 {
+                continue;
+            }
+            assert_eq!(round_u16(x), x.round() as u16, "{x:?}");
+            if x <= 255.0 {
+                assert_eq!(round_u8(x), x.round() as u8, "{x:?}");
+            }
+        }
+    }
+    for x in [-0.0f32, f32::NAN] {
+        assert_eq!(round_u16(x), x.round() as u16);
+        assert_eq!(round_u8(x), x.round() as u8);
+    }
+}
+
+/// ZSTD's fallback for a frame bigger than its piece — a padded strip, a tile
+/// hanging off the bottom of the image — streams with a context kept across
+/// calls instead of a `zstd::stream::read::Decoder` made per piece. It has to
+/// stop where that reader stopped, with the same bytes, and fail where it
+/// failed: here over frames longer than the reader's 128 KiB input chunk,
+/// concatenated frames, trailing junk, truncations and corruptions, into
+/// destinations short of, equal to and past the content.
+#[cfg(feature = "codec-zstd")]
+#[test]
+fn the_zstd_stream_fallback_reads_as_the_stream_reader_did() {
+    use std::io::Read;
+    fn reader(raw: &[u8], dest: &mut [u8]) -> std::io::Result<usize> {
+        let mut r = zstd::stream::read::Decoder::new(raw)?;
+        let mut filled = 0;
+        while filled < dest.len() {
+            match r.read(&mut dest[filled..]) {
+                Ok(0) => break,
+                Ok(n) => filled += n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(filled)
+    }
+    let mut x = 0x9E37_79B9_7F4A_7C15u64;
+    let noise: Vec<u8> = (0..400_000)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x as u8
+        })
+        .collect();
+    let smooth: Vec<u8> = (0..300_000u32).map(|i| (i / 300) as u8).collect();
+    let a = zstd::stream::encode_all(&noise[..], 3).unwrap();
+    let b = zstd::stream::encode_all(&smooth[..], 3).unwrap();
+    assert!(a.len() > zstd::zstd_safe::DCtx::in_size());
+    let both = [a.clone(), b.clone()].concat();
+    let mut inputs = vec![
+        a.clone(),
+        b.clone(),
+        both.clone(),
+        [&a[..], &[1, 2, 3, 4, 5][..]].concat(),
+    ];
+    for raw in [&a, &b, &both] {
+        for cut in [0, 3, raw.len() / 3, raw.len() / 2, raw.len() - 1] {
+            inputs.push(raw[..cut].to_vec());
+        }
+        let mut bad = raw.clone();
+        let at = bad.len() / 2;
+        bad[at] ^= 0x5A;
+        bad[at + 1] ^= 0xFF;
+        inputs.push(bad);
+    }
+    for (i, raw) in inputs.iter().enumerate() {
+        for len in [
+            0, 1, 1000, 100_000, 300_000, 300_010, 400_000, 700_000, 900_000,
+        ] {
+            let mut old = vec![0u8; len];
+            let mut new = vec![0u8; len];
+            match (reader(raw, &mut old), zstd_stream_into(raw, &mut new)) {
+                (Ok(n), Ok(m)) => {
+                    assert_eq!(n, m, "input {i}, {len}-byte destination");
+                    assert!(old[..n] == new[..n], "input {i}, {len}-byte destination");
+                }
+                (Err(_), Err(_)) => {}
+                (o, n) => panic!(
+                    "input {i}, {len}-byte destination: reader {:?} / fallback {:?}",
+                    o.map_err(|e| e.kind()),
+                    n.map_err(|e| e.kind())
+                ),
+            }
+        }
+    }
+}
