@@ -30,16 +30,17 @@ one run, one `bench_results.csv`, and one `plot.py`; the swept reading is a
 
 | reader                    | source                             | how it reads a frame                          |
 |---------------------------|------------------------------------|-----------------------------------------------|
-| `fast-tiff-lib`           | this repo (path dep), mmap         | `read_frame_*_into`, `read_planes_*_into`     |
-| `fast-tiff-lib (preload)` | **the same crate**, batch API      | `preload_frames_*`, rayon, whole stack at once |
+| `fast-tiff-lib`           | this repo (path dep), mmap         | `Frame::read_into`, a scratch kept across frames |
+| `fast-tiff-lib (borrow)`  | **the same crate**, the viewer's read | `Frame::read`: the file's bytes when they are the frame |
+| `fast-tiff-lib (preload)` | **the same crate**, batch API      | `TiffStack::preload`, rayon, whole stack at once |
 | `tiff-rs`                 | crates.io `tiff` 0.11, pure Rust   | `Decoder::read_image` per IFD                 |
 | `TinyTIFF (C)`            | jkriege2/TinyTIFF, vendored, FFI   | `readNext` + `getSampleData` (uncompressed)   |
 | `libtiff (C)`             | system libtiff, FFI, auto-detected | `TIFFReadEncodedStrip` per strip              |
 | `RAW fread`               | plain `std::fs`                    | sequential read, no decode — the floor        |
 
-The first two are **one library in two modes**, not two projects. Their names
-share a stem so a chart cannot be misread as a five-way comparison between
-libraries when it is four libraries and two APIs.
+The first three are **one library in three modes**, not three projects. Their
+names share a stem so a chart cannot be misread as a six-way comparison between
+libraries when it is four libraries and three APIs.
 
 Those names live in exactly one place, `src/reader.rs`, as an enum with a
 label, a short form and a machine id. They used to be free-text strings
@@ -57,7 +58,10 @@ checksum accumulated so the optimiser cannot elide the decode.
 Two rules keep it honest, and both are enforced in `src/measure.rs`:
 
 - **Every reader decodes into an owned host buffer.** A zero-copy mmap borrow
-  would otherwise "win" by not doing the work the others do.
+  would otherwise "win" by not doing the work the others do. The one exception
+  says so in its name: `fast-tiff-lib (borrow)` reads the way the viewer does,
+  handing back the file's own bytes where they already are the frame, and is
+  shown beside the others but never counted as a run's fastest reader.
 - **Open is timed separately from reads.** A reader that indexes the whole IFD
   chain up front pays at open and reads quickly after; one that walks lazily
   pays per frame. Summing them hides the trade, and the trade is the point.
@@ -126,10 +130,10 @@ machine embedded as `#` comments so a results file is self-describing.
   first touch of a mapped page soft-faults, which costs more on Windows than a
   buffered read into a reused buffer. On an uncompressed 256x256 u16 frame that
   is 29 of the 37 us — read the same frames twice and the second pass takes
-  7.4. The viewer's real path uploads straight from the borrow and can absorb
-  the faults on a background thread (`TiffStack::prefetch_frame`), so these are
-  a *lower bound* on the real-world advantage for uncompressed scrubbing. On
-  Linux the fault cost is far smaller.
+  7.4. The viewer's real path uploads straight from the borrow — the
+  `borrow` row — and can absorb the faults on a background thread
+  (`Frame::touch`), so these are a *lower bound* on the real-world advantage
+  for uncompressed scrubbing. On Linux the fault cost is far smaller.
 - **The open/read trade is the interesting part of the sweep.** fast-tiff-lib
   indexes the whole IFD chain at open and then reads frames far faster; a lazy
   reader pays as it goes, now visibly, in its per-frame column. Open once and

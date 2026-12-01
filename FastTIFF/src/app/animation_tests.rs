@@ -344,14 +344,18 @@ fn the_movie_reads_back_as_an_rgb_stack_at_the_animations_rate() {
     assert_eq!(tiff.frames.len(), 3);
     assert_eq!(tiff.meta.fps, Some(30.0));
     assert_eq!(tiff.meta.loop_playback, Some(true));
+    let stored = fast_tiff_lib::units::Stored(tiff.byte_order);
+    let (mut got, mut scratch) = (Vec::new(), fast_tiff_lib::DecodeScratch::new());
     for (i, (info, want)) in tiff.frames.iter().zip(&frames).enumerate() {
         assert_eq!((info.width as usize, info.height as usize), (w, h));
         assert_eq!(info.samples_per_pixel, 3);
+        let frame = tiff.frame(i).expect("a frame");
         for c in 0..3 {
-            let got =
-                fast_tiff_lib::read_plane_u8(&tiff.data, info, tiff.byte_order, c).expect("decode");
+            let (got, ()) = frame
+                .read(stored, c, &mut got, &mut scratch)
+                .expect("decode");
             let expect: Vec<u8> = want.iter().skip(c).step_by(3).copied().collect();
-            assert_eq!(got, expect, "frame {i} channel {c}");
+            assert_eq!(&got[..], &expect[..], "frame {i} channel {c}");
         }
     }
 }

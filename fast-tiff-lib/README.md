@@ -64,7 +64,8 @@ and a 64-bit integer is rescaled into the 0..=65535 display window exactly like 
 32-bit integer. The full 64-bit values aren't widened past `f32` — more than
 enough precision for display/contrast, but not a lossless numeric round-trip for
 values beyond `f32`'s range. (The bytes themselves round-trip losslessly through
-the *writer*; the down-conversion is only in the decode-to-display readers.)
+the *writer*, and a `Stored` read gives them exactly; the down-conversion is
+only in the `Display` and `File` reads.)
 
 ### Also handled
 
@@ -88,21 +89,21 @@ the *writer*; the down-conversion is only in the decode-to-display readers.)
   unsigned, chunky or planar, under any supported codec.
 
   Separated files store *ink coverage*, not light: more ink means a darker
-  pixel. `read_planes_rgb_u8` / `read_planes_rgb_u16` (and the single-component
-  `read_plane_rgb_*`) convert the four plates into **three** RGB planes using
-  `component = (1 - ink) x (1 - black)`, matching Pillow and libtiff. Gate on
+  pixel. A read in `CmykRgb8` or `CmykRgb16` units converts the four plates
+  into **three** RGB planes using `component = (1 - ink) x (1 - black)`,
+  matching Pillow and libtiff. Gate on
   `FrameInfo::is_cmyk()`, which additionally requires `InkSet=1` — the tag is
   usually absent, and 1 is its spec default, but `InkSet=2` means some *other*
   set of inks (hi-fi printing adds orange/green/violet plates) that must not be
   read as C, M, Y, K.
 
   The conversion runs after the plane gather, so chunky/planar and every codec
-  and predictor come out the same. **The raw readers are unaffected**:
-  `read_planes_u8` and friends still return one plane per sample, so the four
-  ink plates remain available unchanged. 32-bit and float Separated frames are
-  deliberately excluded — the wide-sample readers auto-range each plane
-  independently, which would rescale the four plates against four different
-  ranges before combining them.
+  and predictor come out the same. **The other units are unaffected**: a
+  `Stored`, `Display` or `File` read still has one plane per sample, so the
+  four ink plates remain available unchanged. 32-bit and float Separated
+  frames are deliberately excluded — a wide `Display` read auto-ranges each
+  plane independently, which would rescale the four plates against four
+  different ranges before combining them.
 
 - **ImageJ's contiguous big-stack layout**: ImageJ writes its own >4 GiB
   stacks as a classic TIFF with a *single* IFD, `images=N` in the
@@ -124,24 +125,26 @@ the *writer*; the down-conversion is only in the decode-to-display readers.)
 
 ### Reading part of a frame
 
-`FrameInfo::crop_rows(rows)` and `FrameInfo::crop(cols, rows)` return the frame
-cropped to the pieces covering a band or a rectangle — an ordinary `FrameInfo`,
-so every reader, codec and predictor applies to it unchanged and the decode
-costs what the piece costs rather than what the file does. Columns only narrow
-for a tiled frame; a strip cannot be split, so a stripped frame keeps its full
-width and says so in the returned range.
+`frame.crop(Crop::Rows(rows))` and `frame.crop(Crop::Region { cols, rows })`
+return the frame cropped to the pieces covering a band or a rectangle — a
+`Frame` of its own, so every read, codec and predictor applies to it unchanged
+and the decode costs what the pieces cost rather than what the file does. It is
+arithmetic on the strip table only: nothing is read until the cropped frame is.
+Columns only narrow for a tiled frame; a strip cannot be split, so a stripped
+frame keeps its full width.
 
-Both snap **outward** to piece boundaries, and report what they actually cover,
-which is what a caller must index against.
+Both snap **outward** to piece boundaries, and the `Coverage` that comes back
+with the cropped frame says which rows and columns of the original it really
+holds, which is what a caller must index against.
 
-`FrameInfo::crop_rows_step(rows, step)` goes further for a view that is being
+`Crop::Sampled { rows, step }` goes further for a view that is being
 *subsampled* anyway: it keeps every `step`th strip and skips the rest, so a
 1/8-scale view of a frame decompresses an eighth of it rather than all of it and
-discards seven rows in eight. The result is again an ordinary `FrameInfo`, whose
-rows are contiguous even though their sources were not — `SampledBand::pieces`,
-`rows_per_piece` and `decoded_row_of(source_row)` say which source row each
-decoded row came from. Stripped frames only; a tiled frame narrows with `crop`
-instead, because stepping over a tile grid would skip columns as well as rows.
+discards seven rows in eight. The cropped frame's rows are contiguous even
+though their sources were not — the `Coverage`'s `pieces`, `rows_per_piece`
+and `decoded_row_of(source_row)` say which source row each decoded row came
+from. Stripped frames only; a tiled frame narrows with `Crop::Region` instead,
+because stepping over a tile grid would skip columns as well as rows.
 
 ### Not supported
 
@@ -325,8 +328,8 @@ pub struct TiffStack {
 
 ### `Bytes`
 
-Where the file's bytes live. It derefs to `&[u8]`, so it's passed straight to
-every decoder and you rarely name the type:
+Where the file's bytes live. It derefs to `&[u8]`, and you rarely name the
+type: a read reaches the bytes through `stack.frame(i)`.
 
 ```rust
 pub enum Bytes {
@@ -382,8 +385,8 @@ stack from 49 ms to 20 ms.
 
 `frame.is_rgb()` is true for an RGB frame whose samples are color components you
 can split out; `frame.is_planar()` says which interleaving they're stored in.
-The plane readers below handle both, so callers rarely need to check.
-`frame.is_cmyk()` is true for a Separated frame the converting readers can
+The reads below handle both, so callers rarely need to check.
+`frame.is_cmyk()` is true for a Separated frame the CMYK reads can
 handle — see the CMYK note above for exactly what that requires.
 
 ### Decoding
@@ -423,90 +426,39 @@ read split across cores still makes a few pointer-sized lists). `Ok` means every
 element of the destination was written; an `Err` leaves it unspecified. A
 plane index past the last is `InvalidInput`.
 
-The functions below are the same core behind the readers this crate had
-before `Frame`, kept while callers move over and due to go. They take the
-file's bytes (`&stack.data`), the `FrameInfo`, and the file's `ByteOrder`, and
-return owned data or a borrow of the mapping (`Cow`). Each makes a scratch of
-its own per call, and a plane index past the last is clamped to the last.
+What each of the units gives:
+
+| units | sample | each element |
+|---|---|---|
+| `Display { range }` | `u16` | the display scale: 8-bit widened (`v -> (v << 8) \| v`), signed integers offset into ImageJ's unsigned space, 32- and 64-bit (integer or float) rescaled linearly from `range`, or from the plane's own min/max when `None`. `DisplayMap::of(frame, range)` names that mapping, with exact `to_display` / `to_file` conversions, and the read reports the maps it applied. 4-bit palette indices have no display scale and are refused. |
+| `File` | `f32` | the file's own value, for every depth: an 8-bit 200 is 200.0, a signed 16-bit -1 is -1.0, 4-bit indices are 0.0..=15.0, 64-bit is narrowed to `f32`. For measuring pixels, and for window/level done elsewhere (on the GPU, say). 16-bit floats are refused. |
+| `Stored(order)` | `u8` | the plane's samples as the file stores them, decompressed with the predictor undone, each sample's bytes in `order` — read as `&[i16]`, `&[u32]`, ... through bytemuck with `ByteOrder::host()`. 4-bit indices one per byte. |
+| `CmykRgb8`, `CmykRgb16` | `u8`, `u16` | a CMYK frame (`frame.info().is_cmyk()`; anything else is an error, never a silent misread) converted to **three** planes, red, green and blue, whatever its sample count. 8-bit inks only for `CmykRgb8`; `CmykRgb16` widens 8-bit inks as `Display` does. |
+
+A read of several planes at once (`read_into` with one destination per plane)
+decompresses the frame once: for chunky RGB that is about three times cheaper
+than three one-plane reads of compressed data, and with Predictor 2 the undo is
+fused into the per-plane gather. An uncompressed, predictor-free plane is
+converted straight from the mapping into the destination a strip at a time,
+with no intermediate buffer; compressed strips decompress straight into their
+rows of the destination when nothing but a byte swap or a sign flip separates
+the two, and otherwise into a strip-sized buffer that is converted while it is
+still in cache.
+
+`Frame::touch()` is a performance hint that touches the frame's mapped pages
+so a subsequent decode doesn't stall on page faults — call it from a
+read-ahead thread for the *next* frame (first-touch faults are cheap on Linux
+but cost real time on Windows).
 
 ```rust
-// 16-bit display path. 8-bit is upcast to 0..=65535; signed ints are offset
-// into unsigned display space; 32- and 64-bit (int/float) are linearly rescaled
-// into 0..=65535 using `float_range` (or the frame's own min/max when `None`).
-// Zero-copy (Cow::Borrowed) for uncompressed native-order 16-bit stored as one run.
-// `DisplayMap::of(frame, float_range)` names that mapping, with exact
-// to_display / to_file conversions; the `_into` forms return the map they used.
-fn read_frame_u16(mmap, frame, order, float_range: Option<(f32, f32)>) -> Result<Cow<[u16]>>;
-
-// As above but for a single sample plane of a chunky multi-sample (e.g. RGB)
-// frame; `plane` selects the component.
-fn read_plane_u16(mmap, frame, order, float_range: Option<(f32, f32)>, plane: usize) -> Result<Vec<u16>>;
-
-// Raw unsigned 8-bit bytes, *no* widening to 16-bit — for callers that scale to
-// 0..=255 themselves (e.g. on the GPU). Zero-copy for uncompressed 8-bit stored
-// as one run. Only valid for unsigned single-sample 8-bit frames.
-fn read_frame_u8(mmap, frame, order) -> Result<Cow<[u8]>>;
-
-// The deinterleaving sibling of read_frame_u8: one raw 8-bit sample plane of a
-// chunky frame (e.g. 8-bit RGB), un-widened. Always allocates (a chunky plane is
-// a strided gather, so no zero-copy borrow). 8-bit only.
-fn read_plane_u8(mmap, frame, order, plane: usize) -> Result<Vec<u8>>;
-
-// Every depth as f32 in the file's own units: an 8-bit 200 is 200.0, a signed
-// 16-bit -1 is -1.0, 4-bit palette indices are 0.0..=15.0, 64-bit is narrowed
-// to f32. No widening, offset or rescale — for measuring pixels, and for callers
-// that do window/level themselves (e.g. on the GPU). One pass from the file's
-// bytes; zero-copy for uncompressed native-order f32 stored as one run. 16-bit
-// floats are refused.
-fn read_frame_f32(mmap, frame, order) -> Result<Cow<[f32]>>;
-fn read_plane_f32(mmap, frame, order, plane: usize) -> Result<Vec<f32>>;
-
-// All sample planes in ONE decompression pass — for chunky RGB this is ~3x
-// cheaper than three read_plane_* calls on compressed data (each of which
-// decompresses the whole frame again). One Vec per sample plane. With
-// Predictor 2, the undo is fused into the per-plane gather (one pass).
-fn read_planes_u16(mmap, frame, order, float_range) -> Result<Vec<Vec<u16>>>;
-fn read_planes_u8(mmap, frame, order) -> Result<Vec<Vec<u8>>>;
-fn read_planes_f32(mmap, frame, order) -> Result<Vec<Vec<f32>>>;
-
-// CMYK only (`frame.is_cmyk()`; anything else is an error, never a silent
-// misread). Gathers the four ink plates and returns THREE converted RGB
-// planes, in the source's own width. The raw readers above are unchanged on
-// the same frame -- they still give you the four plates.
-fn read_planes_rgb_u8(mmap, frame, order) -> Result<Vec<Vec<u8>>>;
-fn read_planes_rgb_u16(mmap, frame, order) -> Result<Vec<Vec<u16>>>;
-fn read_plane_rgb_u8(mmap, frame, order, component: usize) -> Result<Vec<u8>>;
-fn read_plane_rgb_u16(mmap, frame, order, component: usize) -> Result<Vec<u16>>;
-```
-
-Every reader above also has a **`*_into` variant** (`read_frame_u16_into(...,
-&mut buf)`, `read_planes_u8_into(..., &mut planes)`, ...) that decodes into a
-caller-provided buffer, reusing its allocation — for hot per-frame loops this
-skips the allocation, the zero-fill, and fresh-page faults of a new `Vec`
-every frame. For uncompressed predictor-free frames the `_into` paths convert
-each strip **straight from the mapping into the output** (a plain memcpy in
-the native-order case) with no intermediate assembly buffer at all; compressed
-strips likewise decompress directly into their row ranges, single-pass.
-
-`Frame::touch()` (also `TiffStack::prefetch_frame(&frame)`, its old name) is a
-performance hint that touches the frame's mapped pages so a subsequent decode
-doesn't stall on page faults — call it from a read-ahead thread for the *next*
-frame (first-touch faults are cheap on Linux but cost real time on Windows).
-
-```rust
-
-// Actual min/max of a 32- or 64-bit frame's raw values (for auto-ranging the
-// display); `None` for 8/16-bit frames (use their native integer min/max).
-fn frame_float_minmax(mmap, frame, order) -> Result<Option<(f32, f32)>>;
-
-// Eager counterparts: decode *every* frame at once, in parallel across frames,
-// into owned buffers (one per frame). For consumers that need the whole stack
-// resident in RAM rather than scrubbing it lazily (see "Design & prior art").
-// `_u16` covers any depth (8-bit is widened, 32/64-bit rescaled); `_u8` is the
-// half-memory raw-byte loader for unsigned 8-bit stacks; `_f32` is raw float.
-fn preload_frames_u16(stack: &TiffStack, float_range: Option<(f32, f32)>) -> Result<Vec<Vec<u16>>>;
-fn preload_frames_u8(stack: &TiffStack) -> Result<Vec<Vec<u8>>>;   // unsigned 8-bit stacks
-fn preload_frames_f32(stack: &TiffStack) -> Result<Vec<Vec<f32>>>;
+// Every frame's plane 0 at once, in parallel across frames, into buffers of
+// its own: for consumers that need the whole stack resident in RAM rather than
+// scrubbing it lazily (see "Design & prior art"). Any units; a Stored preload
+// is for 4- and 8-bit stacks, the half-memory raw-byte loader. Like every
+// preload it gives plane 0, so of an 8-bit RGB stack the red plane: the frame
+// interleaved as stored is Frame::stored_frame's. If several frames fail, the
+// error is one of theirs, not necessarily the first frame's.
+fn preload<U: Units>(&self, units: U) -> Result<Vec<Vec<U::Sample>>>;   // on TiffStack
 ```
 
 To index a plane in a hyperstack (ImageJ's default `xyczt` order, channel
@@ -629,8 +581,8 @@ the reader's indexing.
   beyond the photometric base declared in `ExtraSamples` — standard TIFF6
   any reader accepts (libtiff, ImageJ, this crate).
 - The uncompressed default (single strip, native order) is **exactly this
-  reader's zero-copy path**: `read_frame_u16`/`_u8`/`_f32` borrow straight
-  from the mapping, no decode pass. Verified by round-trip tests.
+  reader's zero-copy path**: `Frame::read` hands a plane back borrowed
+  straight from the mapping, no decode pass. Verified by round-trip tests.
 - Pixel data streams to the sink as frames arrive; `finish()` buffers only
   the IFD tables (~150 bytes/frame) and seeks once, to patch the header.
 - **BigTIFF is automatic:** files are classic TIFF while they fit under the
@@ -731,14 +683,13 @@ for downstream batch processing (e.g. aerial/remote-sensing recognition).
 | --- | --- | --- |
 | Memory-mapped access | yes | yes |
 | Eager full-stack load at open | yes (the point) | no — lazy / on-demand |
-| Parallel **across frames** | yes (thread pool) | opt-in (`preload_frames_*`) |
+| Parallel **across frames** | yes (thread pool) | opt-in (`TiffStack::preload`) |
 | Parallel **within a frame** | no | yes (rayon, adaptive) |
 | Zero-copy for uncompressed | no (always copies) | yes |
 
 If you do want the paper's load-everything-at-once behavior, `fast-tiff-lib` offers
-it explicitly via `preload_frames_u16` / `preload_frames_u8` / `preload_frames_f32`
-— they decode all frames in parallel across frames into owned buffers — while the
-default path stays lazy and zero-copy.
+it explicitly via `TiffStack::preload` — it decodes all frames in parallel across
+frames into owned buffers — while the default path stays lazy and zero-copy.
 
 ## Testing
 
@@ -771,8 +722,8 @@ rustc 1.96.
   each run's fastest reader — ahead of tiff-rs (2.2×). TinyTIFF leads the
   uncompressed-only subset it supports (see the caveat below).
 - **Outright wins:** PackBits (46 µs vs tiff-rs's 4 200 µs per frame, ≈90×)
-  and compressed RGB with predictor (the fused `read_planes_*` path).
-- **Batch loading:** `preload_frames_*` (rayon, across frames) wins 17 of its
+  and compressed RGB with predictor (the fused all-planes `read_into` path).
+- **Batch loading:** `TiffStack::preload` (rayon, across frames) wins 17 of its
   39 runs — the fastest way to slurp a compressed stack into RAM.
 - **Writer throughput:** ≈2.7 GB/s uncompressed, 1.0 GB/s PackBits,
   460 MB/s ZSTD, 150 MB/s Deflate, 115 MB/s LZW.
@@ -975,8 +926,8 @@ What a C caller should know:
   `ftl_writer_create` on a target with no filesystem, and for ZSTD without
   `codec-zstd`.
 - **Not here:** the display side of the metadata (LUTs, contrast windows,
-  display helpers), partial-frame reads (`crop`, row bands), prefetch,
-  `preload_frames_*`, and writing to memory.
+  display helpers), partial-frame reads (`Frame::crop`), `Frame::touch`,
+  `TiffStack::preload`, and writing to memory.
 - **One header per version.** The header describes the library it shipped
   with; check `ftl_version()` if they may have come apart.
 - **Licence.** The library is MPL-2.0, which is file-level: a C or C++ program

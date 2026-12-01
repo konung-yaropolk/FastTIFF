@@ -1,6 +1,6 @@
 # Fuzzing `fast-tiff-lib`
 
-`TiffStack::from_bytes` and the `read_*` decoders take **completely untrusted
+`TiffStack::from_bytes` and the `Frame` reads take **completely untrusted
 bytes**. For any input at all, the only acceptable outcomes are `Ok` or `Err`.
 Three things are not acceptable:
 
@@ -20,13 +20,18 @@ nightly toolchain.
 - **`tiff_open`** — indexing only: header parse, IFD-chain walk, metadata
   (ImageJ `key=value` + binary block, OME-XML). Fast, so it explores the parser
   deeply.
-- **`tiff_decode`** — everything `tiff_open` does, then pulls pixels through
-  *every* public reader, the CMYK converting ones included, and through row
-  bands (`FrameInfo::crop_rows`) — which reach those same readers with a
-  spliced strip table the open path never validated. This is the one that exercises the size arithmetic
-  (`width × height × samples_per_pixel × bytes_per_sample` from file-declared
-  values), the per-codec strip paths, the predictor undo, and the chunky/planar
-  plane gathers.
+- **`tiff_decode`** — everything `tiff_open` does, then pulls the pixels of
+  frame 0 through *every* `Frame` read: every unit, the CMYK conversions
+  included, and several planes, into fresh buffers and into junk, through one
+  `DecodeScratch` kept dirty throughout. Then the same through its crops
+  (`Frame::crop`: rows, regions and sampled bands), which reach those same
+  reads with a spliced strip table the open path never validated. This is the
+  one that exercises the size arithmetic (`width × height × samples_per_pixel ×
+  bytes_per_sample` from file-declared values), the per-codec strip paths, the
+  predictor undo, and the chunky/planar plane gathers. Its reads of a frame are
+  made within a budget of what they decode, each kind of read with its own
+  share, so an input declaring a frame of tens of megabytes is read a few times
+  rather than thousands.
 
 ## Running
 
@@ -93,7 +98,12 @@ Once you have a crashing input, drop it in `../tests/fuzz-regressions/`. That
 directory is replayed by `tests/it/fuzz_regressions.rs` through the same reader
 sequence as the `tiff_decode` target, on stable and on every platform, as part
 of the ordinary `cargo test` run — so the bug stays fixed even for contributors
-who never run the fuzzer.
+who never run the fuzzer. The digest oracles that sweep that directory too (the
+C readers', the viewer's decode and batch reads', the deconvolve PSF's) then
+fail on a file they hold no digest for: add the ones a run with
+`FASTTIFF_PRINT_DIGESTS=1` prints. An input the *target* was slow on, rather
+than the library, goes in `../tests/fuzz-slow-units/` instead, which only the
+replay reads.
 
 ## Seeds
 

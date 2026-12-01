@@ -12,8 +12,9 @@
 use crate::common;
 use common::open_tiff;
 
-use fast_tiff_lib::read_frame_u16;
-use std::borrow::Cow;
+use crate::common::reads;
+use fast_tiff_lib::units::Display;
+use fast_tiff_lib::Frame;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -111,21 +112,15 @@ fn single_ifd_contiguous_stack_expands_to_virtual_frames() {
     );
     assert_eq!(stack.meta.frames, 3);
     for i in 0..3u16 {
-        let got = read_frame_u16(
-            &stack.data,
-            &stack.frames[i as usize],
-            stack.byte_order,
-            None,
-        )
-        .unwrap();
-        assert_eq!(
-            got.as_ref(),
-            &[i * 100, i * 100 + 1, i * 100 + 2, i * 100 + 3]
-        );
+        let got = reads::plane(&stack.frame(i as usize).unwrap(), Display::default(), 0).unwrap();
+        assert_eq!(&got[..], &[i * 100, i * 100 + 1, i * 100 + 2, i * 100 + 3]);
         // Virtual frames are single uncompressed native strips: zero-copy.
         #[cfg(target_endian = "little")]
         assert!(
-            matches!(got, Cow::Borrowed(_)),
+            stack
+                .frame(i as usize)
+                .unwrap()
+                .borrows(Display::default(), 0),
             "virtual frame {i} should be zero-copy"
         );
     }
@@ -145,10 +140,15 @@ fn truncated_contiguous_stack_clamps_to_available_frames() {
     // and every synthesized frame must decode within the file.
     assert!(stack.frames.len() >= 3 && stack.frames.len() <= 5);
     for f in &stack.frames {
-        assert!(read_frame_u16(&stack.data, f, stack.byte_order, None).is_ok());
+        assert!(reads::plane(
+            &Frame::new(&stack.data, f, stack.byte_order),
+            Display::default(),
+            0
+        )
+        .is_ok());
     }
-    let got = read_frame_u16(&stack.data, &stack.frames[2], stack.byte_order, None).unwrap();
-    assert_eq!(got.as_ref(), &[200, 201, 202, 203]);
+    let got = reads::plane(&stack.frame(2).unwrap(), Display::default(), 0).unwrap();
+    assert_eq!(&got[..], &[200, 201, 202, 203]);
 }
 
 #[test]
@@ -166,6 +166,6 @@ fn multi_ifd_files_are_not_touched_by_the_expansion() {
 
     let stack = open_tiff(&path).unwrap();
     assert_eq!(stack.frames.len(), 2);
-    let got = read_frame_u16(&stack.data, &stack.frames[1], stack.byte_order, None).unwrap();
-    assert_eq!(got.as_ref(), &[5, 6, 7, 8]);
+    let got = reads::plane(&stack.frame(1).unwrap(), Display::default(), 0).unwrap();
+    assert_eq!(&got[..], &[5, 6, 7, 8]);
 }

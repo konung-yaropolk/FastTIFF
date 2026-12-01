@@ -1,22 +1,26 @@
 //! The decode core against the decoder it replaced, bit for bit.
 //!
 //! [`old`] is the decoder as it was at 3492148, kept verbatim (see its header)
-//! as scaffolding until the old readers go. Every frame here — every fixture,
-//! every fuzz regression and seed, and a synthetic matrix of depths, signs,
-//! byte orders, sample counts, interleavings, strip layouts, tiles,
-//! predictors and codecs — is read through every old reader and through its
-//! wrapper over the core, and through the [`Frame`] API in every unit, plane
-//! selection and crop, into fresh, dirty and exact destinations, with parallel
-//! decoding off and on. The answers must be the same: equal samples, equal
-//! [`DisplayMap`]s, and an error of the same kind where the old one failed.
+//! as the oracle: the readers it held were wrappers over the core from item
+//! 25a and went in 25e, and this is what the core is still held to. Every
+//! frame here — every fixture, every fuzz regression and seed, and a synthetic
+//! matrix of depths, signs, byte orders, sample counts, interleavings, strip
+//! layouts, tiles, predictors and codecs — is read through the [`Frame`] API
+//! in every unit, plane selection and crop, into fresh, dirty and exact
+//! destinations, with parallel decoding off and on, and through the old
+//! readers of the same thing. The answers must be the same: equal samples,
+//! equal [`DisplayMap`]s, and an error of the same kind where the old one
+//! failed. So must the whole-stack preloads.
 //!
 //! One kind of difference is allowed, and only where the old decoder
 //! disagreed with itself. Its single-sample fast paths (`read_frame_u16_into`,
 //! `read_frame_f32_into`, `read_frame_u8_into`, `read_frame_bytes_into`, and the
 //! single-strip borrows) walked a tiled frame's tiles as if they were strips,
-//! and refused a whole-frame strip whose RowsPerStrip undersold it, where its
-//! general path read both correctly. There the core must give what the old
-//! general path gave.
+//! and refused a whole-frame strip whose RowsPerStrip undersold it — or, from
+//! a `FrameInfo` built by hand, read a lone strip whose byte count undersold
+//! the frame — where its general path read both as they are. There the core
+//! must give what the old general path gave. (A file opened through the index
+//! has an undersold lone strip repaired, for every read: `tests/it/frame.rs`.)
 //!
 //! The rest of what differs by design is held apart, each to an answer of its
 //! own rather than the old one:
@@ -45,6 +49,7 @@ use crate::display::DisplayMap;
 use crate::frame::FrameBytes;
 use crate::ifd::ByteOrder;
 use crate::index::{Compression, FrameInfo, SampleFormat, TiffStack};
+use crate::test_reads as reads;
 use crate::units::{CmykRgb16, CmykRgb8, Display, File, Stored};
 use crate::{Crop, DecodeScratch, DisplayMaps, ErrorKind, Frame, Pixels, Result};
 use std::fmt::Debug;
@@ -157,96 +162,17 @@ fn swap_all(mut v: Vec<u8>, sb: usize) -> Vec<u8> {
 
 /// Every read of `info` over `file`, old against new.
 fn compare_frame(file: &[u8], info: &FrameInfo, order: ByteOrder, label: &str) {
-    let spp = spp_of(info);
-    let planes: Vec<usize> = [0usize, 1, 2, 3, 7]
-        .into_iter()
-        .filter(|&p| p <= spp)
-        .collect();
     let other = match order {
         ByteOrder::Little => ByteOrder::Big,
         ByteOrder::Big => ByteOrder::Little,
     };
-    let ranges = [None, Some((-1000.0f32, 5000.0f32)), Some((3.0, 3.0))];
-
-    // --- the old readers against their wrappers --------------------------
-    for range in ranges {
-        let l = format!("{label} range {range:?}");
-        let old_general = old::read_plane_u16(file, info, order, range, 0);
-        same_or_fixed(
-            &format!("{l} read_frame_u16"),
-            &old::read_frame_u16(file, info, order, range).map(|c| c.into_owned()),
-            &old_general,
-            &super::read_frame_u16(file, info, order, range).map(|c| c.into_owned()),
-        );
-        let into = |f: &dyn Fn(&mut Vec<u16>) -> Result<DisplayMap>, fill: Vec<u16>| {
-            let mut v = fill;
-            f(&mut v).map(|m| (map_bits(m), v))
-        };
-        let old_into = into(
-            &|v| old::read_frame_u16_into(file, info, order, range, v),
-            Vec::new(),
-        );
-        let old_general_into = into(
-            &|v| old::read_plane_u16_into(file, info, order, range, 0, v),
-            Vec::new(),
-        );
-        for fill in [Vec::new(), dirty(0xA5A5u16, 7)] {
-            same_or_fixed(
-                &format!("{l} read_frame_u16_into"),
-                &old_into,
-                &old_general_into,
-                &into(
-                    &|v| super::read_frame_u16_into(file, info, order, range, v),
-                    fill,
-                ),
-            );
-        }
-        for &p in &planes {
-            same(
-                &format!("{l} read_plane_u16 {p}"),
-                &old::read_plane_u16(file, info, order, range, p),
-                &super::read_plane_u16(file, info, order, range, p),
-            );
-            same(
-                &format!("{l} read_plane_u16_into {p}"),
-                &into(
-                    &|v| old::read_plane_u16_into(file, info, order, range, p, v),
-                    Vec::new(),
-                ),
-                &into(
-                    &|v| super::read_plane_u16_into(file, info, order, range, p, v),
-                    dirty(0x5A5A, 3),
-                ),
-            );
-        }
-        same(
-            &format!("{l} read_planes_u16"),
-            &old::read_planes_u16(file, info, order, range),
-            &super::read_planes_u16(file, info, order, range),
-        );
-        let mut reused = vec![dirty(1u16, 5); 2];
-        same(
-            &format!("{l} read_planes_u16_into"),
-            &old::read_planes_u16(file, info, order, range),
-            &super::read_planes_u16_into(file, info, order, range, &mut reused).map(|()| reused),
-        );
-    }
-
-    let old_u8 = old::read_frame_u8(file, info, order).map(|c| c.into_owned());
-    same(
-        &format!("{label} read_frame_u8"),
-        &old_u8,
-        &super::read_frame_u8(file, info, order).map(|c| c.into_owned()),
-    );
-    let mut v = Vec::new();
-    let old_u8_into = old::read_frame_u8_into(file, info, order, &mut v).map(|()| v);
-    let mut v = dirty(0xA5u8, 11);
-    same_or_fixed(
-        &format!("{label} read_frame_u8_into"),
-        &old_u8_into,
-        &old_u8,
-        &super::read_frame_u8_into(file, info, order, &mut v).map(|()| v),
-    );
+    let frame = Frame::new(file, info, order);
+    // The whole frame as the file lays it out, against the old reader of
+    // that — or, where that reader's fast path disagreed with the general
+    // path, against the general one.
+    let old_cow = old::read_frame_u8(file, info, order);
+    let old_borrowed = matches!(old_cow, Ok(std::borrow::Cow::Borrowed(_)));
+    let old_u8 = old_cow.map(|c| c.into_owned());
     for want in [order, other] {
         let mut v = Vec::new();
         let old_bytes = old::read_frame_bytes_into(file, info, order, want, &mut v).map(|()| v);
@@ -258,16 +184,6 @@ fn compare_frame(file: &[u8], info: &FrameInfo, order: ByteOrder, label: &str) {
             }
         });
         let general = general.map_err(|e| crate::Error::new(e.kind(), e.to_string()));
-        let mut v = dirty(0x11u8, 3);
-        let new = super::read_frame_bytes_into(file, info, order, want, &mut v).map(|()| v);
-        same_or_fixed(
-            &format!("{label} read_frame_bytes_into {want:?}"),
-            &old_bytes,
-            &general,
-            &new,
-        );
-        // And the Frame API's own whole-frame read.
-        let frame = Frame::new(file, info, order);
         let new = frame.stored_frame_len().and_then(|n| {
             let mut out = vec![0xC3u8; n];
             frame
@@ -280,104 +196,31 @@ fn compare_frame(file: &[u8], info: &FrameInfo, order: ByteOrder, label: &str) {
             &general,
             &new,
         );
-    }
-    for &p in &planes {
-        same(
-            &format!("{label} read_plane_u8 {p}"),
-            &old::read_plane_u8(file, info, order, p),
-            &super::read_plane_u8(file, info, order, p),
+        // Borrowed where the file holds it as it is, and wherever the old
+        // reader borrowed it.
+        let mut out = dirty(0x77u8, 5);
+        let mut borrowed = false;
+        let new = frame
+            .stored_frame(want, &mut out, &mut DecodeScratch::new())
+            .map(|px| {
+                if px.is_source() {
+                    assert_borrowed_from(file, &px, label);
+                    borrowed = true;
+                }
+                px.to_vec()
+            });
+        same_or_fixed(
+            &format!("{label} stored_frame {want:?}"),
+            &old_bytes,
+            &general,
+            &new,
         );
-        let mut v = dirty(9u8, 2);
-        same(
-            &format!("{label} read_plane_u8_into {p}"),
-            &old::read_plane_u8(file, info, order, p),
-            &super::read_plane_u8_into(file, info, order, p, &mut v).map(|()| v),
-        );
-    }
-    same(
-        &format!("{label} read_planes_u8"),
-        &old::read_planes_u8(file, info, order),
-        &super::read_planes_u8(file, info, order),
-    );
-    let mut reused = vec![dirty(3u8, 1); 5];
-    same(
-        &format!("{label} read_planes_u8_into"),
-        &old::read_planes_u8(file, info, order),
-        &super::read_planes_u8_into(file, info, order, &mut reused).map(|()| reused),
-    );
-
-    let old_f32_general = bits_r(old::read_plane_f32(file, info, order, 0));
-    same_or_fixed(
-        &format!("{label} read_frame_f32"),
-        &bits_r(old::read_frame_f32(file, info, order).map(|c| c.into_owned())),
-        &old_f32_general,
-        &bits_r(super::read_frame_f32(file, info, order).map(|c| c.into_owned())),
-    );
-    let mut v = Vec::new();
-    let old_f32_into = bits_r(old::read_frame_f32_into(file, info, order, &mut v).map(|()| v));
-    let mut v = dirty(f32::NAN, 4);
-    same_or_fixed(
-        &format!("{label} read_frame_f32_into"),
-        &old_f32_into,
-        &old_f32_general,
-        &bits_r(super::read_frame_f32_into(file, info, order, &mut v).map(|()| v)),
-    );
-    for &p in &planes {
-        same(
-            &format!("{label} read_plane_f32 {p}"),
-            &bits_r(old::read_plane_f32(file, info, order, p)),
-            &bits_r(super::read_plane_f32(file, info, order, p)),
-        );
-        let mut v = dirty(-7.5f32, 9);
-        same(
-            &format!("{label} read_plane_f32_into {p}"),
-            &bits_r(old::read_plane_f32(file, info, order, p)),
-            &bits_r(super::read_plane_f32_into(file, info, order, p, &mut v).map(|()| v)),
-        );
-    }
-    let planes_bits =
-        |r: Result<Vec<Vec<f32>>>| r.map(|v| v.iter().map(|p| bits(p)).collect::<Vec<_>>());
-    same(
-        &format!("{label} read_planes_f32"),
-        &planes_bits(old::read_planes_f32(file, info, order)),
-        &planes_bits(super::read_planes_f32(file, info, order)),
-    );
-    let mut reused = vec![dirty(1.0f32, 3); 4];
-    same(
-        &format!("{label} read_planes_f32_into"),
-        &planes_bits(old::read_planes_f32(file, info, order)),
-        &planes_bits(super::read_planes_f32_into(file, info, order, &mut reused).map(|()| reused)),
-    );
-    same(
-        &format!("{label} frame_float_minmax"),
-        &old::frame_float_minmax(file, info, order).map(range_bits),
-        &super::frame_float_minmax(file, info, order).map(range_bits),
-    );
-    same(
-        &format!("{label} read_planes_rgb_u8"),
-        &old::read_planes_rgb_u8(file, info, order),
-        &super::read_planes_rgb_u8(file, info, order),
-    );
-    same(
-        &format!("{label} read_planes_rgb_u16"),
-        &old::read_planes_rgb_u16(file, info, order),
-        &super::read_planes_rgb_u16(file, info, order),
-    );
-    for p in [0usize, 2, 5] {
-        same(
-            &format!("{label} read_plane_rgb_u8 {p}"),
-            &old::read_plane_rgb_u8(file, info, order, p),
-            &super::read_plane_rgb_u8(file, info, order, p),
-        );
-        same(
-            &format!("{label} read_plane_rgb_u16 {p}"),
-            &old::read_plane_rgb_u16(file, info, order, p),
-            &super::read_plane_rgb_u16(file, info, order, p),
-        );
+        if want == order && old_borrowed && new.is_ok() {
+            assert!(borrowed, "{label}: the old reader borrowed the frame");
+        }
     }
 
-    // --- the Frame API against the old readers ----------------------------
-    compare_frame_api(&Frame::new(file, info, order), file, info, order, label);
+    compare_frame_api(&frame, file, info, order, label);
 }
 
 /// The [`Frame`] reads, every unit and plane, against the old readers of the
@@ -397,7 +240,7 @@ fn compare_frame_api(
     warm.pieces = vec![vec![0xEE; 3], vec![0x77; 100]];
     warm.native = vec![0x99; 17];
 
-    for range in [None, Some((-1000.0f32, 5000.0f32))] {
+    for range in [None, Some((-1000.0f32, 5000.0f32)), Some((3.0, 3.0))] {
         let units = Display { range };
         let l = format!("{label} Display {range:?}");
         for p in 0..=spp {
@@ -725,6 +568,69 @@ fn compare_with_crops(file: &[u8], info: &FrameInfo, order: ByteOrder, label: &s
     }
 }
 
+/// [`TiffStack::preload`] in every unit against the old preloads: plane 0
+/// of every frame, as `preload_frames_u16` and `preload_frames_f32` gave it,
+/// and as `preload_frames_u8` gave a 4- or 8-bit single-sample stack — or,
+/// where the old single-sample fast path each of them read through disagreed
+/// with the old general path, as the general path gave it. A `Stored` preload
+/// of any other depth is refused now, where the old one gave the frames'
+/// bytes; and of a multi-sample 8-bit stack it is plane 0 like every other
+/// preload, where the old one gave the whole interleaved frame (which
+/// [`Frame::stored_frame`] gives).
+fn compare_preloads(stack: &TiffStack, name: &str) {
+    let (b, o) = (&stack.data[..], stack.byte_order);
+    let general = |f: &dyn Fn(&FrameInfo) -> Result<Vec<u16>>| -> Result<Vec<Vec<u16>>> {
+        stack.frames.iter().map(f).collect()
+    };
+    for range in [None, Some((-1000.0f32, 5000.0f32))] {
+        same_or_fixed(
+            &format!("{name} preload Display {range:?}"),
+            &old::preload_frames_u16(stack, range),
+            &general(&|f| old::read_plane_u16(b, f, o, range, 0)),
+            &stack.preload(Display { range }),
+        );
+    }
+    let f = |r: Result<Vec<Vec<f32>>>| r.map(|v| v.iter().map(|p| bits(p)).collect::<Vec<_>>());
+    same_or_fixed(
+        &format!("{name} preload File"),
+        &f(old::preload_frames_f32(stack)),
+        &f(stack
+            .frames
+            .iter()
+            .map(|i| old::read_plane_f32(b, i, o, 0))
+            .collect()),
+        &f(stack.preload(File)),
+    );
+    let Some(info) = stack.frames.first() else {
+        return;
+    };
+    let planes0: Result<Vec<Vec<u8>>> = stack
+        .frames
+        .iter()
+        .map(|f| old::read_plane_u8(b, f, o, 0))
+        .collect();
+    for want in [ByteOrder::Little, ByteOrder::Big] {
+        let new = stack.preload(Stored(want));
+        if !matches!(info.bits_per_sample, 4 | 8) {
+            assert_eq!(
+                new.map(drop).unwrap_err().kind(),
+                ErrorKind::InvalidInput,
+                "{name} preload Stored of {}-bit samples",
+                info.bits_per_sample
+            );
+        } else if spp_of(info) == 1 {
+            same_or_fixed(
+                &format!("{name} preload Stored({want:?})"),
+                &old::preload_frames_u8(stack),
+                &planes0,
+                &new,
+            );
+        } else {
+            same(&format!("{name} preload Stored({want:?})"), &planes0, &new);
+        }
+    }
+}
+
 // --------------------------------------------------------------- fixtures
 
 fn tifs_in(dir: &Path) -> Vec<std::path::PathBuf> {
@@ -760,15 +666,16 @@ fn compare_fixtures(dir: &str) -> usize {
             // The old decoder takes seconds a read here in a debug build, so
             // only the readers that reach its tiles, once each.
             let (b, f, o) = (&stack.data[..], &stack.frames[0], stack.byte_order);
+            let frame = stack.frame(0).unwrap();
             same(
-                &format!("{name} read_planes_u8"),
+                &format!("{name} Stored all"),
                 &old::read_planes_u8(b, f, o),
-                &super::read_planes_u8(b, f, o),
+                &reads::all(&frame, Stored(o)),
             );
             same(
-                &format!("{name} read_planes_u16"),
+                &format!("{name} Display all"),
                 &old::read_planes_u16(b, f, o, None),
-                &super::read_planes_u16(b, f, o, None),
+                &reads::all(&frame, Display::default()),
             );
             seen += 1;
             continue;
@@ -788,22 +695,7 @@ fn compare_fixtures(dir: &str) -> usize {
                 );
             }
         }
-        same(
-            &format!("{name} preload u16"),
-            &old::preload_frames_u16(&stack, None),
-            &super::preload_frames_u16(&stack, None),
-        );
-        same(
-            &format!("{name} preload u8"),
-            &old::preload_frames_u8(&stack),
-            &super::preload_frames_u8(&stack),
-        );
-        let f = |r: Result<Vec<Vec<f32>>>| r.map(|v| v.iter().map(|p| bits(p)).collect::<Vec<_>>());
-        same(
-            &format!("{name} preload f32"),
-            &f(old::preload_frames_f32(&stack)),
-            &f(super::preload_frames_f32(&stack)),
-        );
+        compare_preloads(&stack, &name);
         seen += 1;
     }
     seen
@@ -1552,10 +1444,7 @@ fn compare_large(which: usize) {
             let mut v = Vec::new();
             let old = old::read_frame_bytes_into(&file, &info, spec.order, ByteOrder::Big, &mut v)
                 .map(|()| v);
-            let mut v = vec![1u8; 3];
-            let new =
-                super::read_frame_bytes_into(&file, &info, spec.order, ByteOrder::Big, &mut v)
-                    .map(|()| v);
+            let new = reads::stored_frame(&frame, ByteOrder::Big);
             same(&format!("{label} stored frame"), &old, &new);
             same(
                 &format!("{label} value_range"),
@@ -1566,7 +1455,7 @@ fn compare_large(which: usize) {
                 same(
                     &format!("{label} cmyk"),
                     &old::read_planes_rgb_u8(&file, &info, spec.order),
-                    &super::read_planes_rgb_u8(&file, &info, spec.order),
+                    &reads::all(&frame, CmykRgb8),
                 );
             }
         }
@@ -1765,31 +1654,25 @@ fn four_bit_tiles_read_as_the_same_image_in_strips() {
                     .into_owned();
                 let want_f32: Vec<u32> = want.iter().map(|&v| f32::from(v).to_bits()).collect();
 
-                let cow = super::read_frame_u8(&file, &info, order).unwrap();
-                assert_eq!(&*cow, &want[..], "{l} read_frame_u8");
-                let mut v = dirty(0xA5u8, 3);
-                super::read_frame_u8_into(&file, &info, order, &mut v).unwrap();
-                assert_eq!(v, want, "{l} read_frame_u8_into");
-                for p in [0, 3] {
-                    let plane = super::read_plane_u8(&file, &info, order, p).unwrap();
-                    assert_eq!(plane, want, "{l} read_plane_u8 {p}");
-                    let plane = super::read_plane_f32(&file, &info, order, p).unwrap();
-                    assert_eq!(bits(&plane), want_f32, "{l} read_plane_f32 {p}");
-                }
-                // The all-planes 8-bit reader never took 4-bit samples.
-                same(
-                    &format!("{l} read_planes_u8"),
-                    &old::read_planes_u8(&strips, &strips_info, order),
-                    &super::read_planes_u8(&file, &info, order),
+                // Plane 0 is the image: 4-bit is single-sample, and a plane
+                // past it is refused rather than clamped to it.
+                let f = Frame::new(&file, &info, order);
+                assert_eq!(
+                    reads::plane(&f, Stored(order), 3).unwrap_err().kind(),
+                    ErrorKind::InvalidInput,
+                    "{l} plane 3"
                 );
-                let planes = super::read_planes_f32(&file, &info, order).unwrap();
-                assert_eq!(bits(&planes[0]), want_f32, "{l} read_planes_f32");
-                let cow = super::read_frame_f32(&file, &info, order).unwrap();
-                assert_eq!(bits(&cow), want_f32, "{l} read_frame_f32");
+                assert_eq!(
+                    reads::all(&f, File).map(|p| bits(&p[0])).unwrap(),
+                    want_f32,
+                    "{l} File all"
+                );
                 for to in [ByteOrder::Little, ByteOrder::Big] {
-                    let mut v = dirty(1u8, 2);
-                    super::read_frame_bytes_into(&file, &info, order, to, &mut v).unwrap();
-                    assert_eq!(v, want, "{l} read_frame_bytes_into {to:?}");
+                    assert_eq!(
+                        reads::stored_frame(&f, to).unwrap(),
+                        want,
+                        "{l} stored_frame_into {to:?}"
+                    );
                 }
 
                 let frame = Frame::new(&file, &info, order);
@@ -1888,13 +1771,14 @@ fn a_long_run_is_swapped_and_flipped_however_it_is_copied() {
     }
 }
 
-/// A lone uncompressed strip whose byte count undersells its frame: the old
-/// single-strip borrows read the frame's size from the strip's offset
-/// whatever the count said, and their wrappers still do for a `FrameInfo`
-/// built by hand. (The indexer repairs such a count when it opens a file, for
-/// every reader: `tests/it/frame.rs`.)
+/// A lone uncompressed strip whose byte count undersells its frame, in a
+/// `FrameInfo` built by hand: the old single-strip borrows read the frame's
+/// size from the strip's offset whatever the count said, and the old general
+/// path refused it. The core gives what the general path gave. (The indexer
+/// repairs such a count when it opens a file, for every read:
+/// `tests/it/frame.rs`.)
 #[test]
-fn an_undersold_single_strip_reads_as_the_old_borrow_read_it() {
+fn an_undersold_single_strip_reads_as_the_old_general_path_read_it() {
     use SampleFormat::*;
     for (depth, format) in [(16, UnsignedInt), (32, Float)] {
         let spec = Spec {
@@ -1916,18 +1800,19 @@ fn an_undersold_single_strip_reads_as_the_old_borrow_read_it() {
             info.strip_byte_counts = vec![count].into();
             let l = format!("{depth}-bit, {count} of {need} bytes");
             let order = spec.order;
-            if depth == 16 {
-                let old = old::read_frame_u16(&file, &info, order, None).map(|c| c.into_owned());
-                assert!(old.is_ok(), "{l}: the old borrow read it");
-                let new = super::read_frame_u16(&file, &info, order, None).map(|c| c.into_owned());
-                same(&format!("{l} read_frame_u16"), &old, &new);
-            } else {
-                let old = bits_r(old::read_frame_f32(&file, &info, order).map(|c| c.into_owned()));
-                assert!(old.is_ok(), "{l}: the old borrow read it");
-                let new =
-                    bits_r(super::read_frame_f32(&file, &info, order).map(|c| c.into_owned()));
-                same(&format!("{l} read_frame_f32"), &old, &new);
-            }
+            let frame = Frame::new(&file, &info, order);
+            same_or_fixed(
+                &format!("{l} Display"),
+                &old::read_frame_u16(&file, &info, order, None).map(|c| c.into_owned()),
+                &old::read_plane_u16(&file, &info, order, None, 0),
+                &reads::plane(&frame, Display::default(), 0),
+            );
+            same_or_fixed(
+                &format!("{l} File"),
+                &bits_r(old::read_frame_f32(&file, &info, order).map(|c| c.into_owned())),
+                &bits_r(old::read_plane_f32(&file, &info, order, 0)),
+                &bits_r(reads::plane(&frame, File, 0)),
+            );
         }
     }
 }

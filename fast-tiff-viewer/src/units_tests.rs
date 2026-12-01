@@ -4,14 +4,13 @@
 //! texture can agree with each other and both be off from the pixels by the
 //! same factor. So besides the round trips, these decode real frames of every
 //! sample type through the reader each channel kind uses and check that
-//! [`SampleUnits`] reads a texture sample back as the value `read_plane_f32`
+//! [`SampleUnits`] reads a texture sample back as the value a `File` read
 //! gives for the same pixel.
 
 use super::*;
 use crate::document::Document;
 use fast_tiff_lib::{
-    read_frame_f32, read_frame_u16, read_frame_u8, SampleType, StackMetaWrite, TiffStack,
-    TiffWriter, WriterOptions,
+    DecodeScratch, SampleType, StackMetaWrite, TiffStack, TiffWriter, WriterOptions,
 };
 use std::io::Cursor;
 
@@ -225,22 +224,42 @@ fn one_plane_bytes(sample: SampleType, values: &[f64]) -> Vec<u8> {
 fn check_against_the_decoder(sample: SampleType, values: &[f64]) {
     let bytes = one_plane_bytes(sample, values);
     let tiff = TiffStack::from_bytes(bytes.clone()).unwrap();
-    let file = read_frame_f32(&tiff.data, &tiff.frames[0], tiff.byte_order).unwrap();
+    let frame = tiff.frame(0).unwrap();
+    let mut scratch = DecodeScratch::new();
+    let (mut file, mut shown, mut stored) = (Vec::new(), Vec::new(), Vec::new());
+    let (file, ()) = frame
+        .read(fast_tiff_lib::units::File, 0, &mut file, &mut scratch)
+        .unwrap();
     let stack = Document::from_bytes(bytes, "units.tif".into(), false).unwrap();
     let s = stack.display.settings()[0];
-    let (data, order, frame) = (&tiff.data, tiff.byte_order, &tiff.frames[0]);
+    // What each texture format is uploaded from: the stored bytes, the display
+    // scale, or the file's own values.
     let texture: Vec<f32> = match s.kind() {
-        ChannelKind::Int8 => read_frame_u8(data, frame, order)
+        ChannelKind::Int8 => frame
+            .read(
+                fast_tiff_lib::units::Stored(tiff.byte_order),
+                0,
+                &mut stored,
+                &mut scratch,
+            )
             .unwrap()
+            .0
             .iter()
             .map(|&v| v as f32)
             .collect(),
-        ChannelKind::Int16 => read_frame_u16(data, frame, order, None)
+        ChannelKind::Int16 => frame
+            .read(
+                fast_tiff_lib::units::Display::default(),
+                0,
+                &mut shown,
+                &mut scratch,
+            )
             .unwrap()
+            .0
             .iter()
             .map(|&v| v as f32)
             .collect(),
-        ChannelKind::Float => read_frame_f32(data, frame, order).unwrap().to_vec(),
+        ChannelKind::Float => file.to_vec(),
     };
     // A rescaled texture is quantized to steps of its range over the 16-bit
     // scale; every other one holds the file's values exactly.
