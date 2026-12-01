@@ -1,3 +1,12 @@
+//! The single-file decoder as it was at 3492148, the oracle the decode core
+//! is held to bit for bit (see `oracle_tests.rs`). Scaffolding, not something
+//! to maintain: it goes with the old readers.
+//!
+//! Verbatim but for two edits: `should_parallelize` asks the crate's hint, so
+//! "parallel on" means the same to both decoders, and its unit-test module is
+//! not included (those tests run against the new one).
+#![allow(dead_code, clippy::all)]
+
 //! Turns a `FrameInfo` into actual pixel data. The fast path — uncompressed
 //! strips, native byte order, single strip per frame (ImageJ's default when
 //! saving raw stacks) — does zero decoding work at all: it's a direct
@@ -121,10 +130,7 @@ pub(crate) fn should_parallelize(n_pixels: usize) -> bool {
     // would panic at runtime. Making every parallel path unreachable keeps one
     // code path for both targets, with no `#[cfg]` scattered through the
     // decoders.
-    if cfg!(target_arch = "wasm32") {
-        return false;
-    }
-    parallel_decode_enabled() && n_pixels >= PARALLEL_MIN_PIXELS
+    crate::decode::should_parallelize(n_pixels)
 }
 
 /// Decoded pixel data for one plane, always exposed as 16-bit samples:
@@ -2388,9 +2394,6 @@ fn undo_float_predictor(
     });
 }
 
-#[cfg(test)]
-#[path = "decode_tests.rs"]
-mod tests;
 // ---- CMYK (Separated) -> RGB ------------------------------------------------
 //
 // A Separated image stores *ink coverage*, not light: 0 means no ink, so the
