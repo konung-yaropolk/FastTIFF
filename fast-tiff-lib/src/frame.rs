@@ -28,7 +28,8 @@
 //!   zero-fill first.
 //! - [`read`](Frame::read) resizes its `Vec` only when the length differs.
 //! - A plane index at or past [`planes`](Frame::planes) is
-//!   [`ErrorKind::InvalidInput`], as is a destination of the wrong length.
+//!   [`ErrorKind::InvalidInput`](crate::ErrorKind::InvalidInput), as is a
+//!   destination of the wrong length.
 
 use crate::decode::core::{self, Src};
 use crate::display::DisplayMap;
@@ -118,7 +119,9 @@ pub struct Frame<'a> {
 }
 
 impl TiffStack {
-    /// Frame `index`, ready to read. [`ErrorKind::InvalidInput`] past the end.
+    /// Frame `index`, ready to read.
+    /// [`ErrorKind::InvalidInput`](crate::ErrorKind::InvalidInput) past the
+    /// end.
     pub fn frame(&self, index: usize) -> Result<Frame<'_>> {
         let info = self.frames.get(index).ok_or_else(|| {
             err!(
@@ -282,7 +285,23 @@ impl<'a> Frame<'a> {
     /// The one zero-copy predicate. A viewer can ask it to choose between
     /// touching a frame's pages ahead and decoding it ahead.
     pub fn borrows<U: Units>(&self, units: U, plane: usize) -> bool {
-        units.borrow(self, plane, sealed::Private).is_some()
+        self.borrowed(units, plane).is_some()
+    }
+
+    /// The source's own samples of `plane` in `units`, when they are the
+    /// answer ([`borrows`](Self::borrows)): what [`read`](Self::read) would
+    /// hand back without decoding anything. `None` when a read would decode,
+    /// or would fail (a plane past the last).
+    ///
+    /// A [`read`](Self::read)'s samples live only as long as its borrow of
+    /// `out`, which they may be in. These live as long as the frame's source,
+    /// so a caller reading several planes or frames at once — one destination
+    /// each, some borrowed and some decoded — can keep the borrowed ones
+    /// beside its buffers rather than inside them.
+    pub fn borrowed<U: Units>(&self, units: U, plane: usize) -> Option<Pixels<'a, U::Sample>> {
+        units
+            .borrow(self, plane, sealed::Private)
+            .map(Pixels::Borrowed)
     }
 
     /// Plane `plane` in `units`: the source's own bytes when they are the
@@ -322,7 +341,8 @@ impl<'a> Frame<'a> {
     ///
     /// Every destination must be exactly [`plane_len`](Self::plane_len) long,
     /// and `first + out.len()` at most [`planes`](Self::planes); otherwise
-    /// [`ErrorKind::InvalidInput`] with nothing written.
+    /// [`ErrorKind::InvalidInput`](crate::ErrorKind::InvalidInput) with
+    /// nothing written.
     pub fn read_into<U: Units>(
         &self,
         units: U,
