@@ -724,8 +724,15 @@ fn a_real_oir_matches_the_software_export() {
         let Some(frame) = tiff.frames.get(i) else {
             break;
         };
-        let theirs =
-            fast_tiff_lib::read_frame_u16(&tiff.data, frame, tiff.byte_order, None).expect("frame");
+        let mut theirs = Vec::new();
+        let (theirs, _) = fast_tiff_lib::Frame::new(&tiff.data, frame, tiff.byte_order)
+            .read(
+                fast_tiff_lib::units::Display::default(),
+                0,
+                &mut theirs,
+                &mut fast_tiff_lib::DecodeScratch::new(),
+            )
+            .expect("frame");
         assert_eq!(
             ours.len(),
             theirs.len(),

@@ -21,10 +21,10 @@
 //! fails are digested as such, so an error where there was none, or none
 //! where there was one, shows as plainly as a changed sample.
 //!
-//! While the library's old readers still exist, a plugin's reads are also
-//! compared live with them ([`old`]), plane by plane. They go in item 25e,
-//! and [`old`] with them; the digests stay, and the case list must not change
-//! after that — a digest is only as good as the code it was taken from.
+//! Until the library's old readers went (item 25e), a plugin's reads were
+//! also compared live with them, plane by plane. The digests are what stays
+//! of that, and the case list must not change — a digest is only as good as
+//! the code it was taken from.
 
 use crate::document::Document;
 use crate::plugins::{describe_view, StackHost};
@@ -36,59 +36,6 @@ use fasttiff_plugin_api::{HostContext, Plane, VolumeMode, VolumeView};
 use scivis_render::pack::{self, PackedVolume};
 use scivis_render::VolumeCaps;
 use std::path::{Path, PathBuf};
-
-/// The library's old readers, as a plugin's reads called them before: the
-/// live half of the comparison, until they go.
-mod old {
-    use crate::document::Document;
-    use fasttiff_plugin_api::Plane;
-
-    /// The IFD and sample plane `plane` reads, as the host resolves it.
-    fn located(doc: &Document, p: Plane) -> (usize, usize) {
-        crate::dimensions::plane_index(
-            doc.display.dims(),
-            doc.display.layout().shown_as_rgb(),
-            p.c,
-            p.z,
-            p.t,
-        )
-    }
-
-    pub(super) fn plane_u16(
-        doc: &Document,
-        p: Plane,
-        range: Option<(f32, f32)>,
-    ) -> Option<Vec<u16>> {
-        let (ifd, sample) = located(doc, p);
-        let tiff = &doc.tiff;
-        let mut out = Vec::new();
-        fast_tiff_lib::read_plane_u16_into(
-            &tiff.data,
-            tiff.frames.get(ifd)?,
-            tiff.byte_order,
-            range,
-            sample,
-            &mut out,
-        )
-        .ok()?;
-        Some(out)
-    }
-
-    pub(super) fn plane_f32(doc: &Document, p: Plane) -> Option<Vec<f32>> {
-        let (ifd, sample) = located(doc, p);
-        let tiff = &doc.tiff;
-        let mut out = Vec::new();
-        fast_tiff_lib::read_plane_f32_into(
-            &tiff.data,
-            tiff.frames.get(ifd)?,
-            tiff.byte_order,
-            sample,
-            &mut out,
-        )
-        .ok()?;
-        Some(out)
-    }
-}
 
 // ------------------------------------------------------------------ files
 
@@ -405,8 +352,8 @@ fn digest_read<T: bytemuck::Pod>(got: &Option<Vec<T>>, h: &mut Fnv) {
 }
 
 /// Every plane a plugin can read of `doc` (the first 64), as `u16` through
-/// the view's window and as `f32`: into a fresh buffer, into one the reads
-/// before left dirty, and — while they exist — through the old readers.
+/// the view's window and as `f32`: into a fresh buffer and into one the reads
+/// before left dirty.
 fn plugin_read_cases(doc: &Document, h: &mut Fnv) -> usize {
     let view = describe_view(doc, 0, false, VIEW);
     let mut host = StackHost::new(doc, view.clone());
@@ -431,11 +378,6 @@ fn plugin_read_cases(doc: &Document, h: &mut Fnv) -> usize {
                     got16 == again16,
                     "{p:?} as u16: a dirty buffer reads differently"
                 );
-                let range = view.channels.get(c).map(|ch| (ch.min, ch.max));
-                assert!(
-                    got16 == old::plane_u16(doc, p, range),
-                    "{p:?} as u16: not what the old reader gave"
-                );
                 digest_read(&got16, h);
 
                 let mut fresh32 = Vec::new();
@@ -451,10 +393,6 @@ fn plugin_read_cases(doc: &Document, h: &mut Fnv) -> usize {
                 assert!(
                     bits(&got32) == bits(&again32),
                     "{p:?} as f32: a dirty buffer reads differently"
-                );
-                assert!(
-                    bits(&got32) == bits(&old::plane_f32(doc, p)),
-                    "{p:?} as f32: not what the old reader gave"
                 );
                 digest_read(&got32, h);
                 cases += 2;

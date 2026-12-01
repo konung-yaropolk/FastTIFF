@@ -8,9 +8,9 @@
 //!
 //! Layout choices are made for *this* library's reader:
 //! - Output is always **little-endian**, and an uncompressed frame defaults to
-//!   a **single strip** — exactly the zero-copy fast path of `read_frame_u16` /
-//!   `read_frame_u8` / `read_frame_f32` (and ImageJ's own default layout), so
-//!   files written here scrub back with no decode work at all.
+//!   a **single strip** — a plane [`Frame::read`](crate::Frame::read) hands
+//!   back borrowed from the file (and ImageJ's own default layout), so files
+//!   written here scrub back with no decode work at all.
 //! - Pixel data is written append-only as frames arrive (nothing buffered but
 //!   the current frame's strips); the IFD chain is assembled at `finish()`,
 //!   which needs one seek to patch the header's first-IFD offset. This is also

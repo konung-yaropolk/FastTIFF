@@ -25,7 +25,7 @@ use std::sync::Arc;
 ///
 /// Every window here — [`window`](Self::window), [`bounds`](Self::bounds),
 /// [`initial`](Self::initial) — is in the file's own sample units, what
-/// [`read_plane_f32`](fast_tiff_lib::read_plane_f32) returns: `0..=255` for an
+/// a [`File`](fast_tiff_lib::units::File) read gives: `0..=255` for an
 /// 8-bit channel, possibly negative for a signed one, the data's own values for
 /// a float one. [`units`](Self::units) is the one place they are converted to
 /// anything else; see [`SampleUnits`].

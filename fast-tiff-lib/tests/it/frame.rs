@@ -224,11 +224,6 @@ fn a_plane_past_the_last_or_a_wrong_destination_is_refused() {
         ErrorKind::InvalidInput,
         "a frame past the end"
     );
-    // The old reader clamps, as it always has.
-    assert_eq!(
-        fast_tiff_lib::read_plane_f32(&stack.data, &stack.frames[0], stack.byte_order, 5).unwrap(),
-        pixels.iter().map(|&v| v as f32).collect::<Vec<_>>()
-    );
 }
 
 /// Every element of a destination is written: what it held before never
@@ -335,8 +330,8 @@ fn the_stored_frame_is_the_samples_in_the_order_asked_for() {
 /// The whole stored frame borrows the way a plane does, at any samples per
 /// pixel, chunky or planar, when it is one uncompressed run in the byte order
 /// asked for — what writing a frame back out wants — and is decoded into
-/// `out` otherwise. The old readers borrowed a whole frame only through
-/// `read_frame_u8`, which goes with the rest of them.
+/// `out` otherwise. The readers before `Frame` borrowed a whole frame only
+/// when it was one strip.
 #[test]
 fn a_stored_frame_borrows_whatever_its_samples_when_it_is_one_run() {
     let (w, h) = (40u32, 12u32);
@@ -381,6 +376,75 @@ fn a_stored_frame_borrows_whatever_its_samples_when_it_is_one_run() {
             }
         }
     }
+}
+
+/// A whole stack at once is plane 0 of every frame, as a read of each frame
+/// gives it, whatever the units, the codec or the samples per pixel. A
+/// `Stored` preload takes 4- and 8-bit stacks, whose bytes are their samples;
+/// a 16-bit one is refused, where `preload_frames_u8` handed back bytes that a
+/// `Vec<u8>` does not hold aligned for `u16`.
+#[test]
+fn a_preload_is_every_frames_plane_0_and_stored_takes_bytes_only() {
+    let (w, h) = (24u32, 10u32);
+    let n = (w * h) as usize;
+    for (spp, compression) in [
+        (1u16, Compression::None),
+        (1, Compression::Lzw),
+        (3, Compression::Lzw),
+    ] {
+        let frames: Vec<Vec<u16>> = (0..3)
+            .map(|f| {
+                ramp(n * spp as usize)
+                    .iter()
+                    .map(|v| v ^ (f * 911))
+                    .collect()
+            })
+            .collect();
+        let refs: Vec<&[u16]> = frames.iter().map(|f| &f[..]).collect();
+        let opts = WriterOptions::new(w, h, SampleType::U16)
+            .samples_per_pixel(spp)
+            .compression(compression)
+            .rows_per_strip(3);
+        let stack = TiffStack::from_bytes(write_u16(opts, &refs)).unwrap();
+        let shown = stack.preload(Display { range: None }).unwrap();
+        let values = stack.preload(File).unwrap();
+        assert_eq!((shown.len(), values.len()), (3, 3));
+        for i in 0..3 {
+            let frame = stack.frame(i).unwrap();
+            let mut out = Vec::new();
+            let mut scratch = DecodeScratch::new();
+            let (px, _) = frame
+                .read(Display { range: None }, 0, &mut out, &mut scratch)
+                .unwrap();
+            assert_eq!(
+                &shown[i][..],
+                &px[..],
+                "{compression:?} spp {spp}: frame {i}"
+            );
+            let mut out = Vec::new();
+            let (px, ()) = frame.read(File, 0, &mut out, &mut scratch).unwrap();
+            assert_eq!(
+                &values[i][..],
+                &px[..],
+                "{compression:?} spp {spp}: frame {i}"
+            );
+        }
+        assert_eq!(
+            stack.preload(Stored(ByteOrder::Little)).unwrap_err().kind(),
+            ErrorKind::InvalidInput,
+            "{compression:?} spp {spp}: a Stored preload of 16-bit samples"
+        );
+    }
+    // 8-bit: the bytes as they are.
+    let pixels: Vec<u8> = (0..n).map(|i| (i * 13) as u8).collect();
+    let mut wr = TiffWriter::new(
+        Cursor::new(Vec::new()),
+        WriterOptions::new(w, h, SampleType::U8).compression(Compression::Lzw),
+    )
+    .unwrap();
+    wr.write_frame_u8(&pixels).unwrap();
+    let stack = TiffStack::from_bytes(wr.finish().unwrap().into_inner()).unwrap();
+    assert_eq!(stack.preload(Stored(ByteOrder::Big)).unwrap(), vec![pixels]);
 }
 
 /// The entry for `tag` in the writer's first IFD: a classic little-endian
@@ -445,12 +509,6 @@ fn an_undersold_single_strip_reads_whole_when_the_file_holds_it() {
             .read_into(File, 0, &mut [&mut f[..]], &mut scratch)
             .unwrap();
         assert!(f.iter().zip(&pixels).all(|(&a, &b)| a == b as f32));
-        let (data, info, order) = (&stack.data[..], &stack.frames[0], stack.byte_order);
-        let plane = fast_tiff_lib::read_plane_u16(data, info, order, None, 0).unwrap();
-        assert_eq!(
-            plane, pixels,
-            "{count:?}: read_plane_u16, which refused it before"
-        );
     }
     // The strip moved to where the file ends before the frame does.
     let mut file = bytes.clone();
@@ -463,9 +521,6 @@ fn an_undersold_single_strip_reads_whole_when_the_file_holds_it() {
     assert!(!frame.borrows(units, 0));
     let (mut out, mut scratch) = (Vec::new(), DecodeScratch::new());
     let e = frame.read(units, 0, &mut out, &mut scratch).unwrap_err();
-    assert_eq!(e.kind(), ErrorKind::Malformed);
-    let (data, info, order) = (&stack.data[..], &stack.frames[0], stack.byte_order);
-    let e = fast_tiff_lib::read_frame_u16(data, info, order, None).unwrap_err();
     assert_eq!(e.kind(), ErrorKind::Malformed);
     // And with no count at all.
     let mut file = bytes.clone();
@@ -528,11 +583,6 @@ fn a_strip_whose_end_would_wrap_past_u64_is_malformed() {
                     .read(Stored(ByteOrder::Little), plane, &mut out, &mut scratch)
                     .map(drop),
                 "Stored",
-            );
-            malformed(
-                fast_tiff_lib::read_plane_u16(&file, &info, ByteOrder::Little, None, plane)
-                    .map(drop),
-                "read_plane_u16",
             );
         }
         let mut out = vec![0u8; 128];

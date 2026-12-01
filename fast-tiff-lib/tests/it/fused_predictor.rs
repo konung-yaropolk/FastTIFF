@@ -20,7 +20,10 @@
 //! this suite runs in the `--no-default-features` (wasm-shaped) configuration
 //! too, alongside the rest of the integration suites.
 
+use crate::common::reads;
 use fast_tiff_lib::index::{Compression as IndexCompression, FrameInfo, SampleFormat, Strips};
+use fast_tiff_lib::units::{Display, File, Stored};
+use fast_tiff_lib::Frame;
 use fast_tiff_lib::{ByteOrder, Compression, SampleType, TiffStack, TiffWriter, WriterOptions};
 use std::io::Cursor;
 
@@ -88,8 +91,20 @@ fn data(n: usize, seed: usize) -> Vec<u8> {
 fn check(tag: &str, one: &FrameInfo, many: &FrameInfo, file: &[u8], order: ByteOrder) {
     let spp = (one.samples_per_pixel as usize).max(1);
     for p in 0..spp {
-        let a = fast_tiff_lib::decode::read_plane_u16(file, one, order, Some((0.0, 1.0)), p);
-        let b = fast_tiff_lib::decode::read_plane_u16(file, many, order, Some((0.0, 1.0)), p);
+        let a = reads::plane(
+            &Frame::new(file, one, order),
+            Display {
+                range: Some((0.0, 1.0)),
+            },
+            p,
+        );
+        let b = reads::plane(
+            &Frame::new(file, many, order),
+            Display {
+                range: Some((0.0, 1.0)),
+            },
+            p,
+        );
         match (a, b) {
             (Ok(a), Ok(b)) => assert_eq!(a, b, "{tag}: plane {p} u16 differs"),
             (Err(a), Err(b)) => assert_eq!(a.to_string(), b.to_string(), "{tag}: errors differ"),
@@ -97,22 +112,32 @@ fn check(tag: &str, one: &FrameInfo, many: &FrameInfo, file: &[u8], order: ByteO
         }
     }
     // planes API too (exercises the fused-planes gather / deinterleave)
-    let a = fast_tiff_lib::decode::read_planes_u16(file, one, order, Some((0.0, 1.0)));
-    let b = fast_tiff_lib::decode::read_planes_u16(file, many, order, Some((0.0, 1.0)));
+    let a = reads::all(
+        &Frame::new(file, one, order),
+        Display {
+            range: Some((0.0, 1.0)),
+        },
+    );
+    let b = reads::all(
+        &Frame::new(file, many, order),
+        Display {
+            range: Some((0.0, 1.0)),
+        },
+    );
     if let (Ok(a), Ok(b)) = (a, b) {
         assert_eq!(a, b, "{tag}: planes u16 differ");
     }
     if one.bits_per_sample == 8 {
         for p in 0..spp {
-            let a = fast_tiff_lib::decode::read_plane_u8(file, one, order, p).unwrap();
-            let b = fast_tiff_lib::decode::read_plane_u8(file, many, order, p).unwrap();
+            let a = reads::plane(&Frame::new(file, one, order), Stored(order), p).unwrap();
+            let b = reads::plane(&Frame::new(file, many, order), Stored(order), p).unwrap();
             assert_eq!(a, b, "{tag}: plane {p} u8 differs");
         }
     }
     if one.bits_per_sample == 32 || one.bits_per_sample == 64 {
         for p in 0..spp {
-            let a = fast_tiff_lib::decode::read_plane_f32(file, one, order, p).unwrap();
-            let b = fast_tiff_lib::decode::read_plane_f32(file, many, order, p).unwrap();
+            let a = reads::plane(&Frame::new(file, one, order), File, p).unwrap();
+            let b = reads::plane(&Frame::new(file, many, order), File, p).unwrap();
             let differs = a
                 .iter()
                 .zip(b.iter())
@@ -204,9 +229,12 @@ fn roundtrip(w: u32, h: u32, rps: u32, comp: Compression, pred: bool) {
         // This thread's own choice: a process-wide switch would race every
         // other test decoding in this binary.
         let scope = fast_tiff_lib::parallel_decode_scope(par);
-        let got = fast_tiff_lib::read_frame_u16(&stack.data, frame, stack.byte_order, None)
-            .unwrap()
-            .into_owned();
+        let got = reads::plane(
+            &Frame::new(&stack.data, frame, stack.byte_order),
+            Display::default(),
+            0,
+        )
+        .unwrap();
         drop(scope);
         let bad = got.iter().zip(src.iter()).position(|(a, b)| a != b);
         assert!(
@@ -255,7 +283,7 @@ fn float_predictor_multi_strip() {
         for &par in &[false, true] {
             let scope = fast_tiff_lib::parallel_decode_scope(par);
             let got =
-                fast_tiff_lib::read_plane_f32(&stack.data, frame, stack.byte_order, 0).unwrap();
+                reads::plane(&Frame::new(&stack.data, frame, stack.byte_order), File, 0).unwrap();
             drop(scope);
             let bad = got
                 .iter()
@@ -291,8 +319,11 @@ fn planar_and_chunky_multi_strip_predictor() {
             let stack = TiffStack::from_bytes(bytes).unwrap();
             let frame = &stack.frames[0];
             assert!(frame.strip_offsets.len() > 1);
-            let planes =
-                fast_tiff_lib::read_planes_u16(&stack.data, frame, stack.byte_order, None).unwrap();
+            let planes = reads::all(
+                &Frame::new(&stack.data, frame, stack.byte_order),
+                Display::default(),
+            )
+            .unwrap();
             let npx = (w * h) as usize;
             for p in 0..spp as usize {
                 let want: Vec<u16> = if planar {
@@ -349,15 +380,25 @@ fn adversarial_strip_tables_do_not_panic() {
                                         (0..n_strips).map(|i| (i as u64) * 13).collect();
                                     f.strip_byte_counts = (0..n_strips).map(|_| bc).collect();
                                     for &order in &[ByteOrder::Little, ByteOrder::Big] {
-                                        let _ =
-                                            fast_tiff_lib::read_frame_u16(&file, &f, order, None);
-                                        let _ =
-                                            fast_tiff_lib::read_planes_u16(&file, &f, order, None);
-                                        let _ = fast_tiff_lib::read_frame_u8(&file, &f, order);
-                                        let _ = fast_tiff_lib::read_planes_u8(&file, &f, order);
+                                        let _ = reads::plane(
+                                            &Frame::new(&file, &f, order),
+                                            Display::default(),
+                                            0,
+                                        );
+                                        let _ = reads::all(
+                                            &Frame::new(&file, &f, order),
+                                            Display::default(),
+                                        );
+                                        let _ = reads::stored_frame(
+                                            &Frame::new(&file, &f, order),
+                                            order,
+                                        );
+                                        let _ = reads::all(
+                                            &Frame::new(&file, &f, order),
+                                            Stored(order),
+                                        );
                                         if bits == 32 || bits == 64 {
-                                            let _ =
-                                                fast_tiff_lib::read_planes_f32(&file, &f, order);
+                                            let _ = reads::all(&Frame::new(&file, &f, order), File);
                                         }
                                         cases += 1;
                                     }
@@ -398,8 +439,11 @@ fn padded_and_short_strips() {
                     let bc = ((rps as usize * row_bytes) as f64 * mult) as u64;
                     f.strip_offsets = (0..n).map(|i| (i * 1024) as u64).collect();
                     f.strip_byte_counts = (0..n).map(|_| bc).collect();
-                    let _ = fast_tiff_lib::read_planes_f32(&file, &f, ByteOrder::Little);
-                    let _ = fast_tiff_lib::read_planes_u16(&file, &f, ByteOrder::Little, None);
+                    let _ = reads::all(&Frame::new(&file, &f, ByteOrder::Little), File);
+                    let _ = reads::all(
+                        &Frame::new(&file, &f, ByteOrder::Little),
+                        Display::default(),
+                    );
                 }
             }
         }

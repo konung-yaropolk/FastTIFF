@@ -27,10 +27,10 @@
 //! plainly as a changed sample. Only the status: what `ftl_last_error` says is
 //! free to change.
 //!
-//! While the library's old readers still exist, each read is also compared
-//! live with the C readers as they were ([`old`]). They go in item 25e, and
-//! [`old`] with them; the digests stay, and the case list must not change
-//! after that — a digest is only as good as the code it was taken from.
+//! Until the library's old readers went (item 25e), each read was also
+//! compared live with the C readers as they were, over those readers. The
+//! digests are what stays of that, and the case list must not change — a
+//! digest is only as good as the code it was taken from.
 
 use super::*;
 use crate::parallel_decode_scope;
@@ -43,140 +43,6 @@ const FRAMES: usize = 8;
 /// A buffer larger than this is not made: a hostile header can claim
 /// gigabytes. Such a read is only asked of a buffer too small for it.
 const MAX_BUFFER: usize = 256 << 20;
-
-/// The C readers as they were before 25d, over the library's old readers:
-/// the live half of the comparison, until they go. Each decodes the frame
-/// into planes of its own and copies them, in order, into the caller's
-/// buffer — given here as the slice it was, and returning the status.
-mod old {
-    use super::*;
-    use crate::{
-        frame_float_minmax, read_frame_f32, read_frame_u16, read_frame_u8, read_planes_f32,
-        read_planes_rgb_u16, read_planes_rgb_u8, read_planes_u16, read_planes_u8,
-    };
-    use std::borrow::Cow;
-
-    pub(super) type Decode<T> =
-        for<'a> fn(&'a TiffStack, &'a FrameInfo, Option<(f32, f32)>) -> Result<Vec<Cow<'a, [T]>>>;
-
-    pub(super) type Count = fn(&FrameInfo) -> Result<usize>;
-
-    pub(super) fn all_samples(f: &FrameInfo) -> Result<usize> {
-        f.sample_count()
-    }
-
-    pub(super) fn three_planes(f: &FrameInfo) -> Result<usize> {
-        f.pixel_count()?.checked_mul(3).context(
-            ErrorKind::TooLarge,
-            "frame geometry overflows address space",
-        )
-    }
-
-    fn owned<T: Clone>(planes: Vec<Vec<T>>) -> Vec<Cow<'static, [T]>> {
-        planes.into_iter().map(Cow::Owned).collect()
-    }
-
-    pub(super) fn decode_u8<'a>(
-        st: &'a TiffStack,
-        f: &'a FrameInfo,
-        _: Option<(f32, f32)>,
-    ) -> Result<Vec<Cow<'a, [u8]>>> {
-        if !matches!(f.bits_per_sample, 4 | 8) {
-            crate::error::bail!(InvalidInput, "not 4- or 8-bit");
-        }
-        if f.samples_per_pixel <= 1 {
-            Ok(vec![read_frame_u8(&st.data, f, st.byte_order)?])
-        } else {
-            Ok(owned(read_planes_u8(&st.data, f, st.byte_order)?))
-        }
-    }
-
-    pub(super) fn decode_u16<'a>(
-        st: &'a TiffStack,
-        f: &'a FrameInfo,
-        range: Option<(f32, f32)>,
-    ) -> Result<Vec<Cow<'a, [u16]>>> {
-        if f.bits_per_sample == 4 && f.samples_per_pixel <= 1 {
-            crate::error::bail!(InvalidInput, "4-bit");
-        }
-        if f.samples_per_pixel <= 1 {
-            Ok(vec![read_frame_u16(&st.data, f, st.byte_order, range)?])
-        } else {
-            Ok(owned(read_planes_u16(&st.data, f, st.byte_order, range)?))
-        }
-    }
-
-    pub(super) fn decode_f32<'a>(
-        st: &'a TiffStack,
-        f: &'a FrameInfo,
-        _: Option<(f32, f32)>,
-    ) -> Result<Vec<Cow<'a, [f32]>>> {
-        if f.samples_per_pixel <= 1 {
-            Ok(vec![read_frame_f32(&st.data, f, st.byte_order)?])
-        } else {
-            Ok(owned(read_planes_f32(&st.data, f, st.byte_order)?))
-        }
-    }
-
-    pub(super) fn decode_rgb_u8<'a>(
-        st: &'a TiffStack,
-        f: &'a FrameInfo,
-        _: Option<(f32, f32)>,
-    ) -> Result<Vec<Cow<'a, [u8]>>> {
-        Ok(owned(read_planes_rgb_u8(&st.data, f, st.byte_order)?))
-    }
-
-    pub(super) fn decode_rgb_u16<'a>(
-        st: &'a TiffStack,
-        f: &'a FrameInfo,
-        _: Option<(f32, f32)>,
-    ) -> Result<Vec<Cow<'a, [u16]>>> {
-        Ok(owned(read_planes_rgb_u16(&st.data, f, st.byte_order)?))
-    }
-
-    /// The old `read_into`, after its pointer checks.
-    pub(super) fn read_into<T: Copy>(
-        st: &TiffStack,
-        index: usize,
-        range: Option<(f32, f32)>,
-        out: &mut [T],
-        count: Count,
-        decode: Decode<T>,
-    ) -> c_int {
-        let Some(f) = st.frames.get(index) else {
-            return FTL_INVALID_ARGUMENT;
-        };
-        let needed = match count(f) {
-            Ok(n) => n,
-            Err(e) => return status_of(&e),
-        };
-        if out.len() < needed {
-            return FTL_INVALID_ARGUMENT;
-        }
-        let planes = match decode(st, f, range) {
-            Ok(p) => p,
-            Err(e) => return status_of(&e),
-        };
-        let total: usize = planes.iter().map(|p| p.len()).sum();
-        if total != needed {
-            return FTL_FAILED;
-        }
-        let mut at = 0;
-        for p in &planes {
-            out[at..at + p.len()].copy_from_slice(p);
-            at += p.len();
-        }
-        FTL_OK
-    }
-
-    /// The old `ftl_float_minmax`: the range, or the status.
-    pub(super) fn minmax(st: &TiffStack, index: usize) -> std::result::Result<(f32, f32), c_int> {
-        match frame_float_minmax(&st.data, &st.frames[index], st.byte_order) {
-            Ok(r) => Ok(r.unwrap_or((f32::NAN, f32::NAN))),
-            Err(e) => Err(status_of(&e)),
-        }
-    }
-}
 
 // ------------------------------------------------------------------ digests
 
@@ -210,14 +76,12 @@ fn bytes_of<T: bytemuck::Pod>(v: &[T]) -> &[u8] {
 }
 
 /// One reader on one frame, `needed` values long, digested: into a fresh
-/// buffer, into a dirty one three longer, through the old reader, and into
-/// one a value short.
+/// buffer, into a dirty one three longer, and into one a value short.
 fn read_case<T: bytemuck::Pod>(
     label: &str,
     needed: Option<usize>,
     dirt: T,
     c: impl Fn(*mut T, usize) -> c_int,
-    old: impl Fn(&mut [T]) -> c_int,
     full: bool,
     h: &mut Digest,
 ) {
@@ -227,7 +91,6 @@ fn read_case<T: bytemuck::Pod>(
         // what a buffer of none gets, which is never a decode.
         let mut none: [T; 1] = [dirt];
         let status = c(none.as_mut_ptr(), 0);
-        assert_eq!(status, old(&mut none[..0]), "{label}: the old status");
         assert!(bytes_of(&none) == bytes_of(&[dirt]), "{label}: written");
         h.u64(0xee);
         h.status(status);
@@ -258,14 +121,6 @@ fn read_case<T: bytemuck::Pod>(
     if !full {
         return;
     }
-    let mut was = vec![T::zeroed(); n];
-    assert_eq!(old(&mut was), status, "{label}: the old reader's status");
-    if status == FTL_OK {
-        assert!(
-            bytes_of(&was) == bytes_of(&fresh),
-            "{label}: not what the old reader gave"
-        );
-    }
     if n > 0 {
         let mut short = vec![dirt; n - 1];
         let refused = c(short.as_mut_ptr(), n - 1);
@@ -278,7 +133,7 @@ fn read_case<T: bytemuck::Pod>(
 }
 
 /// `ftl_float_minmax` of frame `i`, digested, with either output NULL as
-/// well, and against the old one.
+/// well.
 fn minmax_case(s: *const FtlStack, i: usize, full: bool, h: &mut Digest) {
     let (mut lo, mut hi) = (7.0f32, 7.0f32);
     let status = unsafe { ftl_float_minmax(s, i, &mut lo, &mut hi) };
@@ -304,14 +159,6 @@ fn minmax_case(s: *const FtlStack, i: usize, full: bool, h: &mut Digest) {
     if status == FTL_OK {
         assert_eq!(only.to_bits(), hi.to_bits());
     }
-    let st = unsafe { &(*s).inner };
-    match old::minmax(st, i) {
-        Ok((a, b)) => {
-            assert_eq!(status, FTL_OK, "frame {i}: the old range");
-            assert_eq!((a.to_bits(), b.to_bits()), (lo.to_bits(), hi.to_bits()));
-        }
-        Err(was) => assert_eq!(status, was, "frame {i}: the old range's status"),
-    }
 }
 
 /// The range the ranged `u16` cases read with.
@@ -319,7 +166,6 @@ const RANGE: [f32; 2] = [-3.0, 300.0];
 
 /// Every case of frame `i`; how many.
 fn frame_cases(s: *const FtlStack, i: usize, full: bool, h: &mut Digest) -> usize {
-    let st = unsafe { &(*s).inner };
     let mut n = 0usize;
     let counted = unsafe { ftl_sample_count(s, i, &mut n) };
     h.status(counted);
@@ -333,14 +179,12 @@ fn frame_cases(s: *const FtlStack, i: usize, full: bool, h: &mut Digest) -> usiz
     let three = (info.width as usize)
         .checked_mul(info.height as usize)
         .and_then(|p| p.checked_mul(3));
-    let range = Some((RANGE[0], RANGE[1]));
 
     read_case(
         &format!("frame {i} u8"),
         samples,
         0xa5u8,
         |o, l| unsafe { ftl_read_u8(s, i, o, l) },
-        |out| old::read_into(st, i, None, out, old::all_samples, old::decode_u8),
         full,
         h,
     );
@@ -349,7 +193,6 @@ fn frame_cases(s: *const FtlStack, i: usize, full: bool, h: &mut Digest) -> usiz
         samples,
         0xa5a5u16,
         |o, l| unsafe { ftl_read_u16(s, i, null(), o, l) },
-        |out| old::read_into(st, i, None, out, old::all_samples, old::decode_u16),
         full,
         h,
     );
@@ -358,7 +201,6 @@ fn frame_cases(s: *const FtlStack, i: usize, full: bool, h: &mut Digest) -> usiz
         samples,
         0xa5a5u16,
         |o, l| unsafe { ftl_read_u16(s, i, RANGE.as_ptr(), o, l) },
-        |out| old::read_into(st, i, range, out, old::all_samples, old::decode_u16),
         full,
         h,
     );
@@ -367,7 +209,6 @@ fn frame_cases(s: *const FtlStack, i: usize, full: bool, h: &mut Digest) -> usiz
         samples,
         f32::from_bits(0x7fc0_a5a5),
         |o, l| unsafe { ftl_read_f32(s, i, o, l) },
-        |out| old::read_into(st, i, None, out, old::all_samples, old::decode_f32),
         full,
         h,
     );
@@ -375,22 +216,13 @@ fn frame_cases(s: *const FtlStack, i: usize, full: bool, h: &mut Digest) -> usiz
         &format!("frame {i} rgb u8"),
         three,
         0xa5u8,
+        // A CMYK frame of 16-bit inks is refused for its depth before
+        // anything is decoded, as ftl_read_u8 always refused a frame of a
+        // depth it does not take; the old reader decoded it first, so a
+        // damaged one was refused for the damage (FTL_FORMAT, FTL_TOO_LARGE).
+        // Never a read, either way, and no file whose digest is kept here
+        // meets it.
         |o, l| unsafe { ftl_read_rgb_u8(s, i, o, l) },
-        |out| {
-            let was = old::read_into(st, i, None, out, old::three_planes, old::decode_rgb_u8);
-            // The old reader decoded a CMYK frame with inks of another depth
-            // before refusing it, so a damaged one was refused for the damage
-            // (FTL_FORMAT, FTL_TOO_LARGE); now its depth is refused first,
-            // decoding nothing, as ftl_read_u8 always refused a frame of a
-            // depth it does not take. Never a read, either way. No file whose
-            // digest is kept here meets it.
-            let f = &st.frames[i];
-            if was != FTL_INVALID_ARGUMENT && f.is_cmyk() && f.bits_per_sample != 8 {
-                assert_ne!(was, FTL_OK, "frame {i} rgb u8: read 16-bit inks as 8");
-                return FTL_INVALID_ARGUMENT;
-            }
-            was
-        },
         full,
         h,
     );
@@ -399,7 +231,6 @@ fn frame_cases(s: *const FtlStack, i: usize, full: bool, h: &mut Digest) -> usiz
         three,
         0xa5a5u16,
         |o, l| unsafe { ftl_read_rgb_u16(s, i, o, l) },
-        |out| old::read_into(st, i, None, out, old::three_planes, old::decode_rgb_u16),
         full,
         h,
     );

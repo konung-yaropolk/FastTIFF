@@ -1,5 +1,8 @@
 use super::*;
 use crate::index::Strips;
+use crate::test_reads as reads;
+use crate::units::{Display, File, Stored};
+use crate::{DecodeScratch, Frame};
 
 #[test]
 fn packbits_literal_run() {
@@ -131,7 +134,12 @@ fn float_data_rescales_like_imagej_auto_contrast() {
 
     // float_range = None -> auto-ranges to this frame's own min/max,
     // same as ImageJ auto-contrasting a float image to its own data.
-    let pixels = read_frame_u16(&file, &frame, ByteOrder::Little, None).unwrap();
+    let pixels = reads::plane(
+        &Frame::new(&file, &frame, ByteOrder::Little),
+        Display::default(),
+        0,
+    )
+    .unwrap();
     assert_eq!(pixels[0], 0, "min value should map to 0");
     assert_eq!(pixels[3], 65535, "max value should map to 65535");
     // 0.0 is 1/6 of the way from -0.5 to 2.5.
@@ -155,7 +163,14 @@ fn float_data_respects_an_explicit_range() {
     }
     let frame = float_frame(2, 1);
 
-    let pixels = read_frame_u16(&file, &frame, ByteOrder::Little, Some((0.0, 100.0))).unwrap();
+    let pixels = reads::plane(
+        &Frame::new(&file, &frame, ByteOrder::Little),
+        Display {
+            range: Some((0.0, 100.0)),
+        },
+        0,
+    )
+    .unwrap();
     assert_eq!(pixels[0], 0);
     // 10.0 out of a 0..100 range is exactly 10%.
     let expected = (65535.0_f64 * 0.10).round() as u16;
@@ -173,9 +188,24 @@ fn rgb8_deinterleaves_into_color_planes() {
     let file: Vec<u8> = vec![10, 20, 30, 40, 50, 60];
 
     let up = |b: u8| ((b as u16) << 8) | b as u16;
-    let red = read_plane_u16(&file, &frame, ByteOrder::Little, None, 0).unwrap();
-    let green = read_plane_u16(&file, &frame, ByteOrder::Little, None, 1).unwrap();
-    let blue = read_plane_u16(&file, &frame, ByteOrder::Little, None, 2).unwrap();
+    let red = reads::plane(
+        &Frame::new(&file, &frame, ByteOrder::Little),
+        Display::default(),
+        0,
+    )
+    .unwrap();
+    let green = reads::plane(
+        &Frame::new(&file, &frame, ByteOrder::Little),
+        Display::default(),
+        1,
+    )
+    .unwrap();
+    let blue = reads::plane(
+        &Frame::new(&file, &frame, ByteOrder::Little),
+        Display::default(),
+        2,
+    )
+    .unwrap();
     assert_eq!(red, vec![up(10), up(40)]);
     assert_eq!(green, vec![up(20), up(50)]);
     assert_eq!(blue, vec![up(30), up(60)]);
@@ -192,9 +222,24 @@ fn rgb8_plane_u8_keeps_raw_bytes() {
     frame.strip_byte_counts = vec![6].into();
     let file: Vec<u8> = vec![10, 20, 30, 40, 50, 60];
 
-    let red = read_plane_u8(&file, &frame, ByteOrder::Little, 0).unwrap();
-    let green = read_plane_u8(&file, &frame, ByteOrder::Little, 1).unwrap();
-    let blue = read_plane_u8(&file, &frame, ByteOrder::Little, 2).unwrap();
+    let red = reads::plane(
+        &Frame::new(&file, &frame, ByteOrder::Little),
+        Stored(ByteOrder::Little),
+        0,
+    )
+    .unwrap();
+    let green = reads::plane(
+        &Frame::new(&file, &frame, ByteOrder::Little),
+        Stored(ByteOrder::Little),
+        1,
+    )
+    .unwrap();
+    let blue = reads::plane(
+        &Frame::new(&file, &frame, ByteOrder::Little),
+        Stored(ByteOrder::Little),
+        2,
+    )
+    .unwrap();
     assert_eq!(red, vec![10, 40]);
     assert_eq!(green, vec![20, 50]);
     assert_eq!(blue, vec![30, 60]);
@@ -213,7 +258,14 @@ fn unsigned_int32_rescales_into_texture_range() {
     for v in values {
         file.extend_from_slice(&v.to_le_bytes());
     }
-    let pixels = read_plane_u16(&file, &frame, ByteOrder::Little, Some((0.0, 1000.0)), 0).unwrap();
+    let pixels = reads::plane(
+        &Frame::new(&file, &frame, ByteOrder::Little),
+        Display {
+            range: Some((0.0, 1000.0)),
+        },
+        0,
+    )
+    .unwrap();
     assert_eq!(pixels[0], 0);
     assert_eq!(pixels[1], 65535);
 }
@@ -231,28 +283,37 @@ fn signed_int16_is_offset_into_unsigned_display_space() {
     for v in values {
         file.extend_from_slice(&v.to_le_bytes());
     }
-    let pixels = read_frame_u16(&file, &frame, ByteOrder::Little, None).unwrap();
+    let pixels = reads::plane(
+        &Frame::new(&file, &frame, ByteOrder::Little),
+        Display::default(),
+        0,
+    )
+    .unwrap();
     assert_eq!(&*pixels, &[32696u16, 32768, 33646, 0]);
 }
 
 #[test]
-fn frame_float_minmax_matches_actual_data() {
+fn value_range_matches_actual_data() {
     let values: [f32; 3] = [-3.0, 0.5, 7.0];
     let mut file = Vec::new();
     for v in values {
         file.extend_from_slice(&v.to_le_bytes());
     }
     let frame = float_frame(3, 1);
-    let range = frame_float_minmax(&file, &frame, ByteOrder::Little).unwrap();
+    let range = Frame::new(&file, &frame, ByteOrder::Little)
+        .value_range(&mut DecodeScratch::new())
+        .unwrap();
     assert_eq!(range, Some((-3.0, 7.0)));
 }
 
 #[test]
-fn frame_float_minmax_is_none_for_integer_frames() {
+fn value_range_is_none_for_integer_frames() {
     let frame = make_frame(2, 2, 1);
     let file = vec![0u8; 8];
     assert_eq!(
-        frame_float_minmax(&file, &frame, ByteOrder::Little).unwrap(),
+        Frame::new(&file, &frame, ByteOrder::Little)
+            .value_range(&mut DecodeScratch::new())
+            .unwrap(),
         None
     );
 }
@@ -307,8 +368,12 @@ fn multi_strip_lzw_decodes_past_the_first_strip() {
         rows_per_strip: rows_per_strip as u32,
     };
 
-    let pixels =
-        read_frame_u16(&fake_file, &frame, ByteOrder::Little, None).expect("decode failed");
+    let pixels = reads::plane(
+        &Frame::new(&fake_file, &frame, ByteOrder::Little),
+        Display::default(),
+        0,
+    )
+    .expect("decode failed");
     let mut expected = top.clone();
     expected.extend_from_slice(&bottom);
     assert_eq!(
@@ -318,10 +383,10 @@ fn multi_strip_lzw_decodes_past_the_first_strip() {
     );
 }
 
-/// `read_planes_*` (one decompression pass for all planes) must produce
-/// exactly what the per-plane calls produce.
+/// A read of every plane (one decompression pass for all of them) must
+/// produce exactly what the per-plane reads produce.
 #[test]
-fn read_planes_matches_per_plane_reads() {
+fn every_plane_at_once_matches_per_plane_reads() {
     // Chunky RGB8: pixel0 = (10,20,30), pixel1 = (40,50,60).
     let mut frame = make_frame(2, 1, 1);
     frame.bits_per_sample = 8;
@@ -330,19 +395,37 @@ fn read_planes_matches_per_plane_reads() {
     frame.strip_byte_counts = vec![6].into();
     let file: Vec<u8> = vec![10, 20, 30, 40, 50, 60];
 
-    let planes8 = read_planes_u8(&file, &frame, ByteOrder::Little).unwrap();
-    let planes16 = read_planes_u16(&file, &frame, ByteOrder::Little, None).unwrap();
+    let planes8 = reads::all(
+        &Frame::new(&file, &frame, ByteOrder::Little),
+        Stored(ByteOrder::Little),
+    )
+    .unwrap();
+    let planes16 = reads::all(
+        &Frame::new(&file, &frame, ByteOrder::Little),
+        Display::default(),
+    )
+    .unwrap();
     assert_eq!(planes8.len(), 3);
     assert_eq!(planes16.len(), 3);
     for p in 0..3 {
         assert_eq!(
             planes8[p],
-            read_plane_u8(&file, &frame, ByteOrder::Little, p).unwrap(),
+            reads::plane(
+                &Frame::new(&file, &frame, ByteOrder::Little),
+                Stored(ByteOrder::Little),
+                p
+            )
+            .unwrap(),
             "u8 plane {p}"
         );
         assert_eq!(
             planes16[p],
-            read_plane_u16(&file, &frame, ByteOrder::Little, None, p).unwrap(),
+            reads::plane(
+                &Frame::new(&file, &frame, ByteOrder::Little),
+                Display::default(),
+                p
+            )
+            .unwrap(),
             "u16 plane {p}"
         );
     }
@@ -350,11 +433,20 @@ fn read_planes_matches_per_plane_reads() {
     // Single-sample frames return exactly one plane.
     let frame = make_frame(2, 2, 1);
     let file: Vec<u8> = (0..8).collect();
-    let planes = read_planes_u16(&file, &frame, ByteOrder::Little, None).unwrap();
+    let planes = reads::all(
+        &Frame::new(&file, &frame, ByteOrder::Little),
+        Display::default(),
+    )
+    .unwrap();
     assert_eq!(planes.len(), 1);
     assert_eq!(
         planes[0],
-        read_plane_u16(&file, &frame, ByteOrder::Little, None, 0).unwrap()
+        reads::plane(
+            &Frame::new(&file, &frame, ByteOrder::Little),
+            Display::default(),
+            0
+        )
+        .unwrap()
     );
 }
 
@@ -391,20 +483,32 @@ fn planar_predictor2_differences_per_plane_row() {
     let mut plain = frame.clone();
     plain.predictor = 1;
     assert_eq!(
-        read_plane_u16(&file, &plain, ByteOrder::Little, None, 1).unwrap(),
+        reads::plane(
+            &Frame::new(&file, &plain, ByteOrder::Little),
+            Display::default(),
+            1
+        )
+        .unwrap(),
         original[6..].iter().map(|&b| up(b)).collect::<Vec<_>>()
     );
     assert_eq!(
-        read_plane_u8(&file, &plain, ByteOrder::Little, 0).unwrap(),
+        reads::plane(
+            &Frame::new(&file, &plain, ByteOrder::Little),
+            Stored(ByteOrder::Little),
+            0
+        )
+        .unwrap(),
         original[..6].to_vec()
     );
 }
 
-/// The `_into` variants (reused caller buffers, direct strip paths) must be
-/// byte-identical to the Vec-returning APIs — across single/multi-strip,
-/// byte orders, signedness, and repeated calls into the same buffer.
+/// A read into exact slices the caller owns ([`Frame::read_into`]) must be
+/// byte-identical to one into a fresh `Vec` ([`Frame::read`]) — across
+/// single/multi-strip, byte orders, signedness, and repeated calls into the
+/// same buffer, which arrives holding something else.
 #[test]
-fn into_apis_match_vec_apis() {
+fn read_into_matches_read() {
+    let mut scratch = DecodeScratch::new();
     // Multi-strip uncompressed u16 (exercises the direct strip path), both
     // byte orders, signed and unsigned.
     for (order, signed) in [
@@ -428,17 +532,20 @@ fn into_apis_match_vec_apis() {
         frame.strip_offsets = vec![0, 16].into();
         frame.strip_byte_counts = vec![16, 16].into();
 
-        let expected = read_frame_u16(&file, &frame, order, None).unwrap();
+        let f = Frame::new(&file, &frame, order);
+        let expected = reads::plane(&f, Display::default(), 0).unwrap();
         let mut out = vec![9u16; 3]; // wrong-sized, pre-filled: must be fixed up
-        read_frame_u16_into(&file, &frame, order, None, &mut out).unwrap();
-        assert_eq!(
-            out.as_slice(),
-            expected.as_ref(),
-            "u16 order={order:?} signed={signed}"
-        );
-        // Second call reuses the buffer and must still be identical.
-        read_frame_u16_into(&file, &frame, order, None, &mut out).unwrap();
-        assert_eq!(out.as_slice(), expected.as_ref());
+        let (px, _) = f
+            .read(Display::default(), 0, &mut out, &mut scratch)
+            .unwrap();
+        assert_eq!(&*px, &expected[..], "u16 order={order:?} signed={signed}");
+        // Into an exact slice, twice, holding the first answer the second time.
+        let mut exact = vec![0xA5A5u16; 16];
+        for _ in 0..2 {
+            f.read_into(Display::default(), 0, &mut [&mut exact[..]], &mut scratch)
+                .unwrap();
+            assert_eq!(exact, expected);
+        }
     }
 
     // u8 direct path with PADDED strip byte counts (pad must be dropped).
@@ -451,10 +558,17 @@ fn into_apis_match_vec_apis() {
     frame.strip_byte_counts = vec![9, 9].into(); // 8 data + 1 pad each
     file.extend(11..=18u8);
     file.push(0xEE);
-    let expected = read_frame_u8(&file, &frame, ByteOrder::Little).unwrap();
-    let mut out8 = Vec::new();
-    read_frame_u8_into(&file, &frame, ByteOrder::Little, &mut out8).unwrap();
-    assert_eq!(out8.as_slice(), expected.as_ref(), "padded u8 direct path");
+    let f = Frame::new(&file, &frame, ByteOrder::Little);
+    let expected = reads::stored_frame(&f, ByteOrder::Little).unwrap();
+    let mut out8 = vec![0x5Au8; 16];
+    f.read_into(
+        Stored(ByteOrder::Little),
+        0,
+        &mut [&mut out8[..]],
+        &mut scratch,
+    )
+    .unwrap();
+    assert_eq!(out8, expected, "padded u8 direct path");
 
     // f32 direct path.
     let values: Vec<f32> = (0..6).map(|i| i as f32 * 0.5 - 1.0).collect();
@@ -463,29 +577,29 @@ fn into_apis_match_vec_apis() {
         file.extend_from_slice(&v.to_le_bytes());
     }
     let frame = float_frame(3, 2);
-    let mut outf = Vec::new();
-    read_frame_f32_into(&file, &frame, ByteOrder::Little, &mut outf).unwrap();
+    let mut outf = vec![f32::NAN; 6];
+    Frame::new(&file, &frame, ByteOrder::Little)
+        .read_into(File, 0, &mut [&mut outf[..]], &mut scratch)
+        .unwrap();
     assert_eq!(outf, values);
 
-    // Plane/planes _into on chunky RGB8.
+    // One plane and every plane of chunky RGB8.
     let mut frame = make_frame(2, 1, 1);
     frame.bits_per_sample = 8;
     frame.samples_per_pixel = 3;
     frame.photometric = 2;
     frame.strip_byte_counts = vec![6].into();
     let file: Vec<u8> = vec![10, 20, 30, 40, 50, 60];
-    let mut planes = Vec::new();
-    read_planes_u8_into(&file, &frame, ByteOrder::Little, &mut planes).unwrap();
-    assert_eq!(
-        planes,
-        read_planes_u8(&file, &frame, ByteOrder::Little).unwrap()
-    );
-    let mut plane1 = Vec::new();
-    read_plane_u16_into(&file, &frame, ByteOrder::Little, None, 1, &mut plane1).unwrap();
-    assert_eq!(
-        plane1,
-        read_plane_u16(&file, &frame, ByteOrder::Little, None, 1).unwrap()
-    );
+    let f = Frame::new(&file, &frame, ByteOrder::Little);
+    let mut planes = vec![vec![1u8; 2]; 3];
+    let mut slices: Vec<&mut [u8]> = planes.iter_mut().map(|p| &mut p[..]).collect();
+    f.read_into(Stored(ByteOrder::Little), 0, &mut slices, &mut scratch)
+        .unwrap();
+    assert_eq!(planes, vec![vec![10, 40], vec![20, 50], vec![30, 60]]);
+    let mut plane1 = vec![7u16; 2];
+    f.read_into(Display::default(), 1, &mut [&mut plane1[..]], &mut scratch)
+        .unwrap();
+    assert_eq!(plane1, reads::plane(&f, Display::default(), 1).unwrap());
 }
 
 /// Some writers pad strips (e.g. to even byte counts). The padding must be
@@ -510,11 +624,15 @@ fn padded_strip_byte_counts_dont_shift_rows() {
     frame.strip_offsets = vec![0, bottom_offset].into();
     frame.strip_byte_counts = vec![9, 9].into(); // 8 data bytes + 1 pad each
 
-    let pixels = read_frame_u8(&file, &frame, ByteOrder::Little).unwrap();
+    let pixels = reads::stored_frame(
+        &Frame::new(&file, &frame, ByteOrder::Little),
+        ByteOrder::Little,
+    )
+    .unwrap();
     let mut expected = top.to_vec();
     expected.extend_from_slice(&bottom);
     assert_eq!(
-        pixels.as_ref(),
+        &pixels[..],
         expected.as_slice(),
         "pad bytes leaked into the pixel data"
     );
@@ -611,7 +729,7 @@ fn strips_truncate_keeps_the_right_prefix() {
 /// across widths that do and do not land on the SIMD block boundary (16
 /// pixels), several sample counts, and both predictors.
 ///
-/// `read_planes_u8_into` now splits every plane in one pass — with a `pshufb`
+/// A `Stored` read of every plane splits them in one pass — with a `pshufb`
 /// path for RGB — where it used to gather each plane separately. The shapes
 /// that break such a rewrite are the ragged ones: a width of 1, widths either
 /// side of 16, and sample counts with no SIMD path at all. Comparing against a
@@ -656,13 +774,22 @@ fn chunky_u8_plane_split_matches_a_reference_at_every_shape() {
                     .map(|p| (0..n).map(|i| und[i * spp as usize + p]).collect())
                     .collect();
 
-                let got = read_planes_u8(&file, &frame, ByteOrder::Little).unwrap();
+                let got = reads::all(
+                    &Frame::new(&file, &frame, ByteOrder::Little),
+                    Stored(ByteOrder::Little),
+                )
+                .unwrap();
                 assert_eq!(got.len(), spp as usize, "{w}x{h} spp{spp} pred{pred}");
                 assert_eq!(got, want, "planes {w}x{h} spp{spp} pred{pred}");
 
                 // The single-plane entry point must agree with the batch one.
                 for (p, want_plane) in want.iter().enumerate() {
-                    let single = read_plane_u8(&file, &frame, ByteOrder::Little, p).unwrap();
+                    let single = reads::plane(
+                        &Frame::new(&file, &frame, ByteOrder::Little),
+                        Stored(ByteOrder::Little),
+                        p,
+                    )
+                    .unwrap();
                     assert_eq!(
                         &single, want_plane,
                         "single {w}x{h} spp{spp} pred{pred} plane{p}"
@@ -689,12 +816,21 @@ fn planar_u8_planes_are_read_contiguously() {
         frame.strip_byte_counts = vec![total as u64].into();
         let file: Vec<u8> = (0..total).map(|i| ((i * 17 + 3) % 256) as u8).collect();
 
-        let got = read_planes_u8(&file, &frame, ByteOrder::Little).unwrap();
+        let got = reads::all(
+            &Frame::new(&file, &frame, ByteOrder::Little),
+            Stored(ByteOrder::Little),
+        )
+        .unwrap();
         for p in 0..spp {
             let want: Vec<u8> = file[p * n..(p + 1) * n].to_vec();
             assert_eq!(got[p], want, "planar {w}x{h} plane {p}");
             assert_eq!(
-                read_plane_u8(&file, &frame, ByteOrder::Little, p).unwrap(),
+                reads::plane(
+                    &Frame::new(&file, &frame, ByteOrder::Little),
+                    Stored(ByteOrder::Little),
+                    p
+                )
+                .unwrap(),
                 want
             );
         }
@@ -741,7 +877,6 @@ fn parallel_decoding_is_chosen_per_thread() {
 /// sees it.
 #[test]
 fn a_short_strip_fails_before_its_predictor_runs() {
-    use crate::decode::core::Src;
     use crate::decode::pieces::{decode_strip, StripPlan};
     use std::cell::Cell;
 
@@ -769,7 +904,8 @@ fn a_short_strip_fails_before_its_predictor_runs() {
     }
     frame.strip_offsets = offsets.into();
     frame.strip_byte_counts = counts.into();
-    let src = Src::new(&file, &frame, ByteOrder::Little);
+    let whole = crate::Frame::new(&file, &frame, ByteOrder::Little);
+    let src = whole.src();
     let plan = StripPlan::of(&frame);
     let row_bytes = w as usize * 2;
     for (k, short) in [(0usize, false), (1, true), (2, false)] {
@@ -790,9 +926,13 @@ fn a_short_strip_fails_before_its_predictor_runs() {
     }
     // And through every reader: the frame is refused, not decoded with a hole.
     assert_eq!(
-        read_plane_u16(&file, &frame, ByteOrder::Little, None, 0)
-            .unwrap_err()
-            .kind(),
+        reads::plane(
+            &Frame::new(&file, &frame, ByteOrder::Little),
+            Display::default(),
+            0
+        )
+        .unwrap_err()
+        .kind(),
         crate::ErrorKind::Malformed
     );
 }

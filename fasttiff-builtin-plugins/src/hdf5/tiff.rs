@@ -1,7 +1,23 @@
 //! Use the same TIFF decoder as a directly opened file for embedded payloads.
 use super::{failed, progress};
-use fast_tiff_lib::{SampleFormat, TiffStack};
+use fast_tiff_lib::units::{Display, File, Stored, Units};
+use fast_tiff_lib::{ByteOrder, DecodeScratch, Frame, SampleFormat, TiffStack};
 use fasttiff_plugin_api::*;
+
+/// Sample plane `c` of `frame` in `units`, decoded into the `Vec` that holds
+/// it in the result.
+fn read_plane<U: Units>(
+    frame: &Frame<'_>,
+    units: U,
+    c: usize,
+    scratch: &mut DecodeScratch,
+) -> Result<Vec<U::Sample>, PluginError> {
+    let mut out = vec![U::Sample::default(); frame.plane_len(units).map_err(failed)?];
+    frame
+        .read_into(units, c, &mut [&mut out[..]], scratch)
+        .map_err(failed)?;
+    Ok(out)
+}
 
 // Read only the header and IFD of ordinary TIFF byte vectors. The IFD can
 // be at the far end of the dataset.
@@ -109,6 +125,9 @@ pub(super) fn read(
         _ => return Err(failed("Unsupported embedded TIFF sample format")),
     };
     let mut planes = Vec::new();
+    // One decode scratch for the whole import, so only the planes handed
+    // back are allocated frame by frame.
+    let mut scratch = DecodeScratch::new();
     for (i, frame) in stack.frames.iter().enumerate() {
         progress(host, i, stack.frames.len())?;
         if (
@@ -128,27 +147,30 @@ pub(super) fn read(
                 "Embedded TIFF contains pages with different dimensions or sample types",
             ));
         }
+        let frame = stack.frame(i).map_err(failed)?;
         for c in 0..components {
             let plane = match pixel_type {
-                PixelType::U8 => PlaneData::U8(
-                    fast_tiff_lib::read_plane_u8(&stack.data, frame, stack.byte_order, c)
-                        .map_err(failed)?,
-                ),
-                PixelType::U16 => PlaneData::U16(
-                    fast_tiff_lib::read_plane_u16(&stack.data, frame, stack.byte_order, None, c)
-                        .map_err(failed)?,
-                ),
+                // 8-bit samples as they are; 4-bit palette indices one a byte.
+                PixelType::U8 => PlaneData::U8(read_plane(
+                    &frame,
+                    Stored(ByteOrder::host()),
+                    c,
+                    &mut scratch,
+                )?),
+                // The display scale of a 16-bit unsigned plane is its values.
+                PixelType::U16 => PlaneData::U16(read_plane(
+                    &frame,
+                    Display { range: None },
+                    c,
+                    &mut scratch,
+                )?),
                 PixelType::I16 => PlaneData::U16(
-                    fast_tiff_lib::read_plane_f32(&stack.data, frame, stack.byte_order, c)
-                        .map_err(failed)?
+                    read_plane(&frame, File, c, &mut scratch)?
                         .into_iter()
                         .map(|v| v as i16 as u16)
                         .collect(),
                 ),
-                PixelType::F32 => PlaneData::F32(
-                    fast_tiff_lib::read_plane_f32(&stack.data, frame, stack.byte_order, c)
-                        .map_err(failed)?,
-                ),
+                PixelType::F32 => PlaneData::F32(read_plane(&frame, File, c, &mut scratch)?),
             };
             planes.push(plane);
         }

@@ -56,6 +56,13 @@ pub trait Units: Copy + Send + Sync + sealed::Sealed {
         scratch: &mut DecodeScratch,
         _: sealed::Private,
     ) -> Result<Self::Report>;
+    /// Whether [`TiffStack::preload`](crate::TiffStack::preload) takes a
+    /// frame of `info` in these units: every one but [`Stored`] takes every
+    /// frame its reads take.
+    #[doc(hidden)]
+    fn preloads(self, _info: &FrameInfo, _: sealed::Private) -> Result<()> {
+        Ok(())
+    }
 }
 
 /// A plane's samples exactly as the file stores them — decompressed and with
@@ -125,6 +132,17 @@ impl Units for Stored {
         _: sealed::Private,
     ) -> Result<()> {
         core::stored(frame.src(), self.0, first, out, scratch)
+    }
+    fn preloads(self, info: &FrameInfo, _: sealed::Private) -> Result<()> {
+        if !matches!(info.bits_per_sample, 4 | 8) {
+            crate::error::bail!(
+                InvalidInput,
+                "a Stored preload is for 4- and 8-bit stacks, whose bytes are their samples; \
+                 this one stores {}-bit samples",
+                info.bits_per_sample
+            );
+        }
+        Ok(())
     }
 }
 

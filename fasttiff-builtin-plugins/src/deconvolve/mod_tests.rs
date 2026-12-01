@@ -376,9 +376,12 @@ fn a_psf_claiming_more_voxels_than_a_usize_holds_is_refused() {
 
 /// The PSF reader as it was before it decoded each slice straight into the
 /// volume: one slice at a time into a buffer of its own, appended. The live
-/// half of [`the_psf_reader_reads_what_it_read_before`], kept while the
-/// library's old reader it calls exists; both go in item 25e, and
-/// [`PSF_DIGESTS`] stays.
+/// half of [`the_psf_reader_reads_what_it_read_before`]. The library's old
+/// reader it called is gone, and it reads each slice through [`Frame::read`],
+/// as the reader under test does: so it holds the volume's assembly to what it
+/// was (slice order, sizes, refusals), and [`PSF_DIGESTS`] holds the decode.
+///
+/// [`Frame::read`]: fast_tiff_lib::Frame::read
 mod old {
     use super::super::{Dims, Psf, MAX_VOXELS};
     use fasttiff_plugin_api::PluginError;
@@ -414,11 +417,13 @@ mod old {
             return Err(PluginError::unsupported("too many voxels"));
         }
         let mut data = Vec::with_capacity(dims.len());
-        let mut slice = Vec::new();
-        for frame in tiff.frames.iter() {
-            fast_tiff_lib::read_plane_f32_into(&tiff.data, frame, tiff.byte_order, 0, &mut slice)
+        let (mut slice, mut scratch) = (Vec::new(), fast_tiff_lib::DecodeScratch::new());
+        for i in 0..tiff.frame_count() {
+            let (px, ()) = tiff
+                .frame(i)
+                .and_then(|f| f.read(fast_tiff_lib::units::File, 0, &mut slice, &mut scratch))
                 .map_err(|e| PluginError::failed(format!("{e:#}")))?;
-            data.extend_from_slice(&slice);
+            data.extend_from_slice(&px);
         }
         if data.len() != dims.len() {
             return Err(PluginError::failed("decoded to the wrong length"));
@@ -684,8 +689,9 @@ const PSF_DIGESTS: &[(&str, u64)] = &[
 ];
 
 /// Every file read as a PSF gives the volume it gave before, sample for
-/// sample, or fails where it failed: against the old reader, live, and
-/// against the digests of what it gave.
+/// sample, or fails where it failed: against the old reader's assembly of
+/// the slices, live, and against the digests of what it gave, which also hold
+/// the decode.
 #[test]
 fn the_psf_reader_reads_what_it_read_before() {
     let files = psf_files();

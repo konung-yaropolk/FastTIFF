@@ -21,8 +21,14 @@ pub enum Reader {
     /// Plain sequential `read` of the decoded-size bytes. Not a TIFF reader —
     /// the no-decode floor everything else is measured against.
     Raw,
-    /// This crate, one frame at a time. The viewer's scrubbing path.
+    /// This crate, one frame at a time, decoded into a buffer it keeps.
     FastTiff,
+    /// This crate, one frame at a time, the way the viewer reads: the file's
+    /// own bytes when they already are the frame, which copies nothing, and
+    /// otherwise decoded into a buffer it keeps. Not held to the owned-buffer
+    /// rule the others are, so it is no one's baseline (see
+    /// [`competes`](Reader::competes)).
+    FastTiffBorrow,
     /// This crate again, whole stack in one rayon-parallel call. The *same
     /// library*, a different API — which is the entire reason the two names
     /// have to make their kinship obvious.
@@ -39,9 +45,10 @@ impl Reader {
     /// Every reader, in report order. `libtiff` is included whether or not the
     /// feature is on: it is simply absent from the results when it is off, and
     /// a plot reading an old CSV still knows where it belongs.
-    pub const ALL: [Reader; 6] = [
+    pub const ALL: [Reader; 7] = [
         Reader::Raw,
         Reader::FastTiff,
+        Reader::FastTiffBorrow,
         Reader::FastTiffPreload,
         Reader::TiffRs,
         Reader::TinyTiff,
@@ -58,6 +65,7 @@ impl Reader {
         match self {
             Reader::Raw => "RAW fread",
             Reader::FastTiff => "fast-tiff-lib",
+            Reader::FastTiffBorrow => "fast-tiff-lib (borrow)",
             Reader::FastTiffPreload => "fast-tiff-lib (preload)",
             Reader::TiffRs => "tiff-rs",
             Reader::TinyTiff => "TinyTIFF (C)",
@@ -72,6 +80,7 @@ impl Reader {
         match self {
             Reader::Raw => "raw",
             Reader::FastTiff => "fast-tiff",
+            Reader::FastTiffBorrow => "fast-tiff-borrow",
             Reader::FastTiffPreload => "fast-tiff-preload",
             Reader::TiffRs => "tiff-rs",
             Reader::TinyTiff => "tinytiff",
@@ -84,6 +93,7 @@ impl Reader {
         match self {
             Reader::Raw => "RAW",
             Reader::FastTiff => "fast",
+            Reader::FastTiffBorrow => "borrow",
             Reader::FastTiffPreload => "preload",
             Reader::TiffRs => "tiff-rs",
             Reader::TinyTiff => "tiny",
@@ -96,8 +106,9 @@ impl Reader {
     pub fn how(self) -> &'static str {
         match self {
             Reader::Raw => "sequential read of decoded-size bytes (no decode)",
-            Reader::FastTiff => "read_frame_*_into / read_planes_*_into, mmap, one frame at a time",
-            Reader::FastTiffPreload => "preload_frames_*, whole stack in one rayon-parallel call",
+            Reader::FastTiff => "Frame::read_into, mmap, one frame at a time, a scratch kept",
+            Reader::FastTiffBorrow => "Frame::read, mmap: the file's bytes when they are the frame",
+            Reader::FastTiffPreload => "TiffStack::preload, whole stack in one rayon-parallel call",
             Reader::TiffRs => "tiff::Decoder::read_image per IFD",
             Reader::TinyTiff => "TinyTIFFReader_readNext + getSampleData",
             Reader::LibTiff => "TIFFReadEncodedStrip per strip",
@@ -109,6 +120,19 @@ impl Reader {
     /// excluded from that comparison and usually lands below 1.
     pub fn is_floor(self) -> bool {
         self == Reader::Raw
+    }
+
+    /// Whether it may hand back the file's own bytes rather than a copy.
+    pub fn borrows(self) -> bool {
+        self == Reader::FastTiffBorrow
+    }
+
+    /// Whether it is a competitor, measured against and as the fastest TIFF
+    /// reader of a run: everything but the floor, which does no decode, and the
+    /// borrowing read, which may do no copy. Either would make the others'
+    /// work look like a defeat.
+    pub fn competes(self) -> bool {
+        !self.is_floor() && !self.borrows()
     }
 }
 
@@ -149,17 +173,26 @@ mod tests {
         }
     }
 
-    /// The pair that started this: one library, two APIs, and the labels have
-    /// to say so.
+    /// The pair that started this: one library, several APIs, and the labels
+    /// have to say so.
     #[test]
-    fn the_two_fast_tiff_entries_read_as_one_library() {
+    fn the_fast_tiff_entries_read_as_one_library() {
         let a = Reader::FastTiff.label();
-        let b = Reader::FastTiffPreload.label();
-        assert!(b.starts_with(a), "{b:?} should extend {a:?}, not stand apart from it");
-        assert!(
-            Reader::FastTiffPreload.id().starts_with(Reader::FastTiff.id()),
-            "the ids should share a stem too, so a plot can group them"
-        );
+        for other in [Reader::FastTiffPreload, Reader::FastTiffBorrow] {
+            let b = other.label();
+            assert!(b.starts_with(a), "{b:?} should extend {a:?}, not stand apart from it");
+            assert!(
+                other.id().starts_with(Reader::FastTiff.id()),
+                "the ids should share a stem too, so a plot can group them"
+            );
+        }
+    }
+
+    /// Neither the floor nor the borrowing read is anyone's baseline.
+    #[test]
+    fn only_readers_that_decode_and_copy_compete() {
+        let references: Vec<_> = Reader::ALL.iter().filter(|r| !r.competes()).collect();
+        assert_eq!(references, [&Reader::Raw, &Reader::FastTiffBorrow]);
     }
 
     /// Exactly one floor, and it is not a TIFF reader.

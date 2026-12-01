@@ -91,9 +91,10 @@ pub enum ErrorKind {
     /// index takes, more ROIs than an ROI set holds.
     TooLarge,
     /// The caller asked for what cannot be done: an option out of range, a
-    /// reader for a depth or a layout the frame does not have (a 16-bit frame
-    /// through [`read_plane_u8`](crate::read_plane_u8), an RGB frame through
-    /// the CMYK conversion), text the format cannot hold, metadata that does
+    /// read for a depth or a layout the frame does not have (a 4-bit frame in
+    /// [`Display`](crate::units::Display) units, an RGB frame through the
+    /// CMYK conversion, a plane past the last), text the format cannot hold,
+    /// metadata that does
     /// not fit the frames written, or a writer finished with nothing in it.
     InvalidInput,
     /// This library, or a codec inside it, failed where no input should make

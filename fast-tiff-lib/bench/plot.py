@@ -43,6 +43,7 @@ READERS = [
     # id                    label                      colour
     ("raw",               "RAW fread",                "#9aa0a6"),
     ("fast-tiff",         "fast-tiff-lib",            "#137333"),
+    ("fast-tiff-borrow",  "fast-tiff-lib (borrow)",   "#0d3d1c"),
     ("fast-tiff-preload", "fast-tiff-lib (preload)",  "#5bb974"),
     ("tiff-rs",           "tiff-rs",                  "#a142f4"),
     ("tinytiff",          "TinyTIFF (C)",             "#e8710a"),
@@ -52,6 +53,7 @@ ORDER = [r[0] for r in READERS]
 LABEL = {r[0]: r[1] for r in READERS}
 COLOR = {r[0]: r[2] for r in READERS}
 FLOOR = "raw"  # does no decoding; a reference line, not a competitor
+BORROW = "fast-tiff-borrow"  # may copy nothing; the viewer's path, not a competitor
 
 INK = "#202124"
 MUTED = "#5f6368"
@@ -233,6 +235,8 @@ def panel_relative(ax, rows, readers):
         note = f"{geo:.2f}x   {n} runs, {wins} wins"
         if rid == FLOOR:
             note += "   (no decode)"
+        elif rid == BORROW:
+            note += "   (no copy)"
         ax.text(geo + span * 0.02, i, note, va="center", fontsize=8.5, color=MUTED)
     ax.set_xlim(0, span * 1.42)
 
@@ -453,6 +457,8 @@ def run_figures(rows, out_dir: Path):
             tag = f"{r['mean_us']:.2f} us   {r['mb_s']:,.0f} MB/s   {r['rel']:.2f}x"
             if r["reader"] == FLOOR:
                 tag += "  (no decode)"
+            elif r["reader"] == BORROW:
+                tag += "  (no copy)"
             ax.text(r["mean_us"] + span * 0.02, i2, tag, va="center", fontsize=8.4, color=MUTED)
         ax.set_xlim(0, span * 1.5)
 

@@ -5,10 +5,13 @@
 //! always be explainable from the CSV.
 //!
 //! They all obey the same two rules (see [`crate::measure`]): decode into an
-//! owned host buffer, and time the open separately from the reads.
+//! owned host buffer, and time the open separately from the reads. The one
+//! reader that may not copy, `fast-tiff-lib (borrow)`, says so in its name and
+//! is never a run's baseline (see [`Reader::competes`]).
 
 use anyhow::{anyhow, Result};
-use fast_tiff_lib::{Compression, TiffStack};
+use fast_tiff_lib::units::{self, Display, Stored};
+use fast_tiff_lib::{Compression, DecodeScratch, TiffStack};
 use std::fs::File;
 use std::io::Read;
 use std::path::Path;
@@ -29,6 +32,7 @@ pub fn run_all(tiff: &Path, raw: &Path, run: &Run) -> Result<Vec<Outcome>> {
             Ok(m) => Outcome::Measured(m),
             Err(e) => unsupported(Reader::FastTiff, e.to_string()),
         },
+        fast_tiff_borrow(tiff, run)?,
         fast_tiff_preload(tiff, run)?,
         tiff_rs(tiff, run),
         tinytiff(tiff, run)?,
@@ -61,15 +65,13 @@ fn raw_fread(raw: &Path, run: &Run) -> Result<Measured> {
     Ok(Measured { reader: Reader::Raw, per_frame_us, bytes_per_frame: bpf, checksum, open_us })
 }
 
-/// This crate, one frame at a time, through the `*_into` API so each frame
-/// decodes into a reused buffer — the same model as the C readers and the
-/// floor, keeping per-frame allocation out of the measurement.
+/// This crate, one frame at a time, through [`Frame::read_into`] into
+/// buffers kept across frames, with a [`DecodeScratch`] kept too — the same
+/// model as the C readers and the floor, keeping per-frame allocation out of
+/// the measurement. An RGB frame is one read into three planes.
+///
+/// [`Frame::read_into`]: fast_tiff_lib::Frame::read_into
 fn fast_tiff(path: &Path, run: &Run) -> Result<Measured> {
-    use fast_tiff_lib::{
-        read_frame_f32_into, read_frame_u16_into, read_frame_u8_into, read_planes_u16_into,
-        read_planes_u8_into,
-    };
-
     let bpf = run.bytes_per_frame();
     let t_open = Instant::now();
     let stack = TiffStack::open(path)?;
@@ -78,43 +80,92 @@ fn fast_tiff(path: &Path, run: &Run) -> Result<Measured> {
         return Err(anyhow!("indexed {} frames, expected {}", stack.frames.len(), run.frames));
     }
 
-    let order = stack.byte_order;
+    let stored = Stored(stack.byte_order);
+    let shown = Display { range: None };
+    let n = stack.frames[0].pixel_count()?;
+    let spp = run.family.format.spp();
     let mut per_frame_us = Vec::with_capacity(run.frames);
     let mut checksum: u64 = 0;
-    let (mut b8, mut b16, mut b32) = (Vec::new(), Vec::new(), Vec::new());
-    let (mut p8, mut p16): (Vec<Vec<u8>>, Vec<Vec<u16>>) = (Vec::new(), Vec::new());
+    let mut scratch = DecodeScratch::new();
+    let (mut p8, mut p16, mut p32) = (vec![vec![0u8; n]; spp], vec![vec![0u16; n]; spp], vec![0f32; n]);
 
-    for frame in &stack.frames {
+    for i in 0..stack.frame_count() {
         let t = Instant::now();
+        let frame = stack.frame(i)?;
         match run.family.format {
-            PixelFormat::U8 => {
-                read_frame_u8_into(&stack.data, frame, order, &mut b8)?;
-                per_frame_us.push(t.elapsed().as_secs_f64() * 1e6);
-                checksum = checksum.wrapping_add(checksum_bytes(&b8));
-            }
-            PixelFormat::U16 => {
-                read_frame_u16_into(&stack.data, frame, order, None, &mut b16)?;
-                per_frame_us.push(t.elapsed().as_secs_f64() * 1e6);
-                checksum = checksum.wrapping_add(checksum_u16(&b16));
-            }
-            PixelFormat::F32 => {
-                read_frame_f32_into(&stack.data, frame, order, &mut b32)?;
-                per_frame_us.push(t.elapsed().as_secs_f64() * 1e6);
-                checksum = checksum.wrapping_add(checksum_f32(&b32));
-            }
-            PixelFormat::RgbU8 => {
-                read_planes_u8_into(&stack.data, frame, order, &mut p8)?;
+            PixelFormat::U8 | PixelFormat::RgbU8 => {
+                let mut out: Vec<&mut [u8]> = p8.iter_mut().map(|p| &mut p[..]).collect();
+                frame.read_into(stored, 0, &mut out, &mut scratch)?;
                 per_frame_us.push(t.elapsed().as_secs_f64() * 1e6);
                 checksum = p8.iter().fold(checksum, |a, p| a.wrapping_add(checksum_bytes(p)));
             }
-            PixelFormat::RgbU16 => {
-                read_planes_u16_into(&stack.data, frame, order, None, &mut p16)?;
+            PixelFormat::U16 | PixelFormat::RgbU16 => {
+                let mut out: Vec<&mut [u16]> = p16.iter_mut().map(|p| &mut p[..]).collect();
+                frame.read_into(shown, 0, &mut out, &mut scratch)?;
                 per_frame_us.push(t.elapsed().as_secs_f64() * 1e6);
                 checksum = p16.iter().fold(checksum, |a, p| a.wrapping_add(checksum_u16(p)));
+            }
+            PixelFormat::F32 => {
+                frame.read_into(units::File, 0, &mut [&mut p32[..]], &mut scratch)?;
+                per_frame_us.push(t.elapsed().as_secs_f64() * 1e6);
+                checksum = checksum.wrapping_add(checksum_f32(&p32));
             }
         }
     }
     Ok(Measured { reader: Reader::FastTiff, per_frame_us, bytes_per_frame: bpf, checksum, open_us })
+}
+
+/// This crate the way the viewer reads a frame: [`Frame::read`], which hands
+/// back the file's own bytes where they already are the frame (an
+/// uncompressed plane in the host's byte order, stored as one run) and
+/// otherwise decodes into a buffer kept across frames. On such a frame it
+/// copies nothing at all, which is the point of it and why it is no one's
+/// baseline. Single-plane formats: an RGB frame is read as one batch.
+///
+/// [`Frame::read`]: fast_tiff_lib::Frame::read
+fn fast_tiff_borrow(path: &Path, run: &Run) -> Result<Outcome> {
+    if run.family.format.spp() > 1 {
+        return Ok(unsupported(Reader::FastTiffBorrow, "an RGB frame is read as one batch"));
+    }
+    let bpf = run.bytes_per_frame();
+    let t_open = Instant::now();
+    let stack = TiffStack::open(path)?;
+    let open_us = t_open.elapsed().as_secs_f64() * 1e6;
+
+    let stored = Stored(stack.byte_order);
+    let mut per_frame_us = Vec::with_capacity(run.frames);
+    let mut checksum: u64 = 0;
+    let mut scratch = DecodeScratch::new();
+    let (mut b8, mut b16, mut b32) = (Vec::new(), Vec::new(), Vec::new());
+    for i in 0..stack.frame_count() {
+        let t = Instant::now();
+        let frame = stack.frame(i)?;
+        match run.family.format {
+            PixelFormat::U8 => {
+                let (px, ()) = frame.read(stored, 0, &mut b8, &mut scratch)?;
+                per_frame_us.push(t.elapsed().as_secs_f64() * 1e6);
+                checksum = checksum.wrapping_add(checksum_bytes(&px));
+            }
+            PixelFormat::U16 => {
+                let (px, _) = frame.read(Display { range: None }, 0, &mut b16, &mut scratch)?;
+                per_frame_us.push(t.elapsed().as_secs_f64() * 1e6);
+                checksum = checksum.wrapping_add(checksum_u16(&px));
+            }
+            PixelFormat::F32 => {
+                let (px, ()) = frame.read(units::File, 0, &mut b32, &mut scratch)?;
+                per_frame_us.push(t.elapsed().as_secs_f64() * 1e6);
+                checksum = checksum.wrapping_add(checksum_f32(&px));
+            }
+            other => unreachable!("multi-plane {other:?} was declined above"),
+        }
+    }
+    Ok(Outcome::Measured(Measured {
+        reader: Reader::FastTiffBorrow,
+        per_frame_us,
+        bytes_per_frame: bpf,
+        checksum,
+        open_us,
+    }))
 }
 
 /// The same crate, whole stack in one rayon-parallel call.
@@ -123,10 +174,8 @@ fn fast_tiff(path: &Path, run: &Run) -> Result<Measured> {
 /// in the matrix to show what the batch API buys on compressed stacks, not to
 /// be read as a faster way to fetch one frame.
 fn fast_tiff_preload(path: &Path, run: &Run) -> Result<Outcome> {
-    use fast_tiff_lib::{preload_frames_f32, preload_frames_u16, preload_frames_u8};
-
     if run.family.format.spp() > 1 {
-        return Ok(unsupported(Reader::FastTiffPreload, "preload_frames_* is single-plane"));
+        return Ok(unsupported(Reader::FastTiffPreload, "a preload is of plane 0 only"));
     }
     let bpf = run.bytes_per_frame();
     let t_open = Instant::now();
@@ -135,13 +184,16 @@ fn fast_tiff_preload(path: &Path, run: &Run) -> Result<Outcome> {
 
     let t = Instant::now();
     let checksum = match run.family.format {
-        PixelFormat::U8 => preload_frames_u8(&stack)?
+        PixelFormat::U8 => stack
+            .preload(Stored(stack.byte_order))?
             .iter()
             .fold(0u64, |a, f| a.wrapping_add(checksum_bytes(f))),
-        PixelFormat::U16 => preload_frames_u16(&stack, None)?
+        PixelFormat::U16 => stack
+            .preload(Display { range: None })?
             .iter()
             .fold(0u64, |a, f| a.wrapping_add(checksum_u16(f))),
-        PixelFormat::F32 => preload_frames_f32(&stack)?
+        PixelFormat::F32 => stack
+            .preload(units::File)?
             .iter()
             .fold(0u64, |a, f| a.wrapping_add(checksum_f32(f))),
         other => unreachable!("multi-plane {other:?} was declined above"),
