@@ -3,7 +3,8 @@
 //! refusal a status with a reason rather than a crash.
 
 use super::*;
-use crate::{read_frame_u8, StackMetaWrite, TiffWriter, WriterOptions};
+use crate::units::{CmykRgb16, CmykRgb8, Display, File as FileUnits, Stored, Units};
+use crate::{DecodeScratch, Frame, StackMetaWrite, TiffWriter, WriterOptions};
 use std::ffi::CStr;
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
@@ -83,10 +84,6 @@ fn open_rust(path: &Path) -> TiffStack {
     TiffStack::from_bytes(std::fs::read(path).unwrap()).unwrap()
 }
 
-fn flat<T: Clone>(planes: Vec<Vec<T>>) -> Vec<T> {
-    planes.concat()
-}
-
 fn description(s: *const FtlStack) -> String {
     let n = unsafe { ftl_description(s, null_mut(), 0) };
     assert!(n >= 0, "{n}: {}", last_error());
@@ -150,6 +147,18 @@ fn same_metadata(a: &FtlMetadata, b: &FtlMetadata) {
     );
 }
 
+/// Every plane of `frame` in `units`, one after another, through the Rust
+/// API: what the C reader in those units writes.
+fn rust_planes<U: Units>(frame: &Frame<'_>, units: U) -> Result<Vec<U::Sample>> {
+    let (mut all, mut buf) = (Vec::new(), Vec::new());
+    let mut scratch = DecodeScratch::new();
+    for plane in 0..frame.planes(units) {
+        let (pixels, _) = frame.read(units, plane, &mut buf, &mut scratch)?;
+        all.extend_from_slice(&pixels);
+    }
+    Ok(all)
+}
+
 /// What `read` writes for frame `i`, or its status.
 fn read_c<T: Copy + Default>(
     read: impl Fn(*mut T, usize) -> c_int,
@@ -162,9 +171,10 @@ fn read_c<T: Copy + Default>(
     }
 }
 
-/// Every reader on every frame of every fixture: what C hands back is what
-/// the Rust readers do, and where Rust refuses, so does C, with a reason and
-/// the status of the Rust error's kind.
+/// Every reader on every frame of every fixture — LZW, Deflate and PackBits,
+/// tiled, planar, CMYK, 4- to 32-bit, both byte orders: what C hands back is
+/// what [`Frame`]'s reads give, and where Rust refuses, so does C, with a
+/// reason and the status of the Rust error's kind.
 #[test]
 fn every_fixture_reads_through_c_as_through_rust() {
     for path in fixtures() {
@@ -207,31 +217,21 @@ fn every_fixture_reads_through_c_as_through_rust() {
                 let mut n = 0;
                 assert_eq!(unsafe { ftl_sample_count(s, i, &mut n) }, FTL_OK);
                 assert_eq!(n, f.sample_count().unwrap());
-                let (data, order) = (&rust.data[..], rust.byte_order);
+                let frame = rust.frame(i).unwrap();
 
                 // u16, from each plane's own range.
                 let got = read_c(|o, l| unsafe { ftl_read_u16(s, i, null(), o, l) }, n);
-                match read_planes_u16(data, f, order, None) {
-                    Ok(want) => assert_eq!(got.as_deref(), Ok(&flat(want)[..]), "{what}"),
+                match rust_planes(&frame, Display { range: None }) {
+                    Ok(want) => assert_eq!(got.as_deref(), Ok(&want[..]), "{what}"),
                     Err(e) => refused(got.clone().unwrap_err(), status_of(&e)),
-                }
-                if f.samples_per_pixel == 1 {
-                    if let Ok(want) = read_frame_u16(data, f, order, None) {
-                        assert_eq!(got.as_deref(), Ok(&want[..]), "{what}");
-                    }
                 }
 
                 // u8: 8-bit (and 4-bit) only.
                 let got = read_c(|o, l| unsafe { ftl_read_u8(s, i, o, l) }, n);
                 match f.bits_per_sample {
-                    8 => assert_eq!(
+                    4 | 8 => assert_eq!(
                         got.as_deref(),
-                        Ok(&flat(read_planes_u8(data, f, order).unwrap())[..]),
-                        "{what}"
-                    ),
-                    4 => assert_eq!(
-                        got.as_deref(),
-                        Ok(&read_frame_u8(data, f, order).unwrap()[..]),
+                        Ok(&rust_planes(&frame, Stored(rust.byte_order)).unwrap()[..]),
                         "{what}"
                     ),
                     // A depth this reader does not take: the call's mistake,
@@ -241,10 +241,10 @@ fn every_fixture_reads_through_c_as_through_rust() {
 
                 // f32: 32- and 64-bit only. Compared bit for bit, NaN and all.
                 let got = read_c(|o, l| unsafe { ftl_read_f32(s, i, o, l) }, n);
-                match read_planes_f32(data, f, order) {
+                match rust_planes(&frame, FileUnits) {
                     Ok(want) => {
                         let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
-                        assert_eq!(bits(&got.unwrap()), bits(&flat(want)), "{what}");
+                        assert_eq!(bits(&got.unwrap()), bits(&want), "{what}");
                     }
                     Err(e) => refused(got.unwrap_err(), status_of(&e)),
                 }
@@ -253,12 +253,12 @@ fn every_fixture_reads_through_c_as_through_rust() {
                 let three = 3 * f.pixel_count().unwrap();
                 let got8 = read_c(|o, l| unsafe { ftl_read_rgb_u8(s, i, o, l) }, three);
                 let got16 = read_c(|o, l| unsafe { ftl_read_rgb_u16(s, i, o, l) }, three);
-                match read_planes_rgb_u8(data, f, order) {
-                    Ok(want) => assert_eq!(got8.as_deref(), Ok(&flat(want)[..]), "{what}"),
+                match rust_planes(&frame, CmykRgb8) {
+                    Ok(want) => assert_eq!(got8.as_deref(), Ok(&want[..]), "{what}"),
                     Err(e) => refused(got8.clone().unwrap_err(), status_of(&e)),
                 }
-                match read_planes_rgb_u16(data, f, order) {
-                    Ok(want) => assert_eq!(got16.as_deref(), Ok(&flat(want)[..]), "{what}"),
+                match rust_planes(&frame, CmykRgb16) {
+                    Ok(want) => assert_eq!(got16.as_deref(), Ok(&want[..]), "{what}"),
                     Err(e) => refused(got16.clone().unwrap_err(), status_of(&e)),
                 }
                 if f.is_cmyk() {
@@ -273,7 +273,7 @@ fn every_fixture_reads_through_c_as_through_rust() {
 
                 let (mut lo, mut hi) = (0.0f32, 0.0f32);
                 assert_eq!(unsafe { ftl_float_minmax(s, i, &mut lo, &mut hi) }, FTL_OK);
-                match frame_float_minmax(data, f, order).unwrap() {
+                match frame.value_range(&mut DecodeScratch::new()).unwrap() {
                     Some(want) => assert_eq!((lo, hi), want, "{what}"),
                     None => assert!(lo.is_nan() && hi.is_nan(), "{what}"),
                 }
@@ -290,9 +290,11 @@ fn a_given_range_scales_as_in_rust() {
     let rust = open_rust(&path);
     let s = open_c(&path);
     let range = [-1.0f32, 3.5];
-    for (i, f) in rust.frames.iter().enumerate() {
-        let want =
-            read_frame_u16(&rust.data, f, rust.byte_order, Some((range[0], range[1]))).unwrap();
+    for i in 0..rust.frame_count() {
+        let units = Display {
+            range: Some((range[0], range[1])),
+        };
+        let want = rust_planes(&rust.frame(i).unwrap(), units).unwrap();
         let got = read_c(
             |o, l| unsafe { ftl_read_u16(s, i, range.as_ptr(), o, l) },
             want.len(),
@@ -687,10 +689,7 @@ fn every_layout_and_type_matches_rust() {
         .collect();
     assert_eq!(got, planar, "interleaved in, planes out");
     let got = read_c(|o, l| unsafe { ftl_read_rgb_u8(s, 0, o, l) }, 3 * n).unwrap();
-    assert_eq!(
-        got,
-        flat(read_planes_rgb_u8(&rust.data, &rust.frames[0], rust.byte_order).unwrap())
-    );
+    assert_eq!(got, rust_planes(&rust.frame(0).unwrap(), CmykRgb8).unwrap());
     unsafe { ftl_stack_free(s) };
 
     // Signed 16-bit, through raw bytes, ZSTD where this build has it.
@@ -720,7 +719,7 @@ fn every_layout_and_type_matches_rust() {
     let s = open_c(&pc);
     let rust = open_rust(&pc);
     let got = read_c(|o, l| unsafe { ftl_read_u16(s, 0, null(), o, l) }, n);
-    let want = read_frame_u16(&rust.data, &rust.frames[0], rust.byte_order, None).unwrap();
+    let want = rust_planes(&rust.frame(0).unwrap(), Display { range: None }).unwrap();
     assert_eq!(got.as_deref(), Ok(&want[..]));
     unsafe { ftl_stack_free(s) };
 
@@ -1462,13 +1461,10 @@ fn a_4_bit_frame_through_the_16_bit_reader_is_the_wrong_reader() {
         "{}",
         last_error()
     );
-    // The Rust readers say the same, by kind.
-    for e in [
-        read_frame_u16(&st.data, f, st.byte_order, None).unwrap_err(),
-        read_planes_u16(&st.data, f, st.byte_order, None).unwrap_err(),
-    ] {
-        assert_eq!(e.kind(), ErrorKind::InvalidInput, "{e:#}");
-    }
+    // The Rust read says the same, by kind.
+    let frame = st.frame(0).unwrap();
+    let e = rust_planes(&frame, Display { range: None }).unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::InvalidInput, "{e:#}");
     unsafe { ftl_stack_free(s) };
 }
 
@@ -1552,4 +1548,370 @@ fn zstd_without_the_codec_is_unavailable() {
         FTL_INVALID_ARGUMENT,
     );
     assert!(!path.exists(), "a refused writer left a file behind");
+}
+
+/// A stack written in memory by the Rust writer: `frames` frames of `side` x
+/// `side` 16- or 32-bit samples, every frame different, LZW in strips of 16
+/// rows so a frame is many strips.
+fn lzw_stack(st: crate::encode::SampleType, side: u32, frames: usize) -> Vec<u8> {
+    let opts = WriterOptions::new(side, side, st)
+        .compression(Compression::Lzw)
+        .rows_per_strip(16);
+    let mut w = TiffWriter::new(std::io::Cursor::new(Vec::new()), opts).unwrap();
+    let n = (side * side) as usize;
+    for f in 0..frames {
+        let value = |i: usize| ((i * 7 + f * 1013) % 4099 + (i / side as usize) % 17) as u32;
+        let px: Vec<u8> = match st.bytes() {
+            2 => (0..n)
+                .flat_map(|i| (value(i) as u16).to_le_bytes())
+                .collect(),
+            _ => (0..n)
+                .flat_map(|i| (value(i) * 1001).to_le_bytes())
+                .collect(),
+        };
+        w.write_frame_bytes(&px).unwrap();
+    }
+    w.finish().unwrap().into_inner()
+}
+
+/// The readers decode straight into the caller's buffer, so it has to be
+/// aligned for the values written into it. One that is not is refused, as a
+/// NULL one is, with nothing written; before, it was undefined behaviour.
+#[test]
+fn a_misaligned_buffer_is_refused_with_nothing_written() {
+    use crate::encode::SampleType;
+    let n = 64;
+    // Room for every read below from `base`, which is one byte past a 4-byte
+    // boundary: aligned for no value wider than a byte.
+    let mut raw = vec![0xa5u8; 4 * 3 * n + 8];
+    let at = raw.as_mut_ptr().align_offset(4) + 1;
+    let base = unsafe { raw.as_mut_ptr().add(at) };
+
+    let bytes = lzw_stack(SampleType::U16, 8, 1);
+    let s = open_c_bytes(&bytes);
+    refused(
+        unsafe { ftl_read_u16(s, 0, null(), base.cast(), n) },
+        FTL_INVALID_ARGUMENT,
+    );
+    assert!(last_error().contains("aligned"), "{}", last_error());
+    refused(
+        unsafe { ftl_read_f32(s, 0, base.cast(), n) },
+        FTL_INVALID_ARGUMENT,
+    );
+    assert!(raw.iter().all(|&b| b == 0xa5), "a refused read wrote");
+    // The same buffer one byte earlier is aligned for both, and reads.
+    let aligned = unsafe { base.sub(1) };
+    assert_eq!(
+        unsafe { ftl_read_u16(s, 0, null(), aligned.cast(), n) },
+        FTL_OK
+    );
+    assert_eq!(unsafe { ftl_read_f32(s, 0, aligned.cast(), n) }, FTL_OK);
+    unsafe { ftl_stack_free(s) };
+
+    // A CMYK frame the 16-bit RGB reader takes, so only the alignment stands
+    // in its way.
+    let opts = WriterOptions::new(8, 8, SampleType::U8)
+        .samples_per_pixel(4)
+        .cmyk(true)
+        .compression(Compression::Lzw);
+    let mut w = TiffWriter::new(std::io::Cursor::new(Vec::new()), opts).unwrap();
+    let inks: Vec<u8> = (0..4 * n).map(|i| (i * 13) as u8).collect();
+    w.write_frame_u8(&inks).unwrap();
+    let s = open_c_bytes(&w.finish().unwrap().into_inner());
+    raw.fill(0xa5);
+    refused(
+        unsafe { ftl_read_rgb_u16(s, 0, base.cast(), 3 * n) },
+        FTL_INVALID_ARGUMENT,
+    );
+    assert!(last_error().contains("aligned"), "{}", last_error());
+    assert!(raw.iter().all(|&b| b == 0xa5), "a refused read wrote");
+    assert_eq!(
+        unsafe { ftl_read_rgb_u16(s, 0, aligned.cast(), 3 * n) },
+        FTL_OK
+    );
+    // A byte is aligned wherever it starts: the 8-bit readers take an odd
+    // address.
+    assert_eq!(base as usize % 2, 1);
+    let mut want = vec![0u8; 3 * n];
+    assert_eq!(
+        unsafe { ftl_read_rgb_u8(s, 0, want.as_mut_ptr(), want.len()) },
+        FTL_OK
+    );
+    raw.fill(0xa5);
+    assert_eq!(unsafe { ftl_read_rgb_u8(s, 0, base, 3 * n) }, FTL_OK);
+    assert_eq!(
+        unsafe { std::slice::from_raw_parts(base, 3 * n) },
+        &want[..]
+    );
+    let mut want = vec![0u8; 4 * n];
+    assert_eq!(
+        unsafe { ftl_read_u8(s, 0, want.as_mut_ptr(), want.len()) },
+        FTL_OK
+    );
+    assert_eq!(unsafe { ftl_read_u8(s, 0, base, 4 * n) }, FTL_OK);
+    assert_eq!(
+        unsafe { std::slice::from_raw_parts(base, 4 * n) },
+        &want[..]
+    );
+    unsafe { ftl_stack_free(s) };
+}
+
+/// Scratch a stack holds for its readers: how many, and how many bytes.
+fn pooled(s: *const FtlStack) -> (usize, usize) {
+    let pool = unsafe { (*s).scratch.lock().unwrap() };
+    (pool.len(), pool.iter().map(DecodeScratch::held_bytes).sum())
+}
+
+/// Reads one after another share one scratch, kept from call to call: a
+/// compressed frame read again decodes through what the last read left.
+#[test]
+fn reads_one_at_a_time_keep_one_scratch() {
+    let mut bytes = lzw_stack(crate::encode::SampleType::U32, 64, 4);
+    // Frame 3's first strip every byte 0xFF: codes past any table, which LZW
+    // refuses once decoding has begun.
+    let f = TiffStack::from_bytes(bytes.clone()).unwrap().frames[3].clone();
+    let (at, len) = (f.strip_offsets[0] as usize, f.strip_byte_counts[0] as usize);
+    bytes[at..at + len].fill(0xff);
+    let s = open_c_bytes(&bytes);
+    assert_eq!(pooled(s), (0, 0), "nothing before the first read");
+    let n = 64 * 64;
+    let mut out = vec![0u16; n];
+    let mut floats = vec![0f32; n];
+    for i in 0..3 {
+        assert_eq!(
+            unsafe { ftl_read_u16(s, i, null(), out.as_mut_ptr(), n) },
+            FTL_OK
+        );
+        assert_eq!(
+            unsafe { ftl_read_f32(s, i, floats.as_mut_ptr(), n) },
+            FTL_OK
+        );
+        assert_eq!(
+            unsafe { ftl_float_minmax(s, i, null_mut(), null_mut()) },
+            FTL_OK
+        );
+    }
+    let (count, held) = pooled(s);
+    assert_eq!(count, 1, "one scratch for reads one at a time");
+    assert!(held > 0, "an LZW strip went through it");
+    // A refused read takes none from the pool.
+    refused(
+        unsafe { ftl_read_u16(s, 0, null(), out.as_mut_ptr(), n - 1) },
+        FTL_INVALID_ARGUMENT,
+    );
+    let mut bytes8 = vec![0u8; n];
+    refused(
+        unsafe { ftl_read_u8(s, 0, bytes8.as_mut_ptr(), n) },
+        FTL_INVALID_ARGUMENT,
+    );
+    assert_eq!(pooled(s).0, 1);
+    // A read that fails while decoding gives its scratch back, whichever
+    // reader it was.
+    refused(
+        unsafe { ftl_read_u16(s, 3, null(), out.as_mut_ptr(), n) },
+        FTL_FORMAT,
+    );
+    assert_eq!(pooled(s).0, 1, "a failed u16 read lost its scratch");
+    refused(
+        unsafe { ftl_read_f32(s, 3, floats.as_mut_ptr(), n) },
+        FTL_FORMAT,
+    );
+    assert_eq!(pooled(s).0, 1, "a failed f32 read lost its scratch");
+    refused(
+        unsafe { ftl_float_minmax(s, 3, null_mut(), null_mut()) },
+        FTL_FORMAT,
+    );
+    assert_eq!(pooled(s).0, 1, "a failed minmax lost its scratch");
+    unsafe { ftl_stack_free(s) };
+}
+
+/// The send-able form of a stack handle, for a test's threads.
+#[derive(Clone, Copy)]
+struct Shared(*const FtlStack);
+unsafe impl Send for Shared {}
+unsafe impl Sync for Shared {}
+
+/// Four threads reading one stack at once, every reader and frame, two of
+/// them decoding across cores (the frames are large enough for that): each
+/// gets exactly what a serial read alone gets, and the stack ends up holding
+/// a scratch for each read that was in flight at once, never more. 16-bit
+/// samples decode straight into the buffer; 32-bit ones shown as `u16` with
+/// no range are assembled in the scratch first, and have a range to find.
+#[test]
+fn four_threads_read_one_stack_at_once() {
+    for st in [
+        crate::encode::SampleType::U16,
+        crate::encode::SampleType::U32,
+    ] {
+        four_threads_read(st);
+    }
+}
+
+fn four_threads_read(st: crate::encode::SampleType) {
+    const FRAMES: usize = 2;
+    // Each thread reads every frame twice, through every reader.
+    const READS: usize = 2 * FRAMES;
+    let side = 1024u32;
+    let n = (side * side) as usize;
+    assert!(
+        n >= crate::PARALLEL_MIN_PIXELS,
+        "frames of {n} pixels never decode across cores"
+    );
+    let bytes = lzw_stack(st, side, FRAMES);
+    let s = open_c_bytes(&bytes);
+    let serial = crate::parallel_decode_scope(false);
+    let want: Vec<(Vec<u16>, Vec<u32>, [u32; 2])> = (0..FRAMES)
+        .map(|i| {
+            let words = read_c(|o, l| unsafe { ftl_read_u16(s, i, null(), o, l) }, n).unwrap();
+            let floats = read_c(|o, l| unsafe { ftl_read_f32(s, i, o, l) }, n).unwrap();
+            let (mut lo, mut hi) = (0f32, 0f32);
+            assert_eq!(unsafe { ftl_float_minmax(s, i, &mut lo, &mut hi) }, FTL_OK);
+            let bits = floats.iter().map(|v| v.to_bits()).collect();
+            (words, bits, [lo.to_bits(), hi.to_bits()])
+        })
+        .collect();
+    drop(serial);
+    let shared = Shared(s);
+    std::thread::scope(|scope| {
+        for t in 0..4 {
+            let want = &want;
+            scope.spawn(move || {
+                let s = shared;
+                let _parallel = crate::parallel_decode_scope(t % 2 == 1);
+                let (mut words, mut floats) = (vec![0u16; n], vec![0f32; n]);
+                for k in 0..READS {
+                    let i = (t + k) % FRAMES;
+                    let (w, f, range) = &want[i];
+                    words.fill(0xa5a5);
+                    assert_eq!(
+                        unsafe { ftl_read_u16(s.0, i, null(), words.as_mut_ptr(), n) },
+                        FTL_OK
+                    );
+                    assert!(words == *w, "{st:?}, thread {t}, frame {i}: u16");
+                    floats.fill(f32::NAN);
+                    assert_eq!(
+                        unsafe { ftl_read_f32(s.0, i, floats.as_mut_ptr(), n) },
+                        FTL_OK
+                    );
+                    assert!(
+                        floats.iter().map(|v| v.to_bits()).eq(f.iter().copied()),
+                        "{st:?}, thread {t}, frame {i}: f32"
+                    );
+                    let (mut lo, mut hi) = (0f32, 0f32);
+                    assert_eq!(
+                        unsafe { ftl_float_minmax(s.0, i, &mut lo, &mut hi) },
+                        FTL_OK
+                    );
+                    assert_eq!([lo.to_bits(), hi.to_bits()], *range);
+                }
+            });
+        }
+    });
+    let (count, _) = pooled(s);
+    assert!(
+        (1..=4).contains(&count),
+        "{st:?}: {count} scratches for four threads"
+    );
+    unsafe { ftl_stack_free(s) };
+}
+
+/// `bytes`, a little-endian classic TIFF, with the first IFD's entry for
+/// `tag` saying it holds no values: a tag that is there and says nothing.
+fn with_no_values(mut bytes: Vec<u8>, tag: u16) -> Vec<u8> {
+    let ifd = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
+    let entries = u16::from_le_bytes(bytes[ifd..ifd + 2].try_into().unwrap()) as usize;
+    let e = (0..entries)
+        .map(|i| ifd + 2 + 12 * i)
+        .find(|&e| u16::from_le_bytes(bytes[e..e + 2].try_into().unwrap()) == tag)
+        .expect("the tag is in the first IFD");
+    bytes[e + 4..e + 8].copy_from_slice(&0u32.to_le_bytes());
+    bytes
+}
+
+/// A lone uncompressed strip with a StripByteCounts of no values: the
+/// indexer gives it the frame's length when the file holds it, as libtiff
+/// does, so every reader reads it. Before 25d only the reader whose units
+/// were the frame's own did — `ftl_read_u16` of 16-bit samples,
+/// `ftl_read_f32` of floats — through a borrow that trusted the frame's size
+/// over the count, and the others refused the frame as short.
+#[test]
+fn a_strip_with_no_byte_count_reads_through_every_reader() {
+    use crate::encode::SampleType;
+    let words = [1u16, 2, 3, 4, 500, 600, 700, 65535];
+    let bytes = with_no_values(
+        one_frame(SampleType::U16, |w| w.write_frame_u16(&words)),
+        279,
+    );
+    let s = open_c_bytes(&bytes);
+    let stack = unsafe { &(*s).inner };
+    assert_eq!(&stack.frames[0].strip_byte_counts[..], &[16]);
+    let got = read_c(|o, l| unsafe { ftl_read_u16(s, 0, null(), o, l) }, 8);
+    assert_eq!(got.as_deref(), Ok(&words[..]));
+    let got = read_c(|o, l| unsafe { ftl_read_f32(s, 0, o, l) }, 8);
+    let floats = words.map(f32::from);
+    assert_eq!(got.as_deref(), Ok(&floats[..]), "refused before");
+    unsafe { ftl_stack_free(s) };
+
+    let floats = [0.5f32, -1.0, 2.25, 1e6, 0.0, 3.0, -7.5, 9.0];
+    let bytes = with_no_values(
+        one_frame(SampleType::F32, |w| w.write_frame_f32(&floats)),
+        279,
+    );
+    let s = open_c_bytes(&bytes);
+    let got = read_c(|o, l| unsafe { ftl_read_f32(s, 0, o, l) }, 8);
+    assert_eq!(got.as_deref(), Ok(&floats[..]));
+    let range = [-7.5f32, 1e6];
+    let got = read_c(
+        |o, l| unsafe { ftl_read_u16(s, 0, range.as_ptr(), o, l) },
+        8,
+    );
+    assert!(got.is_ok(), "refused before");
+    let (mut lo, mut hi) = (0f32, 0f32);
+    assert_eq!(unsafe { ftl_float_minmax(s, 0, &mut lo, &mut hi) }, FTL_OK);
+    assert_eq!((lo, hi), (-7.5, 1e6));
+    unsafe { ftl_stack_free(s) };
+}
+
+/// A reader refuses a frame of a depth it does not take before decoding
+/// anything, damaged or not: the call is the mistake, whatever the file's
+/// state. `ftl_read_u8` always did; `ftl_read_rgb_u8`, handed 16-bit CMYK,
+/// used to decode the inks first and so said `FTL_FORMAT` of a damaged frame.
+#[test]
+fn a_depth_the_reader_does_not_take_is_refused_before_decoding() {
+    use crate::encode::SampleType;
+    let opts = WriterOptions::new(4, 2, SampleType::U16)
+        .samples_per_pixel(4)
+        .cmyk(true)
+        .compression(Compression::Lzw);
+    let mut w = TiffWriter::new(std::io::Cursor::new(Vec::new()), opts).unwrap();
+    w.write_frame_u16(&[1000; 32]).unwrap();
+    let mut bytes = w.finish().unwrap().into_inner();
+    // Every byte of the strip 0xFF: codes past any table, which LZW refuses.
+    let f = TiffStack::from_bytes(bytes.clone()).unwrap().frames[0].clone();
+    let (at, len) = (f.strip_offsets[0] as usize, f.strip_byte_counts[0] as usize);
+    bytes[at..at + len].fill(0xff);
+    let s = open_c_bytes(&bytes);
+    let mut rgb = [0xa5u8; 24];
+    refused(
+        unsafe { ftl_read_rgb_u8(s, 0, rgb.as_mut_ptr(), rgb.len()) },
+        FTL_INVALID_ARGUMENT,
+    );
+    assert!(
+        last_error().contains("ftl_read_rgb_u16"),
+        "{}",
+        last_error()
+    );
+    assert!(rgb.iter().all(|&b| b == 0xa5), "a refused read wrote");
+    let mut bytes8 = [0u8; 32];
+    refused(
+        unsafe { ftl_read_u8(s, 0, bytes8.as_mut_ptr(), bytes8.len()) },
+        FTL_INVALID_ARGUMENT,
+    );
+    // The reader that takes it finds the damage.
+    let mut words = [0u16; 24];
+    refused(
+        unsafe { ftl_read_rgb_u16(s, 0, words.as_mut_ptr(), words.len()) },
+        FTL_FORMAT,
+    );
+    unsafe { ftl_stack_free(s) };
 }
