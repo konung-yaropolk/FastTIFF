@@ -542,11 +542,11 @@ beside a file. Details are in [`oir-reader/README.md`](oir-reader/README.md).
   The rest of this section describes the machinery both share.
 
   Nothing is held in memory to make that work. Moving the window decodes only
-  the *strips* it covers (`FrameInfo::crop_rows`), a band at a time, so both
-  the time and the peak memory follow what is on screen rather than the size of
-  the file — tenths of a second and a couple of hundred megabytes for a window
-  of Andromeda, against 4 seconds and 1.5 GB for the whole frame. Files far
-  larger than RAM are no different in kind.
+  the *strips* it covers (`Crop::Rows`), a band at a time, so both the time
+  and the peak memory follow what is on screen rather than the size of the
+  file — tenths of a second and a couple of hundred megabytes for a window of
+  Andromeda, against 4 seconds and 1.5 GB for the whole frame. Files far larger
+  than RAM are no different in kind.
 
   How finely it is sampled follows the **display**, not the file: showing a
   40000-pixel mosaic on a 1900-pixel panel keeps about 1/16 of the pixels,
@@ -557,7 +557,7 @@ beside a file. Details are in [`oir-reader/README.md`](oir-reader/README.md).
 
   A coarse view skips whole **strips**: at 1/8 sampling only every eighth row
   is kept, so seven strips in eight are never decompressed at all
-  (`FrameInfo::crop_rows_step`). Decompressing them and throwing the rows away
+  (`Crop::Sampled`). Decompressing them and throwing the rows away
   is what made the zoomed-out view the slowest one to build, which is backwards.
 
   Bands come off a grid fixed to the frame rather than to the window, and the
@@ -995,7 +995,7 @@ this is the one-line formula to change.
 - A small LRU texture cache for *compressed* (LZW) stacks would help if
   you have large compressed movies - the uncompressed path doesn't need
   one (it's already near the theoretical floor), but decode cost dominates
-  for compressed strips. The frame-access layer (`read_frame_u16`) is
+  for compressed strips. The frame-access layer (`Frame::read`) is
   already isolated cleanly enough to slot a cache in front of without
   restructuring anything.
 - Background/threaded loading for opening extremely large stacks (the IFD

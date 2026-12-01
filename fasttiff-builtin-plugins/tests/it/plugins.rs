@@ -2327,14 +2327,12 @@ fn a_generated_psf_reopens_as_the_volume_it_describes() {
     // the middle of the middle slice.
     let mut total = 0.0f64;
     let mut peak = (0usize, 0usize, f32::MIN);
-    for (z, frame) in reopened.tiff().frames.iter().enumerate() {
-        let px = fast_tiff_lib::read_plane_f32(
-            &reopened.tiff().data,
-            frame,
-            reopened.tiff().byte_order,
-            0,
-        )
-        .expect("decode");
+    let (mut out, mut scratch) = (Vec::new(), fast_tiff_lib::DecodeScratch::new());
+    for z in 0..reopened.tiff().frame_count() {
+        let frame = reopened.tiff().frame(z).expect("a slice");
+        let (px, ()) = frame
+            .read(fast_tiff_lib::units::File, 0, &mut out, &mut scratch)
+            .expect("decode");
         for (i, &v) in px.iter().enumerate() {
             total += v as f64;
             if v > peak.2 {

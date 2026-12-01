@@ -8,15 +8,33 @@
 
 use super::*;
 use crate::document::{Document, Window};
+use fast_tiff_lib::units::{Display, File, Units};
 use fast_tiff_lib::{
-    read_frame_f32, read_frame_u16, read_planes_f32, SampleType, StackMetaWrite, TiffStack,
-    TiffWriter, WriterOptions,
+    DecodeScratch, Frame, FrameInfo, SampleType, StackMetaWrite, TiffStack, TiffWriter,
+    WriterOptions,
 };
 use std::io::Cursor;
 use std::path::PathBuf;
 
 const W: u32 = 6;
 const H: u32 = 4;
+
+/// Every plane of frame `info` of `tiff` in `units`, from one read.
+fn planes<U: Units>(tiff: &TiffStack, info: &FrameInfo, units: U) -> Vec<Vec<U::Sample>> {
+    let frame = Frame::new(&tiff.data, info, tiff.byte_order);
+    let n = frame.plane_len(units).unwrap();
+    let mut planes = vec![vec![U::Sample::default(); n]; frame.planes(units)];
+    let mut out: Vec<&mut [U::Sample]> = planes.iter_mut().map(|p| &mut p[..]).collect();
+    frame
+        .read_into(units, 0, &mut out, &mut DecodeScratch::new())
+        .unwrap();
+    planes
+}
+
+/// Plane 0 of frame `info` of `tiff` in `units`.
+fn plane0<U: Units>(tiff: &TiffStack, info: &FrameInfo, units: U) -> Vec<U::Sample> {
+    planes(tiff, info, units).swap_remove(0)
+}
 
 fn temp(name: &str) -> PathBuf {
     // The process id keeps two test runs on one machine (two checkouts, or the
@@ -108,13 +126,12 @@ fn every_plane_survives_the_round_trip() {
         );
         for (i, (a, b)) in stack.tiff.frames.iter().zip(&back.frames).enumerate() {
             if sample == SampleType::F32 {
-                let want = read_frame_f32(&stack.tiff.data, a, stack.tiff.byte_order).unwrap();
-                let got = read_frame_f32(&back.data, b, back.byte_order).unwrap();
+                let want = plane0(&stack.tiff, a, File);
+                let got = plane0(&back, b, File);
                 assert_eq!(want, got, "{sample:?}: frame {i} changed");
             } else {
-                let want =
-                    read_frame_u16(&stack.tiff.data, a, stack.tiff.byte_order, None).unwrap();
-                let got = read_frame_u16(&back.data, b, back.byte_order, None).unwrap();
+                let want = plane0(&stack.tiff, a, Display::default());
+                let got = plane0(&back, b, Display::default());
                 assert_eq!(want, got, "{sample:?}: frame {i} changed");
             }
         }
@@ -140,8 +157,8 @@ fn signed_samples_come_back_signed() {
         "the file no longer says it is signed"
     );
     for (i, (a, b)) in stack.tiff.frames.iter().zip(&back.frames).enumerate() {
-        let want = read_frame_u16(&stack.tiff.data, a, stack.tiff.byte_order, None).unwrap();
-        let got = read_frame_u16(&back.data, b, back.byte_order, None).unwrap();
+        let want = plane0(&stack.tiff, a, Display::default());
+        let got = plane0(&back, b, Display::default());
         assert_eq!(want, got, "frame {i} shifted");
     }
     let _ = std::fs::remove_file(&path);
@@ -163,8 +180,8 @@ fn signed_8_bit_samples_come_back_signed() {
         "the file no longer says it is signed 8-bit"
     );
     for (i, (a, b)) in stack.tiff.frames.iter().zip(&back.frames).enumerate() {
-        let want = read_frame_f32(&stack.tiff.data, a, stack.tiff.byte_order).unwrap();
-        let got = read_frame_f32(&back.data, b, back.byte_order).unwrap();
+        let want = plane0(&stack.tiff, a, File);
+        let got = plane0(&back, b, File);
         assert!(
             want.iter().any(|&v| v < 0.0),
             "the source has negative samples"
@@ -199,8 +216,8 @@ fn a_planar_rgb_stack_keeps_its_planes() {
 
     let back = reopen(&path);
     for (i, (a, b)) in stack.tiff.frames.iter().zip(&back.frames).enumerate() {
-        let want = read_planes_f32(&stack.tiff.data, a, stack.tiff.byte_order).unwrap();
-        let got = read_planes_f32(&back.data, b, back.byte_order).unwrap();
+        let want = planes(&stack.tiff, a, File);
+        let got = planes(&back, b, File);
         assert_eq!(want, got, "frame {i}: the planes changed");
     }
     let _ = std::fs::remove_file(&path);
@@ -553,13 +570,12 @@ fn a_save_in_several_batches_keeps_every_frame_in_order() {
         assert_eq!(back.frames.len(), 24, "{sample:?}: frames lost or invented");
         for (i, (a, b)) in stack.tiff.frames.iter().zip(&back.frames).enumerate() {
             if sample == SampleType::F32 {
-                let want = read_frame_f32(&stack.tiff.data, a, stack.tiff.byte_order).unwrap();
-                let got = read_frame_f32(&back.data, b, back.byte_order).unwrap();
+                let want = plane0(&stack.tiff, a, File);
+                let got = plane0(&back, b, File);
                 assert_eq!(want, got, "{sample:?}: frame {i} changed or moved");
             } else {
-                let want =
-                    read_frame_u16(&stack.tiff.data, a, stack.tiff.byte_order, None).unwrap();
-                let got = read_frame_u16(&back.data, b, back.byte_order, None).unwrap();
+                let want = plane0(&stack.tiff, a, Display::default());
+                let got = plane0(&back, b, Display::default());
                 assert_eq!(want, got, "{sample:?}: frame {i} changed or moved");
             }
         }
@@ -749,8 +765,8 @@ fn an_overlay_is_saved_uncompressed_with_its_over_entries() {
     }
     // …and the pixels and the LUTs are what they were.
     for (i, (a, b)) in stack.tiff.frames.iter().zip(&back.frames).enumerate() {
-        let want = read_frame_u16(&stack.tiff.data, a, stack.tiff.byte_order, None).unwrap();
-        let got = read_frame_u16(&back.data, b, back.byte_order, None).unwrap();
+        let want = plane0(&stack.tiff, a, Display::default());
+        let got = plane0(&back, b, Display::default());
         assert_eq!(want, got, "frame {i} changed");
     }
     assert_eq!(back.meta.channels, 2);

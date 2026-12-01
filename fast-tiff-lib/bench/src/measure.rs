@@ -174,7 +174,7 @@ impl Stacks {
 
 /// Write the stack with fast-tiff-lib's own writer — timed, so the write
 /// benchmark comes free — plus the raw baseline file.
-pub fn write_stacks(dir: &Path, run: &Run) -> Result<Stack> {
+pub fn write_stacks(dir: &Path, run: &Run) -> Result<Stacks> {
     let f = &run.family;
     let tiff = dir.join(format!("bench_{}.tif", run.slug()));
     let raw = tiff.with_extension("raw");
@@ -226,12 +226,13 @@ pub fn warm_cache(path: &Path) -> Result<()> {
 
 /// The trimmed mean of the fastest TIFF reader in a run — the denominator for
 /// relative speed. The floor is excluded: it does no decode work, so measuring
-/// decoders against it would report the cost of decompression as a defeat.
+/// decoders against it would report the cost of decompression as a defeat. So
+/// is the borrowing read, which on an uncompressed frame does no copy.
 pub fn best_tiff_mean(outcomes: &[Outcome]) -> f64 {
     outcomes
         .iter()
         .filter_map(Outcome::measured)
-        .filter(|m| !m.reader.is_floor())
+        .filter(|m| m.reader.competes())
         .map(Measured::mean_us)
         .fold(f64::INFINITY, f64::min)
 }

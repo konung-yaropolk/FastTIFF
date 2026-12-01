@@ -10,10 +10,11 @@
 //! planar, with and without compression and the predictor.
 
 use crate::common;
+use crate::common::reads;
+use fast_tiff_lib::units::{Display, File};
+use fast_tiff_lib::Frame;
 use fast_tiff_lib::{
-    read_frame_f32, read_frame_u16, read_plane_f32, read_plane_u16_into, read_planes_f32,
-    read_planes_u16, Compression, DisplayMap, FrameInfo, SampleType, TiffStack, TiffWriter,
-    WriterOptions,
+    Compression, DisplayMap, FrameInfo, SampleType, TiffStack, TiffWriter, WriterOptions,
 };
 use std::path::Path;
 
@@ -34,7 +35,7 @@ fn check_stack(stack: &TiffStack, what: &str) {
         );
         let spp = (f.samples_per_pixel as usize).max(1);
         for p in 0..spp {
-            let file = read_plane_f32(data, f, order, p).unwrap();
+            let file = reads::plane(&Frame::new(data, f, order), File, p).unwrap();
             // A fixed range inside the data as well as the auto one, so the
             // clamp at both ends is exercised for wide samples.
             let mid = file
@@ -44,8 +45,7 @@ fn check_stack(stack: &TiffStack, what: &str) {
                 .fold(0.0f32, f32::max)
                 / 2.0;
             for range in [None, Some((-mid.abs(), mid.abs().max(1.0)))] {
-                let mut display = Vec::new();
-                let map = read_plane_u16_into(data, f, order, range, p, &mut display).unwrap();
+                let (display, map) = reads::shown(&Frame::new(data, f, order), range, p).unwrap();
                 if range.is_some() || !wide(f) {
                     assert_eq!(
                         Some(map),
@@ -78,16 +78,16 @@ fn check_stack(stack: &TiffStack, what: &str) {
         if !wide(f) {
             let map = DisplayMap::of(f, None).unwrap();
             // The all-planes readers (the fused predictor path among them).
-            let all16 = read_planes_u16(data, f, order, None).unwrap();
-            let all32 = read_planes_f32(data, f, order).unwrap();
+            let all16 = reads::all(&Frame::new(data, f, order), Display::default()).unwrap();
+            let all32 = reads::all(&Frame::new(data, f, order), File).unwrap();
             for (p, (a, b)) in all16.iter().zip(&all32).enumerate() {
                 let want: Vec<u16> = b.iter().map(|&v| map.display_sample(v as f64)).collect();
                 assert_eq!(a, &want, "{what}: plane {p} of the all-planes readers");
             }
             // And the frame readers, whose fast paths skip the plane code.
             if spp == 1 {
-                let d = read_frame_u16(data, f, order, None).unwrap();
-                let v = read_frame_f32(data, f, order).unwrap();
+                let d = reads::plane(&Frame::new(data, f, order), Display::default(), 0).unwrap();
+                let v = reads::plane(&Frame::new(data, f, order), File, 0).unwrap();
                 let want: Vec<u16> = v.iter().map(|&v| map.display_sample(v as f64)).collect();
                 assert_eq!(&d[..], &want[..], "{what}: the frame readers");
             }

@@ -117,6 +117,8 @@ pub fn print_run(run: &Run, outcomes: &[Outcome], strips: usize, write_mb_s: f64
         let rel = m.mean_us() / best;
         let note = if m.reader.is_floor() {
             format!("  {rel:.2}x (no-decode floor)")
+        } else if m.reader.borrows() {
+            format!("  {rel:.2}x (borrows: no copy)")
         } else if (rel - 1.0).abs() < 1e-9 {
             "  <- fastest reader".to_string()
         } else {
@@ -210,7 +212,13 @@ fn print_relative_speed(rows: &[Row]) {
     let widest = aggs.iter().map(|a| a.geo.min(cap)).fold(1.0f64, f64::max);
     for a in &aggs {
         let len = ((a.geo.min(cap) / widest) * 46.0).round().max(1.0) as usize;
-        let tail = if a.reader.is_floor() { "  (no-decode floor)" } else { "" };
+        let tail = if a.reader.is_floor() {
+            "  (no-decode floor)"
+        } else if a.reader.borrows() {
+            "  (borrows: no copy)"
+        } else {
+            ""
+        };
         println!(
             "  {:<24} {} {:.2}x  ({} runs){tail}",
             a.reader.label(),

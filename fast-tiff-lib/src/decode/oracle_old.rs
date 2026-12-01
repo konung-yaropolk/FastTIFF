@@ -1,6 +1,8 @@
 //! The single-file decoder as it was at 3492148, the oracle the decode core
-//! is held to bit for bit (see `oracle_tests.rs`). Scaffolding, not something
-//! to maintain: it goes with the old readers.
+//! is held to bit for bit (see `oracle_tests.rs`). The old readers are gone and
+//! this stays, frozen: it decodes any input the way they did, so a new fixture
+//! or fuzz find is held to their answer rather than to a digest of today's. Not
+//! something to maintain or to fix. It is compiled for tests only.
 //!
 //! Verbatim but for two edits: `should_parallelize` asks the crate's hint, so
 //! "parallel on" means the same to both decoders, and its unit-test module is

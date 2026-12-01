@@ -1,23 +1,29 @@
 //! The viewer's decode on fast-tiff-lib's [`Frame`], checked against the
 //! decode it replaced, sample for sample.
 //!
-//! [`old`] is that decode as it was at 3492148 — `decode_channel`,
-//! `decode_jobs_borrowed` and its owned, row, region and stepped siblings in
-//! `prefetch.rs`, and the auto-contrast scans in `channels.rs` — kept verbatim
-//! as scaffolding while the library's old readers, which it calls, still
-//! exist. Every file here (every fixture, fuzz seed and fuzz regression, and a
-//! synthetic matrix of depths, sample counts, interleavings, strip layouts and
-//! codecs) is read through every job list a view can send — each texture
-//! format, one plane or a batch of an RGB frame's planes in any order, several
-//! IFDs at once, a plane past the last — whole and cropped to rows, to a
-//! region and to sampled strips, through [`decode_jobs`] into fresh buffers and
+//! That decode — `decode_channel`, `decode_jobs_borrowed` and its owned, row,
+//! region and stepped siblings in `prefetch.rs`, and the auto-contrast scans in
+//! `channels.rs`, as they were at 3492148 — ran here beside the new one until
+//! the library's old readers, which it called, went in item 25e. What stays of
+//! it is [`DIGESTS`]: per file (every fixture, fuzz seed and fuzz regression,
+//! and a synthetic matrix of depths, sample counts, interleavings, strip
+//! layouts and codecs), a digest of what it gave for every job list a view can
+//! send — each texture format, one plane or a batch of an RGB frame's planes in
+//! any order, several IFDs at once, a plane past the last — whole and cropped
+//! to rows, to a region and to sampled strips: equal samples in the same
+//! texture format, the same coverage, and an error where it failed. The new
+//! decode is held to those, through [`decode_jobs`] into fresh buffers and
 //! again into buffers left dirty, of every type and the wrong length, by
-//! earlier reads. The answers must be the old ones: equal samples in the same
-//! texture format, the same coverage, and an error where the old one failed.
-//! And where the old decode borrowed the file's bytes, so must the new one.
+//! earlier reads, which must agree. [`CONTRASTS`] does the same for the
+//! auto-contrast scans: the plane chosen, the range and the map.
 //!
-//! Two differences are by design, and are held to an answer derived from the
-//! old one rather than to the old one:
+//! [`BORROWS`] holds which answers the new decode hands over as the file's own
+//! bytes, taken when every one the old decode borrowed was checked to be among
+//! them: a copy where there was a borrow is a regression of its own, which the
+//! samples alone would not show.
+//!
+//! Two differences were by design, and the digests hold the answer derived
+//! from the old one rather than the old one:
 //!
 //! - An 8-bit channel of a frame of several samples not shown as RGB (a
 //!   grey-and-alpha frame, say) was the whole frame's bytes, every sample of
@@ -29,10 +35,7 @@
 //!   an RGB frame read together; a channel read on its own was clamped to the
 //!   last plane, and so showed another channel's pixels as its own.
 //!
-//! When the library's old readers go (item 25e), [`old`] goes with them and
-//! [`DIGESTS`] stays: a digest of what the old decode gave, case by case, for
-//! every file here, which the new decode is then held to instead. The case
-//! list must not change after that — a digest is only as good as the code it
+//! The case lists must not change: a digest is only as good as the code it
 //! was taken from.
 
 use crate::prefetch::{decode_jobs, ChannelBufs, ChannelJob, Decoded, ReadScratch, Samples};
@@ -41,385 +44,6 @@ use fast_tiff_lib::{
 };
 use scivis_render::ChannelKind;
 use std::path::{Path, PathBuf};
-
-/// The code as it was at 3492148, unchanged but for being gathered here.
-mod old {
-    use crate::prefetch::{ChannelJob, Decoded};
-    use fast_tiff_lib::{ByteOrder, DisplayMap, FrameInfo, TiffStack};
-    use scivis_render::ChannelKind;
-    use std::borrow::Cow;
-
-    pub(super) enum DecodedRef<'a> {
-        U8(Cow<'a, [u8]>),
-        U16(Cow<'a, [u16]>),
-        F32(Cow<'a, [f32]>),
-    }
-
-    impl DecodedRef<'_> {
-        pub(super) fn into_owned(self) -> Decoded {
-            match self {
-                DecodedRef::U8(v) => Decoded::U8(v.into_owned()),
-                DecodedRef::U16(v) => Decoded::U16(v.into_owned()),
-                DecodedRef::F32(v) => Decoded::F32(v.into_owned()),
-            }
-        }
-    }
-
-    fn decode_channel<'a>(
-        mmap: &'a [u8],
-        frame: &FrameInfo,
-        order: ByteOrder,
-        kind: ChannelKind,
-        plane: usize,
-        rgb: bool,
-    ) -> anyhow::Result<DecodedRef<'a>> {
-        let cmyk = frame.is_cmyk();
-        Ok(match kind {
-            ChannelKind::Int8 => DecodedRef::U8(if cmyk {
-                Cow::Owned(fast_tiff_lib::read_plane_rgb_u8(mmap, frame, order, plane)?)
-            } else if rgb {
-                Cow::Owned(fast_tiff_lib::read_plane_u8(mmap, frame, order, plane)?)
-            } else {
-                fast_tiff_lib::read_frame_u8(mmap, frame, order)?
-            }),
-            ChannelKind::Float => {
-                DecodedRef::F32(fast_tiff_lib::read_frame_f32(mmap, frame, order)?)
-            }
-            ChannelKind::Int16 => DecodedRef::U16(if cmyk {
-                Cow::Owned(fast_tiff_lib::read_plane_rgb_u16(
-                    mmap, frame, order, plane,
-                )?)
-            } else if rgb {
-                Cow::Owned(fast_tiff_lib::read_plane_u16(
-                    mmap, frame, order, None, plane,
-                )?)
-            } else {
-                fast_tiff_lib::read_frame_u16(mmap, frame, order, None)?
-            }),
-        })
-    }
-
-    pub(super) fn decode_jobs(
-        mmap: &[u8],
-        frames: &[FrameInfo],
-        order: ByteOrder,
-        jobs: &[ChannelJob],
-    ) -> anyhow::Result<Vec<Decoded>> {
-        Ok(decode_jobs_borrowed(mmap, frames, order, jobs)?
-            .into_iter()
-            .map(DecodedRef::into_owned)
-            .collect())
-    }
-
-    pub(super) fn decode_jobs_borrowed<'a>(
-        mmap: &'a [u8],
-        frames: &[FrameInfo],
-        order: ByteOrder,
-        jobs: &[ChannelJob],
-    ) -> anyhow::Result<Vec<DecodedRef<'a>>> {
-        if jobs.len() > 1
-            && jobs
-                .iter()
-                .all(|j| j.rgb && j.ifd_idx == jobs[0].ifd_idx && j.kind == jobs[0].kind)
-            && matches!(jobs[0].kind, ChannelKind::Int8 | ChannelKind::Int16)
-        {
-            let frame = frames
-                .get(jobs[0].ifd_idx)
-                .ok_or_else(|| anyhow::anyhow!("frame {} out of range", jobs[0].ifd_idx))?;
-            let cmyk = frame.is_cmyk();
-            return match jobs[0].kind {
-                ChannelKind::Int8 => {
-                    let mut planes = if cmyk {
-                        fast_tiff_lib::read_planes_rgb_u8(mmap, frame, order)?
-                    } else {
-                        fast_tiff_lib::read_planes_u8(mmap, frame, order)?
-                    };
-                    jobs.iter()
-                        .map(|j| {
-                            Ok(DecodedRef::U8(Cow::Owned(take_plane(
-                                &mut planes,
-                                j.plane,
-                            )?)))
-                        })
-                        .collect()
-                }
-                _ => {
-                    let mut planes = if cmyk {
-                        fast_tiff_lib::read_planes_rgb_u16(mmap, frame, order)?
-                    } else {
-                        fast_tiff_lib::read_planes_u16(mmap, frame, order, None)?
-                    };
-                    jobs.iter()
-                        .map(|j| {
-                            Ok(DecodedRef::U16(Cow::Owned(take_plane(
-                                &mut planes,
-                                j.plane,
-                            )?)))
-                        })
-                        .collect()
-                }
-            };
-        }
-
-        jobs.iter()
-            .map(|job| {
-                let frame = frames
-                    .get(job.ifd_idx)
-                    .ok_or_else(|| anyhow::anyhow!("frame {} out of range", job.ifd_idx))?;
-                decode_channel(mmap, frame, order, job.kind, job.plane, job.rgb)
-            })
-            .collect()
-    }
-
-    fn take_plane<T>(planes: &mut [Vec<T>], plane: usize) -> anyhow::Result<Vec<T>> {
-        if plane >= planes.len() {
-            anyhow::bail!(
-                "sample plane {plane} out of range ({} planes)",
-                planes.len()
-            );
-        }
-        Ok(std::mem::take(&mut planes[plane]))
-    }
-
-    pub(super) fn decode_jobs_rows<'a>(
-        mmap: &'a [u8],
-        frames: &[FrameInfo],
-        order: ByteOrder,
-        jobs: &[ChannelJob],
-        rows: std::ops::Range<u32>,
-    ) -> anyhow::Result<(Vec<DecodedRef<'a>>, std::ops::Range<u32>)> {
-        let mut band_frames: Vec<FrameInfo> = Vec::new();
-        let mut seen: Vec<(usize, usize)> = Vec::new();
-        let mut band_jobs: Vec<ChannelJob> = Vec::with_capacity(jobs.len());
-        let mut covered: Option<std::ops::Range<u32>> = None;
-
-        for job in jobs {
-            let idx = match seen.iter().find(|(orig, _)| *orig == job.ifd_idx) {
-                Some((_, mapped)) => *mapped,
-                None => {
-                    let frame = frames
-                        .get(job.ifd_idx)
-                        .ok_or_else(|| anyhow::anyhow!("frame {} out of range", job.ifd_idx))?;
-                    let band = frame.crop_rows(rows.clone())?;
-                    match &covered {
-                        Some(r) if *r != band.rows => anyhow::bail!(
-                            "frame {} cropped to {:?}, expected {:?} — frames disagree on strip \
-                             layout",
-                            job.ifd_idx,
-                            band.rows,
-                            r
-                        ),
-                        Some(_) => {}
-                        None => covered = Some(band.rows.clone()),
-                    }
-                    band_frames.push(band.frame);
-                    seen.push((job.ifd_idx, band_frames.len() - 1));
-                    band_frames.len() - 1
-                }
-            };
-            let mut mapped = job.clone();
-            mapped.ifd_idx = idx;
-            band_jobs.push(mapped);
-        }
-
-        let covered = covered.ok_or_else(|| anyhow::anyhow!("nothing to decode"))?;
-        Ok((
-            decode_jobs_borrowed(mmap, &band_frames, order, &band_jobs)?,
-            covered,
-        ))
-    }
-
-    pub(super) fn decode_jobs_region(
-        mmap: &[u8],
-        frames: &[FrameInfo],
-        order: ByteOrder,
-        jobs: &[ChannelJob],
-        cols: std::ops::Range<u32>,
-        rows: std::ops::Range<u32>,
-    ) -> anyhow::Result<(Vec<Decoded>, std::ops::Range<u32>, std::ops::Range<u32>)> {
-        let mut band_frames: Vec<FrameInfo> = Vec::new();
-        let mut seen: Vec<(usize, usize)> = Vec::new();
-        let mut band_jobs: Vec<ChannelJob> = Vec::with_capacity(jobs.len());
-        let mut covered: Option<(std::ops::Range<u32>, std::ops::Range<u32>)> = None;
-
-        for job in jobs {
-            let idx = match seen.iter().find(|(orig, _)| *orig == job.ifd_idx) {
-                Some((_, mapped)) => *mapped,
-                None => {
-                    let frame = frames
-                        .get(job.ifd_idx)
-                        .ok_or_else(|| anyhow::anyhow!("frame {} out of range", job.ifd_idx))?;
-                    let region = frame.crop(cols.clone(), rows.clone())?;
-                    let got = (region.cols.clone(), region.rows.clone());
-                    match &covered {
-                        Some(r) if *r != got => anyhow::bail!(
-                            "frame {} cropped to {:?}, expected {:?} — frames disagree on layout",
-                            job.ifd_idx,
-                            got,
-                            r
-                        ),
-                        Some(_) => {}
-                        None => covered = Some(got),
-                    }
-                    band_frames.push(region.frame);
-                    seen.push((job.ifd_idx, band_frames.len() - 1));
-                    band_frames.len() - 1
-                }
-            };
-            let mut mapped = job.clone();
-            mapped.ifd_idx = idx;
-            band_jobs.push(mapped);
-        }
-
-        let (cols, rows) = covered.ok_or_else(|| anyhow::anyhow!("nothing to decode"))?;
-        Ok((
-            decode_jobs(mmap, &band_frames, order, &band_jobs)?,
-            cols,
-            rows,
-        ))
-    }
-
-    pub(super) fn decode_jobs_stepped(
-        mmap: &[u8],
-        frames: &[FrameInfo],
-        order: ByteOrder,
-        jobs: &[ChannelJob],
-        rows: std::ops::Range<u32>,
-        step: u32,
-    ) -> anyhow::Result<(Vec<Decoded>, fast_tiff_lib::SampledBand)> {
-        let mut band_frames: Vec<FrameInfo> = Vec::new();
-        let mut seen: Vec<(usize, usize)> = Vec::new();
-        let mut band_jobs: Vec<ChannelJob> = Vec::with_capacity(jobs.len());
-        let mut covered: Option<fast_tiff_lib::SampledBand> = None;
-
-        for job in jobs {
-            let idx = match seen.iter().find(|(orig, _)| *orig == job.ifd_idx) {
-                Some((_, mapped)) => *mapped,
-                None => {
-                    let frame = frames
-                        .get(job.ifd_idx)
-                        .ok_or_else(|| anyhow::anyhow!("frame {} out of range", job.ifd_idx))?;
-                    let band = frame.crop_rows_step(rows.clone(), step)?;
-                    if let Some(r) = &covered {
-                        if r.first_row != band.first_row || r.pieces != band.pieces {
-                            anyhow::bail!("frames disagree on strip layout");
-                        }
-                    }
-                    band_frames.push(band.frame.clone());
-                    covered.get_or_insert(band);
-                    seen.push((job.ifd_idx, band_frames.len() - 1));
-                    band_frames.len() - 1
-                }
-            };
-            let mut mapped = job.clone();
-            mapped.ifd_idx = idx;
-            band_jobs.push(mapped);
-        }
-
-        let band = covered.ok_or_else(|| anyhow::anyhow!("nothing to decode"))?;
-        Ok((decode_jobs(mmap, &band_frames, order, &band_jobs)?, band))
-    }
-
-    // channels.rs
-
-    const MINMAX_SAMPLE_BUDGET: usize = 1 << 18;
-
-    pub(super) fn channel_minmax(
-        tiff: &TiffStack,
-        channel: usize,
-        step: usize,
-    ) -> Option<((f32, f32), DisplayMap)> {
-        let one = |idx: usize| -> Option<((f32, f32), DisplayMap)> {
-            let frame = tiff.frames.get(idx)?;
-            let mut owned = Vec::new();
-            let (pixels, map) = match DisplayMap::of(frame, None) {
-                Some(map) => (
-                    fast_tiff_lib::read_frame_u16(&tiff.data, frame, tiff.byte_order, None).ok()?,
-                    map,
-                ),
-                None => {
-                    let map = fast_tiff_lib::read_frame_u16_into(
-                        &tiff.data,
-                        frame,
-                        tiff.byte_order,
-                        None,
-                        &mut owned,
-                    )
-                    .ok()?;
-                    (Cow::Borrowed(&owned[..]), map)
-                }
-            };
-            let (mut lo, mut hi) = (u16::MAX, 0u16);
-            let stride = (pixels.len() / MINMAX_SAMPLE_BUDGET).max(1);
-            for &p in pixels.iter().step_by(stride) {
-                lo = lo.min(p);
-                hi = hi.max(p);
-            }
-            Some(((lo as f32, hi as f32), map))
-        };
-        // The window is put into file units from these by the caller's code,
-        // which is unchanged; the scan's answer is what is compared.
-        scan_for_contrast(tiff, channel, step, one)
-    }
-
-    pub(super) fn channel_float_minmax(
-        tiff: &TiffStack,
-        channel: usize,
-        step: usize,
-    ) -> Option<(f32, f32)> {
-        let measure = |idx: usize| {
-            let frame = tiff.frames.get(idx)?;
-            let range =
-                fast_tiff_lib::frame_float_minmax(&tiff.data, frame, tiff.byte_order).ok()??;
-            Some((range, ()))
-        };
-        scan_for_contrast(tiff, channel, step, measure).map(|(range, ())| range)
-    }
-
-    const PROBES: [(usize, usize); 8] = [
-        (0, 1),
-        (1, 2),
-        (1, 4),
-        (3, 4),
-        (1, 8),
-        (3, 8),
-        (5, 8),
-        (7, 8),
-    ];
-
-    fn scan_for_contrast<T: Copy>(
-        tiff: &TiffStack,
-        channel: usize,
-        step: usize,
-        measure: impl Fn(usize) -> Option<((f32, f32), T)>,
-    ) -> Option<((f32, f32), T)> {
-        let step = step.max(1);
-        let total = tiff.frames.len();
-        if total == 0 {
-            return None;
-        }
-        let start = channel.min(total - 1);
-        let planes = (total - start).div_ceil(step).max(1);
-
-        let mut first = None;
-        let mut tried = [usize::MAX; PROBES.len()];
-        for (slot, &(num, den)) in PROBES.iter().enumerate() {
-            let n = (planes.saturating_mul(num) / den).min(planes - 1);
-            if tried[..slot].contains(&n) {
-                continue;
-            }
-            tried[slot] = n;
-            let Some(((lo, hi), with)) = measure(start + n * step) else {
-                continue;
-            };
-            if hi > lo {
-                return Some(((lo, hi), with));
-            }
-            first = first.or(Some(((lo, hi), with)));
-        }
-        first.map(|((lo, hi), with)| ((lo, if hi > lo { hi } else { lo + 1.0 }), with))
-    }
-}
 
 // ------------------------------------------------------------------ files
 
@@ -652,22 +276,6 @@ impl Got {
         }
     }
 
-    fn of_decoded(d: &Decoded) -> Self {
-        Got::of(d.view())
-    }
-
-    fn of_ref(d: &old::DecodedRef<'_>) -> (Self, bool) {
-        use std::borrow::Cow::Borrowed;
-        match d {
-            old::DecodedRef::U8(v) => (Got::U8(v.to_vec()), matches!(v, Borrowed(_))),
-            old::DecodedRef::U16(v) => (Got::U16(v.to_vec()), matches!(v, Borrowed(_))),
-            old::DecodedRef::F32(v) => (
-                Got::F32(v.iter().map(|x| x.to_bits()).collect()),
-                matches!(v, Borrowed(_)),
-            ),
-        }
-    }
-
     fn bytes(&self) -> (u8, &[u8]) {
         match self {
             Got::U8(v) => (1, v),
@@ -690,7 +298,7 @@ enum Outcome {
 }
 
 impl Outcome {
-    /// Everything but the borrows, which the new decode does more of.
+    /// Everything but the borrows, which [`BORROWS`] holds.
     fn same(&self, other: &Outcome) -> bool {
         match (self, other) {
             (Outcome::Failed, Outcome::Failed) => true,
@@ -725,6 +333,21 @@ impl Outcome {
     }
 }
 
+impl Outcome {
+    /// Which answers are the file's own bytes, rather than a copy.
+    fn digest_borrows(&self, h: &mut Fnv) {
+        match self {
+            Outcome::Failed => h.byte(0),
+            Outcome::Read { borrowed, .. } => {
+                h.byte(1);
+                for &b in borrowed {
+                    h.byte(b as u8);
+                }
+            }
+        }
+    }
+}
+
 /// 64-bit FNV-1a.
 struct Fnv(u64);
 
@@ -746,48 +369,8 @@ fn rows_cover(r: &std::ops::Range<u32>) -> Vec<u32> {
     vec![r.start, r.end]
 }
 
-/// The old decode of `jobs`, cropped as `crop` says.
-fn old_decode(tiff: &TiffStack, jobs: &[ChannelJob], crop: &Option<Crop>) -> Outcome {
-    let (d, f, o) = (&tiff.data[..], &tiff.frames[..], tiff.byte_order);
-    let read = |refs: Vec<old::DecodedRef<'_>>, cover: Vec<u32>| {
-        let (planes, borrowed) = refs.iter().map(Got::of_ref).unzip();
-        Outcome::Read {
-            planes,
-            borrowed,
-            cover,
-        }
-    };
-    let owned = |decoded: Vec<Decoded>, cover: Vec<u32>| Outcome::Read {
-        borrowed: vec![false; decoded.len()],
-        planes: decoded.iter().map(Got::of_decoded).collect(),
-        cover,
-    };
-    let result = match crop {
-        None => old::decode_jobs_borrowed(d, f, o, jobs).map(|r| read(r, Vec::new())),
-        Some(Crop::Rows(rows)) => old::decode_jobs_rows(d, f, o, jobs, rows.clone())
-            .map(|(r, rows)| read(r, rows_cover(&rows))),
-        Some(Crop::Region { cols, rows }) => {
-            old::decode_jobs_region(d, f, o, jobs, cols.clone(), rows.clone())
-                .map(|(r, cols, rows)| owned(r, vec![cols.start, cols.end, rows.start, rows.end]))
-        }
-        Some(Crop::Sampled { rows, step }) => {
-            old::decode_jobs_stepped(d, f, o, jobs, rows.clone(), *step).map(|(r, band)| {
-                let cover = vec![
-                    band.first_row,
-                    band.rows_per_piece,
-                    band.pieces,
-                    band.step,
-                    band.frame.height,
-                ];
-                owned(r, cover)
-            })
-        }
-    };
-    result.unwrap_or(Outcome::Failed)
-}
-
-/// The new decode of `jobs` into `bufs`, with `scratch`, cropped as `crop`
-/// says, in the old decode's terms.
+/// The decode of `jobs` into `bufs`, with `scratch`, cropped as `crop` says,
+/// in the old decode's terms.
 fn new_decode(
     tiff: &TiffStack,
     jobs: &[ChannelJob],
@@ -819,69 +402,6 @@ fn new_decode(
     Outcome::Read {
         planes: planes.views(bufs).map(Got::of).collect(),
         borrowed: (0..jobs.len()).map(|i| planes.is_file(i)).collect(),
-        cover,
-    }
-}
-
-/// The differences by design (see the module docs): a plane past the last is
-/// an error; and an 8-bit channel of a frame of several samples, not shown as
-/// RGB, was the whole frame's samples and is now its first, held to the old
-/// answer's first sample of each pixel.
-fn as_designed(tiff: &TiffStack, jobs: &[ChannelJob], old: Outcome) -> Outcome {
-    let past_the_last = jobs.iter().any(|job| {
-        let Some(info) = tiff.frames.get(job.ifd_idx) else {
-            return false;
-        };
-        // The planes the job's units have, and the one it reads.
-        let (planes, plane) = match job.kind {
-            ChannelKind::Float => (1, 0),
-            _ if info.is_cmyk() => (3, job.plane),
-            _ if job.rgb => ((info.samples_per_pixel as usize).max(1), job.plane),
-            _ => (1, 0),
-        };
-        plane >= planes
-    });
-    if past_the_last {
-        return Outcome::Failed;
-    }
-    let Outcome::Read {
-        mut planes,
-        mut borrowed,
-        cover,
-    } = old
-    else {
-        return old;
-    };
-    for ((job, plane), borrowed) in jobs.iter().zip(&mut planes).zip(&mut borrowed) {
-        let Some(info) = tiff.frames.get(job.ifd_idx) else {
-            continue;
-        };
-        let spp = (info.samples_per_pixel as usize).max(1);
-        if job.kind != ChannelKind::Int8 || job.rgb || info.is_cmyk() || spp == 1 {
-            continue;
-        }
-        let Got::U8(all) = plane else {
-            continue;
-        };
-        // The first sample of each pixel in the old answer: the first of
-        // every `spp` in a chunky frame (each sample `bytes` wide, a 4-bit
-        // index one byte), the first plane's worth of a planar one.
-        let bytes = (info.bits_per_sample as usize).div_ceil(8).max(1);
-        let first: Vec<u8> = if info.is_planar() {
-            all[..all.len() / spp].to_vec()
-        } else {
-            all.chunks(bytes * spp)
-                .flat_map(|px| px[..bytes].to_vec())
-                .collect()
-        };
-        *plane = Got::U8(first);
-        // The whole frame could be borrowed; one sample of each pixel of a
-        // chunky frame cannot.
-        *borrowed = false;
-    }
-    Outcome::Read {
-        planes,
-        borrowed,
         cover,
     }
 }
@@ -1221,22 +741,20 @@ const DIGESTS: &[(&str, u64)] = &[
     ),
 ];
 
-/// Every case of one file: the old decode, the new one into fresh buffers,
-/// and the new one into `warm`, a set left dirty by the cases before. Returns
-/// the digest of the old answers and how many cases there were.
-fn check_file(name: &str, tiff: &TiffStack, warm: &mut (ChannelBufs, ReadScratch)) -> (u64, usize) {
+/// Every case of one file: the decode into fresh buffers, and into `warm`, a
+/// set left dirty by the cases before, which must agree. Returns the digest of
+/// the answers, the digest of which of them are the file's own bytes, and how
+/// many cases there were.
+fn check_file(
+    name: &str,
+    tiff: &TiffStack,
+    warm: &mut (ChannelBufs, ReadScratch),
+) -> (u64, u64, usize) {
     let mut h = Fnv::new();
+    let mut b = Fnv::new();
     let mut cases = 0;
     for (l, jobs) in job_lists(tiff).iter().enumerate() {
         for crop in crops(tiff) {
-            let label = || {
-                let jobs: Vec<_> = jobs
-                    .iter()
-                    .map(|j| (j.channel, j.ifd_idx, j.plane, j.kind, j.rgb))
-                    .collect();
-                format!("{name}: list {l} {jobs:?}, crop {crop:?}")
-            };
-            let old = as_designed(tiff, jobs, old_decode(tiff, jobs, &crop));
             let fresh = new_decode(
                 tiff,
                 jobs,
@@ -1244,34 +762,55 @@ fn check_file(name: &str, tiff: &TiffStack, warm: &mut (ChannelBufs, ReadScratch
                 &mut ChannelBufs::default(),
                 &mut ReadScratch::default(),
             );
-            assert!(
-                old.same(&fresh),
-                "{}\n old {old:?}\n new {fresh:?}",
-                label()
-            );
-            if let (Outcome::Read { borrowed: o, .. }, Outcome::Read { borrowed: n, .. }) =
-                (&old, &fresh)
-            {
-                for (i, (&o, &n)) in o.iter().zip(n).enumerate() {
-                    assert!(
-                        !o || n,
-                        "{}: job {i} was borrowed and is now copied",
-                        label()
-                    );
-                }
-            }
             dirty(&mut warm.0, l * 5 + cases);
             let again = new_decode(tiff, jobs, &crop, &mut warm.0, &mut warm.1);
-            assert!(
-                old.same(&again),
-                "{}, into dirty buffers\n old {old:?}\n new {again:?}",
-                label()
-            );
-            old.digest(&mut h);
+            if !fresh.same(&again) {
+                let jobs: Vec<_> = jobs
+                    .iter()
+                    .map(|j| (j.channel, j.ifd_idx, j.plane, j.kind, j.rgb))
+                    .collect();
+                panic!(
+                    "{name}: list {l} {jobs:?}, crop {crop:?}, into dirty buffers\n \
+                     fresh {fresh:?}\n dirty {again:?}"
+                );
+            }
+            fresh.digest(&mut h);
+            fresh.digest_borrows(&mut b);
             cases += 1;
         }
     }
-    (h.0, cases)
+    (h.0, b.0, cases)
+}
+
+/// `name`'s entry in `table`, if it has one.
+fn stored(table: &[(&str, u64)], name: &str) -> Option<u64> {
+    table.iter().find(|(n, _)| *n == name).map(|&(_, d)| d)
+}
+
+/// What `FASTTIFF_PRINT_DIGESTS` prints: `rows` as the source of a `const`
+/// named `name`.
+fn print_table(name: &str, rows: impl Iterator<Item = (String, u64)>) {
+    let rows: Vec<String> = rows
+        .map(|(file, digest)| format!("    ({file:?}, {digest:#018x}),"))
+        .collect();
+    println!("const {name}: &[(&str, u64)] = &[\n{}\n];", rows.join("\n"));
+}
+
+/// Every stored entry of `table` was checked, not only those of the files
+/// that opened: these are the oracle, and a file that stopped opening (which
+/// `files_in` passes over) must not quietly take its answer out of the
+/// comparison.
+fn all_checked(table: &[(&str, u64)], checked: &[String], what: &str) {
+    let unchecked: Vec<&str> = table
+        .iter()
+        .map(|&(name, _)| name)
+        .filter(|name| !checked.iter().any(|n| n == name))
+        .collect();
+    assert!(
+        unchecked.is_empty(),
+        "stored {what} no file was checked against (missing, or no longer opening): \
+         {unchecked:?}"
+    );
 }
 
 #[test]
@@ -1287,7 +826,7 @@ fn the_viewer_decode_equals_the_one_it_replaced() {
     // keeps one for every frame.
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get().min(8));
     let chunk = files.len().div_ceil(threads);
-    let results: Vec<(String, u64, usize)> = std::thread::scope(|s| {
+    let results: Vec<(String, u64, u64, usize)> = std::thread::scope(|s| {
         let handles: Vec<_> = files
             .chunks(chunk)
             .map(|part| {
@@ -1295,8 +834,8 @@ fn the_viewer_decode_equals_the_one_it_replaced() {
                     let mut warm = (ChannelBufs::default(), ReadScratch::default());
                     part.iter()
                         .map(|(name, tiff)| {
-                            let (digest, cases) = check_file(name, tiff, &mut warm);
-                            (name.clone(), digest, cases)
+                            let (digest, borrows, cases) = check_file(name, tiff, &mut warm);
+                            (name.clone(), digest, borrows, cases)
                         })
                         .collect::<Vec<_>>()
                 })
@@ -1308,34 +847,25 @@ fn the_viewer_decode_equals_the_one_it_replaced() {
             .collect()
     });
     if std::env::var_os("FASTTIFF_PRINT_DIGESTS").is_some() {
-        let rows: Vec<String> = results
-            .iter()
-            .map(|(name, digest, _)| format!("    ({name:?}, {digest:#018x}),"))
-            .collect();
-        println!(
-            "const DIGESTS: &[(&str, u64)] = &[\n{}\n];",
-            rows.join("\n")
+        print_table("DIGESTS", results.iter().map(|r| (r.0.clone(), r.1)));
+        print_table("BORROWS", results.iter().map(|r| (r.0.clone(), r.2)));
+    }
+    for (name, digest, borrows, _) in &results {
+        assert_eq!(
+            stored(DIGESTS, name),
+            Some(*digest),
+            "{name}: not what the old decode gave"
+        );
+        assert_eq!(
+            stored(BORROWS, name),
+            Some(*borrows),
+            "{name}: the file's own bytes are not handed over where they were"
         );
     }
-    for (name, digest, _) in &results {
-        let want = DIGESTS.iter().find(|(n, _)| n == name).map(|&(_, d)| d);
-        assert_eq!(want, Some(*digest), "{name}: not what the old decode gave");
-    }
-    // And every stored answer was checked, not only those of the files that
-    // opened: once the old decode is gone these are the oracle, and a file
-    // that stopped opening (which `files_in` passes over) must not quietly
-    // take its answer out of the comparison.
-    let unchecked: Vec<&str> = DIGESTS
-        .iter()
-        .map(|&(name, _)| name)
-        .filter(|name| !results.iter().any(|(n, _, _)| n == name))
-        .collect();
-    assert!(
-        unchecked.is_empty(),
-        "stored answers no file was checked against (missing, or no longer opening): \
-         {unchecked:?}"
-    );
-    let cases: usize = results.iter().map(|r| r.2).sum();
+    let names: Vec<String> = results.iter().map(|r| r.0.clone()).collect();
+    all_checked(DIGESTS, &names, "answers");
+    all_checked(BORROWS, &names, "borrows");
+    let cases: usize = results.iter().map(|r| r.3).sum();
     assert!(cases > 80_000, "only {cases} cases");
 }
 
@@ -1343,29 +873,672 @@ fn the_viewer_decode_equals_the_one_it_replaced() {
 /// range and the same map, for every channel stride.
 #[test]
 fn the_contrast_scans_equal_the_ones_they_replaced() {
+    let mut results = Vec::new();
     for (name, tiff) in every_file() {
+        let mut h = Fnv::new();
         let n = tiff.frames.len();
         for step in 1..=3usize {
             for channel in 0..step.min(n) {
-                let old = old::channel_minmax(&tiff, channel, step);
                 let new = crate::channels::channel_minmax(&tiff, channel, step);
-                let old_window = old.map(|((lo, hi), map)| {
-                    let file = |v: f32| map.to_file(v as f64) as f32;
-                    (crate::units::Window::new(file(lo), file(hi)), map)
-                });
-                assert_eq!(
-                    format!("{old_window:?}"),
-                    format!("{new:?}"),
-                    "{name}: channel {channel} of {step}"
-                );
-                let old = old::channel_float_minmax(&tiff, channel, step);
+                h.bytes(format!("{new:?}").as_bytes());
                 let new = crate::channels::channel_float_minmax(&tiff, channel, step);
-                assert_eq!(
-                    format!("{:?}", old.map(crate::units::Window::from)),
-                    format!("{new:?}"),
-                    "{name}: float channel {channel} of {step}"
-                );
+                h.bytes(format!("{new:?}").as_bytes());
             }
         }
+        results.push((name, h.0));
     }
+    if std::env::var_os("FASTTIFF_PRINT_DIGESTS").is_some() {
+        print_table("CONTRASTS", results.iter().cloned());
+    }
+    for (name, digest) in &results {
+        assert_eq!(
+            stored(CONTRASTS, name),
+            Some(*digest),
+            "{name}: not the contrast the old scans found"
+        );
+    }
+    let names: Vec<String> = results.iter().map(|r| r.0.clone()).collect();
+    all_checked(CONTRASTS, &names, "contrasts");
 }
+
+/// Per file, which of the new decode's answers were the file's own bytes,
+/// case by case, taken where every one the old decode borrowed was checked
+/// to be among them: see the module docs. Printed with [`DIGESTS`].
+const BORROWS: &[(&str, u64)] = &[
+    ("fixtures/ij_u16_spp1_p6_hyperstack.tif", 0x261ecce8630adfc1),
+    ("fixtures/pil_u16_spp1_p1_lzw.tif", 0xe9b5d4f2946213d4),
+    ("fixtures/pil_u8_spp1_p1_lzw.tif", 0xe27361bf4128104d),
+    ("fixtures/pil_u8_spp1_p1_pb.tif", 0xe27361bf4128104d),
+    ("fixtures/pil_u8_spp3_p1_zip.tif", 0x90b3465fe730ab89),
+    ("fixtures/pil_u8_spp4_p1_cmyk-lzw.tif", 0x10225efbdb233047),
+    (
+        "fixtures/tff_f32_spp1_p1_tiled-zip-pred3.tif",
+        0x5a14f6ddf52c9094,
+    ),
+    ("fixtures/tff_f32_spp1_p2_lzw-pred3.tif", 0xb85091f86426c5a7),
+    ("fixtures/tff_f32_spp1_p2_none-le.tif", 0x05f81b1a6eb3d641),
+    (
+        "fixtures/tff_f32_spp1_p2_zip-pred3-be.tif",
+        0xb85091f86426c5a7,
+    ),
+    ("fixtures/tff_f32_spp1_p2_zip-pred3.tif", 0xb85091f86426c5a7),
+    ("fixtures/tff_i16_spp1_p2_lzw-pred2.tif", 0xb85091f86426c5a7),
+    ("fixtures/tff_i16_spp1_p2_none-be.tif", 0x0c7b9b02c751adc8),
+    ("fixtures/tff_i16_spp1_p2_none-le.tif", 0x0c7b9b02c751adc8),
+    ("fixtures/tff_i32_spp1_p2_none-le.tif", 0x0c7b9b02c751adc8),
+    ("fixtures/tff_i8_spp1_p2_none-le.tif", 0xdb205de130976c0e),
+    ("fixtures/tff_u16_spp1_p1_tiled.tif", 0x5a14f6ddf52c9094),
+    (
+        "fixtures/tff_u16_spp1_p2_lzw-pred2-be.tif",
+        0xb85091f86426c5a7,
+    ),
+    (
+        "fixtures/tff_u16_spp1_p2_lzw-pred2-rps4.tif",
+        0xb85091f86426c5a7,
+    ),
+    ("fixtures/tff_u16_spp1_p2_lzw-rps4.tif", 0xb85091f86426c5a7),
+    ("fixtures/tff_u16_spp1_p2_none-be.tif", 0x0c7b9b02c751adc8),
+    ("fixtures/tff_u16_spp1_p2_none-le.tif", 0x261ecce8630adfc1),
+    ("fixtures/tff_u16_spp1_p2_pb-rps4.tif", 0xb85091f86426c5a7),
+    ("fixtures/tff_u16_spp1_p2_zip-pred2.tif", 0xb85091f86426c5a7),
+    ("fixtures/tff_u16_spp1_p2_zip-rps4.tif", 0xb85091f86426c5a7),
+    ("fixtures/tff_u16_spp3_p2_zip-pred2.tif", 0x17c14e49e0fe29ab),
+    (
+        "fixtures/tff_u16_spp4_p1_cmyk-zip-pred2.tif",
+        0xadf27dd4a82baf67,
+    ),
+    ("fixtures/tff_u16_spp4_p1_cmyk.tif", 0xadf27dd4a82baf67),
+    ("fixtures/tff_u32_spp1_p2_none-le.tif", 0x0c7b9b02c751adc8),
+    ("fixtures/tff_u32_spp1_p2_zip-pred2.tif", 0xb85091f86426c5a7),
+    ("fixtures/tff_u8_spp1_p2_none-le.tif", 0xdb205de130976c0e),
+    ("fixtures/tff_u8_spp1_p2_zip-pred2.tif", 0x91791d1646067db1),
+    (
+        "fixtures/tff_u8_spp3_p1_tiled-lzw-pred2.tif",
+        0xdd36cdd96ee0b259,
+    ),
+    ("fixtures/tff_u8_spp3_p2_lzw-pred2.tif", 0xd4cbbce8341c8ad9),
+    ("fixtures/tff_u8_spp3_p2_none.tif", 0xd4cbbce8341c8ad9),
+    ("fixtures/tff_u8_spp4_p1_cmyk-lzw.tif", 0x10225efbdb233047),
+    ("fixtures/tff_u8_spp4_p1_cmyk.tif", 0x10225efbdb233047),
+    (
+        "fixtures/tff_u8_spp4_p2_cmyk-planar.tif",
+        0x588e2f0a13cc52fd,
+    ),
+    ("fixtures/tld_u16_spp1_p1_grid-lzw.tif", 0x5a14f6ddf52c9094),
+    ("fixtures/tld_u16_spp1_p1_grid.tif", 0x5a14f6ddf52c9094),
+    (
+        "fixtures/tld_u8_spp3_p1_grid-planar.tif",
+        0xdd36cdd96ee0b259,
+    ),
+    ("fixtures/tld_u8_spp3_p1_grid-pred2.tif", 0xdd36cdd96ee0b259),
+    (
+        "fuzz-regressions/overflow-crop-rows-height-u32max.tif",
+        0xff0377e1732b483f,
+    ),
+    (
+        "fuzz-regressions/overflow-strip-band-h4g-rps2g.tif",
+        0xff0377e1732b483f,
+    ),
+    (
+        "fuzz-regressions/overflow-tiled-crop-h4g-tile2g.tif",
+        0xff0377e1732b483f,
+    ),
+    (
+        "fuzz-regressions/overflow-w2g-h2g-spp4.tif",
+        0xaeaa33db06881a27,
+    ),
+    ("fuzz-regressions/slow-tall-tile.tif", 0xfcb78a8038457959),
+    ("fuzz-regressions/slow-tile-grid.tif", 0x9d983d98a33e25bf),
+    ("seeds/bigtiff.tif", 0x1237f3933194106b),
+    ("seeds/cmyk16_lzw.tif", 0xadf27dd4a82baf67),
+    ("seeds/cmyk_chunky.tif", 0x10225efbdb233047),
+    ("seeds/cmyk_planar.tif", 0x10225efbdb233047),
+    ("seeds/float32.tif", 0xcb691aefae0220e8),
+    ("seeds/float32_zlib_pred.tif", 0xe9b5d4f2946213d4),
+    ("seeds/gray16.tif", 0x1237f3933194106b),
+    ("seeds/gray16_be.tif", 0x1d34bcd561cf1ad0),
+    ("seeds/gray16_lzw.tif", 0xe9b5d4f2946213d4),
+    ("seeds/gray16_packbits.tif", 0xe9b5d4f2946213d4),
+    ("seeds/gray16_strips.tif", 0x48130db566304e47),
+    ("seeds/gray16_zlib.tif", 0xe9b5d4f2946213d4),
+    ("seeds/gray16_zlib_pred.tif", 0xe9b5d4f2946213d4),
+    ("seeds/gray8.tif", 0x2569114b3ca634ec),
+    ("seeds/imagej_hyperstack.tif", 0x261ecce8630adfc1),
+    ("seeds/imagej_lut.tif", 0x1237f3933194106b),
+    ("seeds/ome.tif", 0x261ecce8630adfc1),
+    ("seeds/palette4.tif", 0xcd2ea2bdba00c9e4),
+    ("seeds/palette8.tif", 0x2569114b3ca634ec),
+    ("seeds/regression-oom-huge-width.tif", 0xff0377e1732b483f),
+    ("seeds/rgb_chunky.tif", 0x90b3465fe730ab89),
+    ("seeds/rgb_planar.tif", 0x9233bb87d86c2400),
+    ("seeds/stack3.tif", 0x78d694c1be251781),
+    ("seeds/tiled16.tif", 0x5a14f6ddf52c9094),
+    ("seeds/tiled16_lzw.tif", 0x5a14f6ddf52c9094),
+    ("seeds/tiled_planar.tif", 0xdd36cdd96ee0b259),
+    ("seeds/tiled_rgb_pred.tif", 0xdd36cdd96ee0b259),
+    ("synthetic/U8 spp1 None rps10", 0xdb205de130976c0e),
+    ("synthetic/U8 spp1 None rps3", 0x7c26cb38639507be),
+    ("synthetic/U8 spp1 Lzw rps10", 0x91791d1646067db1),
+    ("synthetic/U8 spp1 Lzw rps3", 0x91791d1646067db1),
+    ("synthetic/U8 spp1 Lzw+pred rps10", 0x91791d1646067db1),
+    ("synthetic/U8 spp1 Lzw+pred rps3", 0x91791d1646067db1),
+    ("synthetic/U8 spp2 None rps10", 0x086c3cb6336be699),
+    ("synthetic/U8 spp2 None rps3", 0x086c3cb6336be699),
+    ("synthetic/U8 spp2 Lzw rps10", 0x086c3cb6336be699),
+    ("synthetic/U8 spp2 Lzw rps3", 0x086c3cb6336be699),
+    ("synthetic/U8 spp2 Lzw+pred rps10", 0x086c3cb6336be699),
+    ("synthetic/U8 spp2 Lzw+pred rps3", 0x086c3cb6336be699),
+    ("synthetic/U8 spp3 None rps10", 0xd4cbbce8341c8ad9),
+    ("synthetic/U8 spp3 None rps3", 0xd4cbbce8341c8ad9),
+    ("synthetic/U8 spp3 Lzw rps10", 0xd4cbbce8341c8ad9),
+    ("synthetic/U8 spp3 Lzw rps3", 0xd4cbbce8341c8ad9),
+    ("synthetic/U8 spp3 Lzw+pred rps10", 0xd4cbbce8341c8ad9),
+    ("synthetic/U8 spp3 Lzw+pred rps3", 0xd4cbbce8341c8ad9),
+    ("synthetic/U8 spp3 planar None rps10", 0xf11d5db889f6195e),
+    ("synthetic/U8 spp3 planar None rps3", 0x782af3345538804e),
+    ("synthetic/U8 spp3 planar Lzw rps10", 0xd4cbbce8341c8ad9),
+    ("synthetic/U8 spp3 planar Lzw rps3", 0xd4cbbce8341c8ad9),
+    (
+        "synthetic/U8 spp3 planar Lzw+pred rps10",
+        0xd4cbbce8341c8ad9,
+    ),
+    ("synthetic/U8 spp3 planar Lzw+pred rps3", 0xd4cbbce8341c8ad9),
+    ("synthetic/U8 spp4 planar None rps10", 0xd1982f9c7753b39e),
+    ("synthetic/U8 spp4 planar None rps3", 0x95eececdd72e9a4e),
+    ("synthetic/U8 spp4 planar Lzw rps10", 0x864643fa98cb8cb1),
+    ("synthetic/U8 spp4 planar Lzw rps3", 0x864643fa98cb8cb1),
+    (
+        "synthetic/U8 spp4 planar Lzw+pred rps10",
+        0x864643fa98cb8cb1,
+    ),
+    ("synthetic/U8 spp4 planar Lzw+pred rps3", 0x864643fa98cb8cb1),
+    ("synthetic/U16 spp1 None rps10", 0x261ecce8630adfc1),
+    ("synthetic/U16 spp1 None rps3", 0x681247118f943209),
+    ("synthetic/U16 spp1 Lzw rps10", 0xb85091f86426c5a7),
+    ("synthetic/U16 spp1 Lzw rps3", 0xb85091f86426c5a7),
+    ("synthetic/U16 spp1 Lzw+pred rps10", 0xb85091f86426c5a7),
+    ("synthetic/U16 spp1 Lzw+pred rps3", 0xb85091f86426c5a7),
+    ("synthetic/U16 spp2 None rps10", 0x0f0c95bd5f7eb37d),
+    ("synthetic/U16 spp2 None rps3", 0x0f0c95bd5f7eb37d),
+    ("synthetic/U16 spp2 Lzw rps10", 0x0f0c95bd5f7eb37d),
+    ("synthetic/U16 spp2 Lzw rps3", 0x0f0c95bd5f7eb37d),
+    ("synthetic/U16 spp2 Lzw+pred rps10", 0x0f0c95bd5f7eb37d),
+    ("synthetic/U16 spp2 Lzw+pred rps3", 0x0f0c95bd5f7eb37d),
+    ("synthetic/U16 spp3 None rps10", 0x17c14e49e0fe29ab),
+    ("synthetic/U16 spp3 None rps3", 0x17c14e49e0fe29ab),
+    ("synthetic/U16 spp3 Lzw rps10", 0x17c14e49e0fe29ab),
+    ("synthetic/U16 spp3 Lzw rps3", 0x17c14e49e0fe29ab),
+    ("synthetic/U16 spp3 Lzw+pred rps10", 0x17c14e49e0fe29ab),
+    ("synthetic/U16 spp3 Lzw+pred rps3", 0x17c14e49e0fe29ab),
+    ("synthetic/U16 spp3 planar None rps10", 0xca740a6e45409a99),
+    ("synthetic/U16 spp3 planar None rps3", 0xc94fd2223f3f13e1),
+    ("synthetic/U16 spp3 planar Lzw rps10", 0x17c14e49e0fe29ab),
+    ("synthetic/U16 spp3 planar Lzw rps3", 0x17c14e49e0fe29ab),
+    (
+        "synthetic/U16 spp3 planar Lzw+pred rps10",
+        0x17c14e49e0fe29ab,
+    ),
+    (
+        "synthetic/U16 spp3 planar Lzw+pred rps3",
+        0x17c14e49e0fe29ab,
+    ),
+    ("synthetic/U16 spp4 planar None rps10", 0xecee12d0d0d05dc1),
+    ("synthetic/U16 spp4 planar None rps3", 0x5bf1a996a6ba5aa9),
+    ("synthetic/U16 spp4 planar Lzw rps10", 0x162d90171ba59ce9),
+    ("synthetic/U16 spp4 planar Lzw rps3", 0x162d90171ba59ce9),
+    (
+        "synthetic/U16 spp4 planar Lzw+pred rps10",
+        0x162d90171ba59ce9,
+    ),
+    (
+        "synthetic/U16 spp4 planar Lzw+pred rps3",
+        0x162d90171ba59ce9,
+    ),
+    ("synthetic/I16 spp1 None rps10", 0x0c7b9b02c751adc8),
+    ("synthetic/I16 spp1 None rps3", 0x9c1c2536d3f919c8),
+    ("synthetic/I16 spp1 Lzw rps10", 0xb85091f86426c5a7),
+    ("synthetic/I16 spp1 Lzw rps3", 0xb85091f86426c5a7),
+    ("synthetic/I16 spp1 Lzw+pred rps10", 0xb85091f86426c5a7),
+    ("synthetic/I16 spp1 Lzw+pred rps3", 0xb85091f86426c5a7),
+    ("synthetic/I16 spp2 None rps10", 0x0f0c95bd5f7eb37d),
+    ("synthetic/I16 spp2 None rps3", 0x0f0c95bd5f7eb37d),
+    ("synthetic/I16 spp2 Lzw rps10", 0x0f0c95bd5f7eb37d),
+    ("synthetic/I16 spp2 Lzw rps3", 0x0f0c95bd5f7eb37d),
+    ("synthetic/I16 spp2 Lzw+pred rps10", 0x0f0c95bd5f7eb37d),
+    ("synthetic/I16 spp2 Lzw+pred rps3", 0x0f0c95bd5f7eb37d),
+    ("synthetic/I16 spp3 None rps10", 0x17c14e49e0fe29ab),
+    ("synthetic/I16 spp3 None rps3", 0x17c14e49e0fe29ab),
+    ("synthetic/I16 spp3 Lzw rps10", 0x17c14e49e0fe29ab),
+    ("synthetic/I16 spp3 Lzw rps3", 0x17c14e49e0fe29ab),
+    ("synthetic/I16 spp3 Lzw+pred rps10", 0x17c14e49e0fe29ab),
+    ("synthetic/I16 spp3 Lzw+pred rps3", 0x17c14e49e0fe29ab),
+    ("synthetic/I16 spp3 planar None rps10", 0x0bca399626f94a94),
+    ("synthetic/I16 spp3 planar None rps3", 0xfc1955e068154d04),
+    ("synthetic/I16 spp3 planar Lzw rps10", 0x17c14e49e0fe29ab),
+    ("synthetic/I16 spp3 planar Lzw rps3", 0x17c14e49e0fe29ab),
+    (
+        "synthetic/I16 spp3 planar Lzw+pred rps10",
+        0x17c14e49e0fe29ab,
+    ),
+    (
+        "synthetic/I16 spp3 planar Lzw+pred rps3",
+        0x17c14e49e0fe29ab,
+    ),
+    ("synthetic/I16 spp4 planar None rps10", 0x0af57719950efd9e),
+    ("synthetic/I16 spp4 planar None rps3", 0x40ad2444a4b1dd8e),
+    ("synthetic/I16 spp4 planar Lzw rps10", 0x162d90171ba59ce9),
+    ("synthetic/I16 spp4 planar Lzw rps3", 0x162d90171ba59ce9),
+    (
+        "synthetic/I16 spp4 planar Lzw+pred rps10",
+        0x162d90171ba59ce9,
+    ),
+    (
+        "synthetic/I16 spp4 planar Lzw+pred rps3",
+        0x162d90171ba59ce9,
+    ),
+    ("synthetic/U32 spp1 None rps10", 0x0c7b9b02c751adc8),
+    ("synthetic/U32 spp1 None rps3", 0x9c1c2536d3f919c8),
+    ("synthetic/U32 spp1 Lzw rps10", 0xb85091f86426c5a7),
+    ("synthetic/U32 spp1 Lzw rps3", 0xb85091f86426c5a7),
+    ("synthetic/U32 spp1 Lzw+pred rps10", 0xb85091f86426c5a7),
+    ("synthetic/U32 spp1 Lzw+pred rps3", 0xb85091f86426c5a7),
+    ("synthetic/U32 spp2 None rps10", 0x0f0c95bd5f7eb37d),
+    ("synthetic/U32 spp2 None rps3", 0x0f0c95bd5f7eb37d),
+    ("synthetic/U32 spp2 Lzw rps10", 0x0f0c95bd5f7eb37d),
+    ("synthetic/U32 spp2 Lzw rps3", 0x0f0c95bd5f7eb37d),
+    ("synthetic/U32 spp2 Lzw+pred rps10", 0x0f0c95bd5f7eb37d),
+    ("synthetic/U32 spp2 Lzw+pred rps3", 0x0f0c95bd5f7eb37d),
+    ("synthetic/U32 spp3 None rps10", 0x17c14e49e0fe29ab),
+    ("synthetic/U32 spp3 None rps3", 0x17c14e49e0fe29ab),
+    ("synthetic/U32 spp3 Lzw rps10", 0x17c14e49e0fe29ab),
+    ("synthetic/U32 spp3 Lzw rps3", 0x17c14e49e0fe29ab),
+    ("synthetic/U32 spp3 Lzw+pred rps10", 0x17c14e49e0fe29ab),
+    ("synthetic/U32 spp3 Lzw+pred rps3", 0x17c14e49e0fe29ab),
+    ("synthetic/U32 spp3 planar None rps10", 0x0bca399626f94a94),
+    ("synthetic/U32 spp3 planar None rps3", 0xfc1955e068154d04),
+    ("synthetic/U32 spp3 planar Lzw rps10", 0x17c14e49e0fe29ab),
+    ("synthetic/U32 spp3 planar Lzw rps3", 0x17c14e49e0fe29ab),
+    (
+        "synthetic/U32 spp3 planar Lzw+pred rps10",
+        0x17c14e49e0fe29ab,
+    ),
+    (
+        "synthetic/U32 spp3 planar Lzw+pred rps3",
+        0x17c14e49e0fe29ab,
+    ),
+    ("synthetic/U32 spp4 planar None rps10", 0x0af57719950efd9e),
+    ("synthetic/U32 spp4 planar None rps3", 0x40ad2444a4b1dd8e),
+    ("synthetic/U32 spp4 planar Lzw rps10", 0x162d90171ba59ce9),
+    ("synthetic/U32 spp4 planar Lzw rps3", 0x162d90171ba59ce9),
+    (
+        "synthetic/U32 spp4 planar Lzw+pred rps10",
+        0x162d90171ba59ce9,
+    ),
+    (
+        "synthetic/U32 spp4 planar Lzw+pred rps3",
+        0x162d90171ba59ce9,
+    ),
+    ("synthetic/F32 spp1 None rps10", 0x05f81b1a6eb3d641),
+    ("synthetic/F32 spp1 None rps3", 0xfd7d39c6fc59a6f9),
+    ("synthetic/F32 spp1 Lzw rps10", 0xb85091f86426c5a7),
+    ("synthetic/F32 spp1 Lzw rps3", 0xb85091f86426c5a7),
+    ("synthetic/F32 spp1 Lzw+pred rps10", 0xb85091f86426c5a7),
+    ("synthetic/F32 spp1 Lzw+pred rps3", 0xb85091f86426c5a7),
+    ("synthetic/F32 spp2 None rps10", 0x0f0c95bd5f7eb37d),
+    ("synthetic/F32 spp2 None rps3", 0x0f0c95bd5f7eb37d),
+    ("synthetic/F32 spp2 Lzw rps10", 0x0f0c95bd5f7eb37d),
+    ("synthetic/F32 spp2 Lzw rps3", 0x0f0c95bd5f7eb37d),
+    ("synthetic/F32 spp2 Lzw+pred rps10", 0x0f0c95bd5f7eb37d),
+    ("synthetic/F32 spp2 Lzw+pred rps3", 0x0f0c95bd5f7eb37d),
+    ("synthetic/F32 spp3 None rps10", 0x17c14e49e0fe29ab),
+    ("synthetic/F32 spp3 None rps3", 0x17c14e49e0fe29ab),
+    ("synthetic/F32 spp3 Lzw rps10", 0x17c14e49e0fe29ab),
+    ("synthetic/F32 spp3 Lzw rps3", 0x17c14e49e0fe29ab),
+    ("synthetic/F32 spp3 Lzw+pred rps10", 0x17c14e49e0fe29ab),
+    ("synthetic/F32 spp3 Lzw+pred rps3", 0x17c14e49e0fe29ab),
+    ("synthetic/F32 spp3 planar None rps10", 0x497afa869bd9225d),
+    ("synthetic/F32 spp3 planar None rps3", 0x0574fa71409dfae5),
+    ("synthetic/F32 spp3 planar Lzw rps10", 0x17c14e49e0fe29ab),
+    ("synthetic/F32 spp3 planar Lzw rps3", 0x17c14e49e0fe29ab),
+    (
+        "synthetic/F32 spp3 planar Lzw+pred rps10",
+        0x17c14e49e0fe29ab,
+    ),
+    (
+        "synthetic/F32 spp3 planar Lzw+pred rps3",
+        0x17c14e49e0fe29ab,
+    ),
+    ("synthetic/F32 spp4 planar None rps10", 0x9d0f719e8168a5a7),
+    ("synthetic/F32 spp4 planar None rps3", 0x9af3be337642fb2f),
+    ("synthetic/F32 spp4 planar Lzw rps10", 0x162d90171ba59ce9),
+    ("synthetic/F32 spp4 planar Lzw rps3", 0x162d90171ba59ce9),
+    (
+        "synthetic/F32 spp4 planar Lzw+pred rps10",
+        0x162d90171ba59ce9,
+    ),
+    (
+        "synthetic/F32 spp4 planar Lzw+pred rps3",
+        0x162d90171ba59ce9,
+    ),
+];
+
+/// Per file, what the auto-contrast scans found for every channel stride,
+/// taken where they were checked against the old scans. Printed with
+/// [`DIGESTS`].
+const CONTRASTS: &[(&str, u64)] = &[
+    ("fixtures/ij_u16_spp1_p6_hyperstack.tif", 0x478959ca932d30a5),
+    ("fixtures/pil_u16_spp1_p1_lzw.tif", 0x1594fad510fc5c14),
+    ("fixtures/pil_u8_spp1_p1_lzw.tif", 0x2e4eed762ddfec89),
+    ("fixtures/pil_u8_spp1_p1_pb.tif", 0x2e4eed762ddfec89),
+    ("fixtures/pil_u8_spp3_p1_zip.tif", 0x2d769dde13649068),
+    ("fixtures/pil_u8_spp4_p1_cmyk-lzw.tif", 0xea0af86ffb32de71),
+    (
+        "fixtures/tff_f32_spp1_p1_tiled-zip-pred3.tif",
+        0xff2f25d83542d166,
+    ),
+    ("fixtures/tff_f32_spp1_p2_lzw-pred3.tif", 0x76529c1ec2874248),
+    ("fixtures/tff_f32_spp1_p2_none-le.tif", 0x76529c1ec2874248),
+    (
+        "fixtures/tff_f32_spp1_p2_zip-pred3-be.tif",
+        0x76529c1ec2874248,
+    ),
+    ("fixtures/tff_f32_spp1_p2_zip-pred3.tif", 0x76529c1ec2874248),
+    ("fixtures/tff_i16_spp1_p2_lzw-pred2.tif", 0x63652789b733ca9a),
+    ("fixtures/tff_i16_spp1_p2_none-be.tif", 0x63652789b733ca9a),
+    ("fixtures/tff_i16_spp1_p2_none-le.tif", 0x63652789b733ca9a),
+    ("fixtures/tff_i32_spp1_p2_none-le.tif", 0x2a428080ac607cb7),
+    ("fixtures/tff_i8_spp1_p2_none-le.tif", 0xf5945640622fcc37),
+    ("fixtures/tff_u16_spp1_p1_tiled.tif", 0x1594fad510fc5c14),
+    (
+        "fixtures/tff_u16_spp1_p2_lzw-pred2-be.tif",
+        0xb1a4a595c7bae2f2,
+    ),
+    (
+        "fixtures/tff_u16_spp1_p2_lzw-pred2-rps4.tif",
+        0xb1a4a595c7bae2f2,
+    ),
+    ("fixtures/tff_u16_spp1_p2_lzw-rps4.tif", 0xb1a4a595c7bae2f2),
+    ("fixtures/tff_u16_spp1_p2_none-be.tif", 0xb1a4a595c7bae2f2),
+    ("fixtures/tff_u16_spp1_p2_none-le.tif", 0xb1a4a595c7bae2f2),
+    ("fixtures/tff_u16_spp1_p2_pb-rps4.tif", 0xb1a4a595c7bae2f2),
+    ("fixtures/tff_u16_spp1_p2_zip-pred2.tif", 0xb1a4a595c7bae2f2),
+    ("fixtures/tff_u16_spp1_p2_zip-rps4.tif", 0xb1a4a595c7bae2f2),
+    ("fixtures/tff_u16_spp3_p2_zip-pred2.tif", 0xc6eb6d071ffa139c),
+    (
+        "fixtures/tff_u16_spp4_p1_cmyk-zip-pred2.tif",
+        0x1699a9270f9982b7,
+    ),
+    ("fixtures/tff_u16_spp4_p1_cmyk.tif", 0x1699a9270f9982b7),
+    ("fixtures/tff_u32_spp1_p2_none-le.tif", 0x64da99c103ba7df7),
+    ("fixtures/tff_u32_spp1_p2_zip-pred2.tif", 0x64da99c103ba7df7),
+    ("fixtures/tff_u8_spp1_p2_none-le.tif", 0x1431af24b26baf29),
+    ("fixtures/tff_u8_spp1_p2_zip-pred2.tif", 0x1431af24b26baf29),
+    (
+        "fixtures/tff_u8_spp3_p1_tiled-lzw-pred2.tif",
+        0x2d769dde13649068,
+    ),
+    ("fixtures/tff_u8_spp3_p2_lzw-pred2.tif", 0xf66ffafed721f4de),
+    ("fixtures/tff_u8_spp3_p2_none.tif", 0xf66ffafed721f4de),
+    ("fixtures/tff_u8_spp4_p1_cmyk-lzw.tif", 0xea0af86ffb32de71),
+    ("fixtures/tff_u8_spp4_p1_cmyk.tif", 0xea0af86ffb32de71),
+    (
+        "fixtures/tff_u8_spp4_p2_cmyk-planar.tif",
+        0x1431af24b26baf29,
+    ),
+    ("fixtures/tld_u16_spp1_p1_grid-lzw.tif", 0xbb2ea0f83b90d68c),
+    ("fixtures/tld_u16_spp1_p1_grid.tif", 0xbb2ea0f83b90d68c),
+    (
+        "fixtures/tld_u8_spp3_p1_grid-planar.tif",
+        0x2d769dde13649068,
+    ),
+    ("fixtures/tld_u8_spp3_p1_grid-pred2.tif", 0x2d769dde13649068),
+    (
+        "fuzz-regressions/overflow-crop-rows-height-u32max.tif",
+        0x2cdd6f10297936ad,
+    ),
+    (
+        "fuzz-regressions/overflow-strip-band-h4g-rps2g.tif",
+        0x2cdd6f10297936ad,
+    ),
+    (
+        "fuzz-regressions/overflow-tiled-crop-h4g-tile2g.tif",
+        0x2cdd6f10297936ad,
+    ),
+    (
+        "fuzz-regressions/overflow-w2g-h2g-spp4.tif",
+        0x2cdd6f10297936ad,
+    ),
+    ("fuzz-regressions/slow-tall-tile.tif", 0x2cdd6f10297936ad),
+    ("fuzz-regressions/slow-tile-grid.tif", 0x2cdd6f10297936ad),
+    ("seeds/bigtiff.tif", 0xdd7b87f974442867),
+    ("seeds/cmyk16_lzw.tif", 0x8407edd114f3e916),
+    ("seeds/cmyk_chunky.tif", 0x71dbdf4ae8495452),
+    ("seeds/cmyk_planar.tif", 0xffb9b121553c8ad9),
+    ("seeds/float32.tif", 0x2ccc639d86f6a9c2),
+    ("seeds/float32_zlib_pred.tif", 0x2ccc639d86f6a9c2),
+    ("seeds/gray16.tif", 0xdd7b87f974442867),
+    ("seeds/gray16_be.tif", 0xdd7b87f974442867),
+    ("seeds/gray16_lzw.tif", 0xdd7b87f974442867),
+    ("seeds/gray16_packbits.tif", 0xdd7b87f974442867),
+    ("seeds/gray16_strips.tif", 0xdd7b87f974442867),
+    ("seeds/gray16_zlib.tif", 0xdd7b87f974442867),
+    ("seeds/gray16_zlib_pred.tif", 0xdd7b87f974442867),
+    ("seeds/gray8.tif", 0x95ef8453412fc7d8),
+    ("seeds/imagej_hyperstack.tif", 0x6c2918ae29bb1df8),
+    ("seeds/imagej_lut.tif", 0xdd7b87f974442867),
+    ("seeds/ome.tif", 0x6c2918ae29bb1df8),
+    ("seeds/palette4.tif", 0x2cdd6f10297936ad),
+    ("seeds/palette8.tif", 0x95ef8453412fc7d8),
+    ("seeds/regression-oom-huge-width.tif", 0x2cdd6f10297936ad),
+    ("seeds/rgb_chunky.tif", 0x0f7c3aeb5216981d),
+    ("seeds/rgb_planar.tif", 0x0f7c3aeb5216981d),
+    ("seeds/stack3.tif", 0xe77ef193122e7ded),
+    ("seeds/tiled16.tif", 0x27fc19ef7a1fbc6d),
+    ("seeds/tiled16_lzw.tif", 0x27fc19ef7a1fbc6d),
+    ("seeds/tiled_planar.tif", 0x2d769dde13649068),
+    ("seeds/tiled_rgb_pred.tif", 0x2d769dde13649068),
+    ("synthetic/U8 spp1 None rps10", 0xc56776cbce7fc072),
+    ("synthetic/U8 spp1 None rps3", 0xc56776cbce7fc072),
+    ("synthetic/U8 spp1 Lzw rps10", 0xc56776cbce7fc072),
+    ("synthetic/U8 spp1 Lzw rps3", 0xc56776cbce7fc072),
+    ("synthetic/U8 spp1 Lzw+pred rps10", 0xc56776cbce7fc072),
+    ("synthetic/U8 spp1 Lzw+pred rps3", 0xc56776cbce7fc072),
+    ("synthetic/U8 spp2 None rps10", 0x98a73cc245eb5f6d),
+    ("synthetic/U8 spp2 None rps3", 0x98a73cc245eb5f6d),
+    ("synthetic/U8 spp2 Lzw rps10", 0x98a73cc245eb5f6d),
+    ("synthetic/U8 spp2 Lzw rps3", 0x98a73cc245eb5f6d),
+    ("synthetic/U8 spp2 Lzw+pred rps10", 0x98a73cc245eb5f6d),
+    ("synthetic/U8 spp2 Lzw+pred rps3", 0x98a73cc245eb5f6d),
+    ("synthetic/U8 spp3 None rps10", 0x98a73cc245eb5f6d),
+    ("synthetic/U8 spp3 None rps3", 0x98a73cc245eb5f6d),
+    ("synthetic/U8 spp3 Lzw rps10", 0x98a73cc245eb5f6d),
+    ("synthetic/U8 spp3 Lzw rps3", 0x98a73cc245eb5f6d),
+    ("synthetic/U8 spp3 Lzw+pred rps10", 0x98a73cc245eb5f6d),
+    ("synthetic/U8 spp3 Lzw+pred rps3", 0x98a73cc245eb5f6d),
+    ("synthetic/U8 spp3 planar None rps10", 0xc56776cbce7fc072),
+    ("synthetic/U8 spp3 planar None rps3", 0xc56776cbce7fc072),
+    ("synthetic/U8 spp3 planar Lzw rps10", 0xc56776cbce7fc072),
+    ("synthetic/U8 spp3 planar Lzw rps3", 0xc56776cbce7fc072),
+    (
+        "synthetic/U8 spp3 planar Lzw+pred rps10",
+        0xc56776cbce7fc072,
+    ),
+    ("synthetic/U8 spp3 planar Lzw+pred rps3", 0xc56776cbce7fc072),
+    ("synthetic/U8 spp4 planar None rps10", 0xc56776cbce7fc072),
+    ("synthetic/U8 spp4 planar None rps3", 0xc56776cbce7fc072),
+    ("synthetic/U8 spp4 planar Lzw rps10", 0xc56776cbce7fc072),
+    ("synthetic/U8 spp4 planar Lzw rps3", 0xc56776cbce7fc072),
+    (
+        "synthetic/U8 spp4 planar Lzw+pred rps10",
+        0xc56776cbce7fc072,
+    ),
+    ("synthetic/U8 spp4 planar Lzw+pred rps3", 0xc56776cbce7fc072),
+    ("synthetic/U16 spp1 None rps10", 0x40d4c84625abccf0),
+    ("synthetic/U16 spp1 None rps3", 0x40d4c84625abccf0),
+    ("synthetic/U16 spp1 Lzw rps10", 0x40d4c84625abccf0),
+    ("synthetic/U16 spp1 Lzw rps3", 0x40d4c84625abccf0),
+    ("synthetic/U16 spp1 Lzw+pred rps10", 0x40d4c84625abccf0),
+    ("synthetic/U16 spp1 Lzw+pred rps3", 0x40d4c84625abccf0),
+    ("synthetic/U16 spp2 None rps10", 0x6880bcaf0be1a3c9),
+    ("synthetic/U16 spp2 None rps3", 0x6880bcaf0be1a3c9),
+    ("synthetic/U16 spp2 Lzw rps10", 0x6880bcaf0be1a3c9),
+    ("synthetic/U16 spp2 Lzw rps3", 0x6880bcaf0be1a3c9),
+    ("synthetic/U16 spp2 Lzw+pred rps10", 0x6880bcaf0be1a3c9),
+    ("synthetic/U16 spp2 Lzw+pred rps3", 0x6880bcaf0be1a3c9),
+    ("synthetic/U16 spp3 None rps10", 0xd38403328f099d2d),
+    ("synthetic/U16 spp3 None rps3", 0xd38403328f099d2d),
+    ("synthetic/U16 spp3 Lzw rps10", 0xd38403328f099d2d),
+    ("synthetic/U16 spp3 Lzw rps3", 0xd38403328f099d2d),
+    ("synthetic/U16 spp3 Lzw+pred rps10", 0xd38403328f099d2d),
+    ("synthetic/U16 spp3 Lzw+pred rps3", 0xd38403328f099d2d),
+    ("synthetic/U16 spp3 planar None rps10", 0x40d4c84625abccf0),
+    ("synthetic/U16 spp3 planar None rps3", 0x40d4c84625abccf0),
+    ("synthetic/U16 spp3 planar Lzw rps10", 0x40d4c84625abccf0),
+    ("synthetic/U16 spp3 planar Lzw rps3", 0x40d4c84625abccf0),
+    (
+        "synthetic/U16 spp3 planar Lzw+pred rps10",
+        0x40d4c84625abccf0,
+    ),
+    (
+        "synthetic/U16 spp3 planar Lzw+pred rps3",
+        0x40d4c84625abccf0,
+    ),
+    ("synthetic/U16 spp4 planar None rps10", 0x40d4c84625abccf0),
+    ("synthetic/U16 spp4 planar None rps3", 0x40d4c84625abccf0),
+    ("synthetic/U16 spp4 planar Lzw rps10", 0x40d4c84625abccf0),
+    ("synthetic/U16 spp4 planar Lzw rps3", 0x40d4c84625abccf0),
+    (
+        "synthetic/U16 spp4 planar Lzw+pred rps10",
+        0x40d4c84625abccf0,
+    ),
+    (
+        "synthetic/U16 spp4 planar Lzw+pred rps3",
+        0x40d4c84625abccf0,
+    ),
+    ("synthetic/I16 spp1 None rps10", 0xdbe1e7493a120561),
+    ("synthetic/I16 spp1 None rps3", 0xdbe1e7493a120561),
+    ("synthetic/I16 spp1 Lzw rps10", 0xdbe1e7493a120561),
+    ("synthetic/I16 spp1 Lzw rps3", 0xdbe1e7493a120561),
+    ("synthetic/I16 spp1 Lzw+pred rps10", 0xdbe1e7493a120561),
+    ("synthetic/I16 spp1 Lzw+pred rps3", 0xdbe1e7493a120561),
+    ("synthetic/I16 spp2 None rps10", 0xa8d89870066263cd),
+    ("synthetic/I16 spp2 None rps3", 0xa8d89870066263cd),
+    ("synthetic/I16 spp2 Lzw rps10", 0xa8d89870066263cd),
+    ("synthetic/I16 spp2 Lzw rps3", 0xa8d89870066263cd),
+    ("synthetic/I16 spp2 Lzw+pred rps10", 0xa8d89870066263cd),
+    ("synthetic/I16 spp2 Lzw+pred rps3", 0xa8d89870066263cd),
+    ("synthetic/I16 spp3 None rps10", 0xc9da5d34433557d9),
+    ("synthetic/I16 spp3 None rps3", 0xc9da5d34433557d9),
+    ("synthetic/I16 spp3 Lzw rps10", 0xc9da5d34433557d9),
+    ("synthetic/I16 spp3 Lzw rps3", 0xc9da5d34433557d9),
+    ("synthetic/I16 spp3 Lzw+pred rps10", 0xc9da5d34433557d9),
+    ("synthetic/I16 spp3 Lzw+pred rps3", 0xc9da5d34433557d9),
+    ("synthetic/I16 spp3 planar None rps10", 0xdbe1e7493a120561),
+    ("synthetic/I16 spp3 planar None rps3", 0xdbe1e7493a120561),
+    ("synthetic/I16 spp3 planar Lzw rps10", 0xdbe1e7493a120561),
+    ("synthetic/I16 spp3 planar Lzw rps3", 0xdbe1e7493a120561),
+    (
+        "synthetic/I16 spp3 planar Lzw+pred rps10",
+        0xdbe1e7493a120561,
+    ),
+    (
+        "synthetic/I16 spp3 planar Lzw+pred rps3",
+        0xdbe1e7493a120561,
+    ),
+    ("synthetic/I16 spp4 planar None rps10", 0xdbe1e7493a120561),
+    ("synthetic/I16 spp4 planar None rps3", 0xdbe1e7493a120561),
+    ("synthetic/I16 spp4 planar Lzw rps10", 0xdbe1e7493a120561),
+    ("synthetic/I16 spp4 planar Lzw rps3", 0xdbe1e7493a120561),
+    (
+        "synthetic/I16 spp4 planar Lzw+pred rps10",
+        0xdbe1e7493a120561,
+    ),
+    (
+        "synthetic/I16 spp4 planar Lzw+pred rps3",
+        0xdbe1e7493a120561,
+    ),
+    ("synthetic/U32 spp1 None rps10", 0xc1a260fe4c590e94),
+    ("synthetic/U32 spp1 None rps3", 0xc1a260fe4c590e94),
+    ("synthetic/U32 spp1 Lzw rps10", 0xc1a260fe4c590e94),
+    ("synthetic/U32 spp1 Lzw rps3", 0xc1a260fe4c590e94),
+    ("synthetic/U32 spp1 Lzw+pred rps10", 0xc1a260fe4c590e94),
+    ("synthetic/U32 spp1 Lzw+pred rps3", 0xc1a260fe4c590e94),
+    ("synthetic/U32 spp2 None rps10", 0x33334db6bd3bad04),
+    ("synthetic/U32 spp2 None rps3", 0x33334db6bd3bad04),
+    ("synthetic/U32 spp2 Lzw rps10", 0x33334db6bd3bad04),
+    ("synthetic/U32 spp2 Lzw rps3", 0x33334db6bd3bad04),
+    ("synthetic/U32 spp2 Lzw+pred rps10", 0x33334db6bd3bad04),
+    ("synthetic/U32 spp2 Lzw+pred rps3", 0x33334db6bd3bad04),
+    ("synthetic/U32 spp3 None rps10", 0x2764ebee96b77b46),
+    ("synthetic/U32 spp3 None rps3", 0x2764ebee96b77b46),
+    ("synthetic/U32 spp3 Lzw rps10", 0x2764ebee96b77b46),
+    ("synthetic/U32 spp3 Lzw rps3", 0x2764ebee96b77b46),
+    ("synthetic/U32 spp3 Lzw+pred rps10", 0x2764ebee96b77b46),
+    ("synthetic/U32 spp3 Lzw+pred rps3", 0x2764ebee96b77b46),
+    ("synthetic/U32 spp3 planar None rps10", 0x3550f36d03618c9a),
+    ("synthetic/U32 spp3 planar None rps3", 0x3550f36d03618c9a),
+    ("synthetic/U32 spp3 planar Lzw rps10", 0x3550f36d03618c9a),
+    ("synthetic/U32 spp3 planar Lzw rps3", 0x3550f36d03618c9a),
+    (
+        "synthetic/U32 spp3 planar Lzw+pred rps10",
+        0x3550f36d03618c9a,
+    ),
+    (
+        "synthetic/U32 spp3 planar Lzw+pred rps3",
+        0x3550f36d03618c9a,
+    ),
+    ("synthetic/U32 spp4 planar None rps10", 0x3550f36d03618c9a),
+    ("synthetic/U32 spp4 planar None rps3", 0x3550f36d03618c9a),
+    ("synthetic/U32 spp4 planar Lzw rps10", 0x3550f36d03618c9a),
+    ("synthetic/U32 spp4 planar Lzw rps3", 0x3550f36d03618c9a),
+    (
+        "synthetic/U32 spp4 planar Lzw+pred rps10",
+        0x3550f36d03618c9a,
+    ),
+    (
+        "synthetic/U32 spp4 planar Lzw+pred rps3",
+        0x3550f36d03618c9a,
+    ),
+    ("synthetic/F32 spp1 None rps10", 0x1cd51d8bbaa85bbb),
+    ("synthetic/F32 spp1 None rps3", 0x1cd51d8bbaa85bbb),
+    ("synthetic/F32 spp1 Lzw rps10", 0x1cd51d8bbaa85bbb),
+    ("synthetic/F32 spp1 Lzw rps3", 0x1cd51d8bbaa85bbb),
+    ("synthetic/F32 spp1 Lzw+pred rps10", 0x1cd51d8bbaa85bbb),
+    ("synthetic/F32 spp1 Lzw+pred rps3", 0x1cd51d8bbaa85bbb),
+    ("synthetic/F32 spp2 None rps10", 0xd968425567820fe3),
+    ("synthetic/F32 spp2 None rps3", 0xd968425567820fe3),
+    ("synthetic/F32 spp2 Lzw rps10", 0xd968425567820fe3),
+    ("synthetic/F32 spp2 Lzw rps3", 0xd968425567820fe3),
+    ("synthetic/F32 spp2 Lzw+pred rps10", 0xd968425567820fe3),
+    ("synthetic/F32 spp2 Lzw+pred rps3", 0xd968425567820fe3),
+    ("synthetic/F32 spp3 None rps10", 0x076389b54e3fbc99),
+    ("synthetic/F32 spp3 None rps3", 0x076389b54e3fbc99),
+    ("synthetic/F32 spp3 Lzw rps10", 0x076389b54e3fbc99),
+    ("synthetic/F32 spp3 Lzw rps3", 0x076389b54e3fbc99),
+    ("synthetic/F32 spp3 Lzw+pred rps10", 0x076389b54e3fbc99),
+    ("synthetic/F32 spp3 Lzw+pred rps3", 0x076389b54e3fbc99),
+    ("synthetic/F32 spp3 planar None rps10", 0x4d11f7ec7700118f),
+    ("synthetic/F32 spp3 planar None rps3", 0x4d11f7ec7700118f),
+    ("synthetic/F32 spp3 planar Lzw rps10", 0x4d11f7ec7700118f),
+    ("synthetic/F32 spp3 planar Lzw rps3", 0x4d11f7ec7700118f),
+    (
+        "synthetic/F32 spp3 planar Lzw+pred rps10",
+        0x4d11f7ec7700118f,
+    ),
+    (
+        "synthetic/F32 spp3 planar Lzw+pred rps3",
+        0x4d11f7ec7700118f,
+    ),
+    ("synthetic/F32 spp4 planar None rps10", 0x4d11f7ec7700118f),
+    ("synthetic/F32 spp4 planar None rps3", 0x4d11f7ec7700118f),
+    ("synthetic/F32 spp4 planar Lzw rps10", 0x4d11f7ec7700118f),
+    ("synthetic/F32 spp4 planar Lzw rps3", 0x4d11f7ec7700118f),
+    (
+        "synthetic/F32 spp4 planar Lzw+pred rps10",
+        0x4d11f7ec7700118f,
+    ),
+    (
+        "synthetic/F32 spp4 planar Lzw+pred rps3",
+        0x4d11f7ec7700118f,
+    ),
+];
