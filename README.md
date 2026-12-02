@@ -208,7 +208,10 @@ scripts/ci-local.sh --list    # the steps; name some to run only those
 ```
 It runs every step even after a failure, writes each one's output to
 `target/ci-local/<step>.log`, and ends with a table. `--fuzz` adds the fuzz
-jobs (nightly and `cargo-fuzz` needed).
+jobs (nightly and `cargo-fuzz` needed). `--miri` runs the plugin ABI's tests
+under Miri, which any change to the plugin boundary needs; it wants nightly
+with Miri and the standard library's source
+(`rustup toolchain install nightly --component miri,rust-src`).
 
 Unit Test:
 ```sh

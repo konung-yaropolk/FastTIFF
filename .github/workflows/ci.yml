@@ -389,3 +389,32 @@ jobs:
           name: fuzz-artifacts
           path: fast-tiff-lib/fuzz/artifacts/
           if-no-files-found: ignore
+
+  # The plugin C ABI's unsafe code, on both sides of it, under Miri (what it
+  # covers is listed at `plugin_abi_miri` in the script). Every table crossing
+  # the boundary carries its size and grows only by appending, and a side that
+  # reads past the end of a table an older side allocated smaller passes every
+  # ordinary test, reading whatever lies next to it. Miri fails it, and nothing
+  # else in CI does. Like the fuzzers, it needs nightly, so it is a job of its
+  # own.
+  miri:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      # rust-src is what Miri builds its own standard library from.
+      - name: Install Rust nightly with Miri
+        uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: miri, rust-src
+
+      # No build cache: nightly moves daily, and cargo rebuilds whatever an
+      # earlier nightly built. The standard library is built in a step of its
+      # own, so the check's time does not include it; the step's own
+      # `cargo miri setup` then finds it built.
+      - name: Build Miri's standard library
+        run: cargo +nightly miri setup
+
+      - name: Miri on both sides of the plugin ABI
+        run: bash scripts/ci-local.sh plugin-abi-miri

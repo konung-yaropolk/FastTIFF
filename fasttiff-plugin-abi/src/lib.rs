@@ -65,9 +65,14 @@
 //! `offset_of!(T, newest_field) + size_of::<*const ()>() == size_of::<T>()`
 //! assertions below are what fail the build if a later append forgets.
 //!
-//! **Layout is pinned by tests, not by hope.** `layout_tests.rs` asserts
-//! hard-coded sizes and offsets. Reordering a field fails CI rather than a
-//! user's microscope.
+//! **Layout is pinned by assertions, not by hope.** A `const` block below
+//! asserts hard-coded sizes and offsets, so reordering a field fails the build,
+//! on every target, rather than a user's microscope. What a layout cannot pin
+//! is a side that copies more of a table than the other side declared: the
+//! over-read passes every ordinary test, reading whatever lies next to the
+//! table, and only Miri fails it. CI runs the tests of this crate, of
+//! `fasttiff-plugin` and of the host's side under Miri (`plugin-abi-miri` in
+//! `scripts/ci-local.sh`); run them before pushing a change to either side.
 //!
 //! **No allocator is shared.** The plugin never frees host memory and the host
 //! never frees plugin memory. Pixels flow host → plugin into a buffer the
@@ -477,8 +482,8 @@ pub struct FtParamDecl {
 /// address: the append-a-field rule that the rest of this contract relies on
 /// does not reach through an array. To carry more per-element data in a later
 /// version, add a *parallel* array with its own count, or a new struct; never
-/// grow this one. `layout_tests.rs` pins the size so a well-meaning addition
-/// fails the build rather than a user's microscope.
+/// grow this one. The `const` block of layout assertions below pins the size,
+/// so a well-meaning addition fails the build rather than a user's microscope.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct FtValue {
@@ -1047,8 +1052,8 @@ open_enum! {
 /// address: the append-a-field rule that the rest of this contract relies on
 /// does not reach through an array. To carry more per-element data in a later
 /// version, add a *parallel* array with its own count, or a new struct; never
-/// grow this one. `layout_tests.rs` pins the size so a well-meaning addition
-/// fails the build rather than a user's microscope.
+/// grow this one. The `const` block of layout assertions below pins the size,
+/// so a well-meaning addition fails the build rather than a user's microscope.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct FtFileType {

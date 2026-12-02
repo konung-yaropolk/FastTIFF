@@ -164,12 +164,22 @@ unsafe extern "C" fn garbage_error() -> abi::FtStr {
     }
 }
 
+/// Every descriptor [`desc_for`] has built. A library's descriptor is one of
+/// its statics and outlives every call into it, so these are never freed, and
+/// held here they are reachable from a static, which Miri's leak check does not
+/// count as a leak. So the check stays on for the host's side of the ABI
+/// (`plugin-abi-miri` in `scripts/ci-local.sh`) and still fails anything the
+/// host itself leaks. An `AtomicPtr` because it is `Send` whatever it points
+/// at, which a raw pointer is not.
+static KEPT: std::sync::Mutex<Vec<std::sync::atomic::AtomicPtr<abi::FtPluginDesc>>> =
+    std::sync::Mutex::new(Vec::new());
+
 /// Build a descriptor around a `run` function, with everything else valid.
 fn desc_for(
     vtable: &'static abi::FtPluginVtable,
     id: &'static str,
 ) -> &'static mut abi::FtPluginDesc {
-    Box::leak(Box::new(abi::FtPluginDesc {
+    let desc = Box::leak(Box::new(abi::FtPluginDesc {
         struct_size: std::mem::size_of::<abi::FtPluginDesc>() as u32,
         _pad: 0,
         id: abi::FtStr::from_str(id),
@@ -179,7 +189,13 @@ fn desc_for(
         author: abi::FtStr::EMPTY,
         description: abi::FtStr::EMPTY,
         vtable,
-    }))
+    }));
+    // Never read through: it only keeps the allocation reachable.
+    let kept = std::sync::atomic::AtomicPtr::new(&mut *desc as *mut abi::FtPluginDesc);
+    KEPT.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push(kept);
+    desc
 }
 
 /// Register one plugin whose `run` is `$run`, then load it.
