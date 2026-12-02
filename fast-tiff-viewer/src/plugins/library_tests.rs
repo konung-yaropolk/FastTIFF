@@ -18,7 +18,7 @@
 
 use super::*;
 use fasttiff_plugin_api::{
-    ImageInfo, ImageResult, Plane, StackInfo, ViewParams, VolumeMode, VolumeView,
+    HostContextExt, ImageInfo, ImageResult, StackInfo, ViewParams, VolumeMode, VolumeView,
 };
 
 // ------------------------------------------------------------ a host to run in
@@ -84,19 +84,11 @@ impl HostContext for FakeHost {
     fn stack_info(&self) -> &StackInfo {
         &self.info
     }
-    fn read_plane_u16(&mut self, p: Plane, out: &mut Vec<u16>) -> Result<(), PluginError> {
-        if p != Plane::new(0, 0, 0) {
-            return Err(PluginError::OutOfRange(format!("{p:?}")));
-        }
-        *out = vec![1, 2, 3, 4];
-        Ok(())
+    fn read_plane_u16_into(&mut self, p: Plane, out: &mut [u16]) -> Result<(), PluginError> {
+        fake_plane(p, out, [1, 2, 3, 4])
     }
-    fn read_plane_f32(&mut self, p: Plane, out: &mut Vec<f32>) -> Result<(), PluginError> {
-        if p != Plane::new(0, 0, 0) {
-            return Err(PluginError::OutOfRange(format!("{p:?}")));
-        }
-        *out = vec![1.0, 2.0, 3.0, 4.0];
-        Ok(())
+    fn read_plane_f32_into(&mut self, p: Plane, out: &mut [f32]) -> Result<(), PluginError> {
+        fake_plane(p, out, [1.0, 2.0, 3.0, 4.0])
     }
     fn progress(&mut self, _f: f32) -> bool {
         !self.cancel
@@ -107,6 +99,19 @@ impl HostContext for FakeHost {
     fn pending_params(&self) -> &Params {
         &self.pending
     }
+}
+
+/// [`FakeHost`]'s one plane, `values`, into `out`: refused as a host refuses
+/// a plane it does not have, and a buffer that is not the plane.
+fn fake_plane<T: Copy>(p: Plane, out: &mut [T], values: [T; 4]) -> Result<(), PluginError> {
+    if p != Plane::new(0, 0, 0) {
+        return Err(PluginError::OutOfRange(format!("{p:?}")));
+    }
+    if out.len() != values.len() {
+        return Err(PluginError::failed("not a 2x2 plane"));
+    }
+    out.copy_from_slice(&values);
+    Ok(())
 }
 
 // ------------------------------------------------------------------- fixtures
@@ -795,6 +800,201 @@ fn the_host_refuses_to_write_past_a_buffer_the_plugin_undersized() {
     );
 }
 
+/// [`FakeHost`], remembering where each plane read was asked to write: the
+/// address and length of the slice the host's own reader was handed.
+#[derive(Default)]
+struct Destinations {
+    base: FakeHost,
+    at: Vec<(usize, usize)>,
+}
+
+impl HostContext for Destinations {
+    fn image(&self) -> ImageInfo {
+        self.base.image()
+    }
+    fn view(&self) -> &ViewParams {
+        self.base.view()
+    }
+    fn stack_info(&self) -> &StackInfo {
+        self.base.stack_info()
+    }
+    fn read_plane_u16_into(&mut self, p: Plane, out: &mut [u16]) -> Result<(), PluginError> {
+        self.at.push((out.as_ptr() as usize, out.len()));
+        self.base.read_plane_u16_into(p, out)
+    }
+    fn read_plane_f32_into(&mut self, p: Plane, out: &mut [f32]) -> Result<(), PluginError> {
+        self.at.push((out.as_ptr() as usize, out.len()));
+        self.base.read_plane_f32_into(p, out)
+    }
+    fn progress(&mut self, f: f32) -> bool {
+        self.base.progress(f)
+    }
+    fn log(&mut self, m: &str) {
+        self.base.log(m)
+    }
+}
+
+/// Where the plugin below kept its two plane buffers, for the test to
+/// compare with where the host wrote.
+static PLUGIN_F32: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static PLUGIN_U16: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// A plane read through the C table decodes into the plugin's own buffer:
+/// the slice the run's host is handed *is* the memory the plugin passed, so
+/// a read costs the decode and nothing more — no plane-sized buffer of the
+/// host's in between and no copy across.
+///
+/// It failed while the callbacks decoded into `HostCell`'s scratch and then
+/// `copy_nonoverlapping`d it over: the host was handed the scratch.
+#[test]
+fn a_plane_is_decoded_into_the_plugins_own_buffer() {
+    unsafe extern "C" fn run(
+        host: *const abi::FtHost,
+        _v: *const abi::FtValue,
+        _n: u64,
+        sink: *const abi::FtSink,
+    ) -> abi::FtStatus {
+        use std::sync::atomic::Ordering::SeqCst;
+        let h = &*host;
+        let mut f = vec![f32::from_bits(0xABAB_ABAB); 4];
+        let mut u = vec![0xABABu16; 4];
+        PLUGIN_F32.store(f.as_ptr() as usize, SeqCst);
+        PLUGIN_U16.store(u.as_ptr() as usize, SeqCst);
+        let a = (h.read_plane_f32)(h.ctx, 0, 0, 0, f.as_mut_ptr(), 4);
+        let b = (h.read_plane_u16)(h.ctx, 0, 0, 0, u.as_mut_ptr(), 4);
+        let text = format!("{a:?} {b:?} {f:?} {u:?}");
+        let s = &*sink;
+        (s.set_outcome)(
+            s.ctx,
+            abi::FtOutcomeKind::Message,
+            abi::FtStr::from_str(&text),
+        );
+        abi::FtStatus::Ok
+    }
+
+    let mut p = plugin_with_run!(run);
+    let mut host = Destinations::default();
+    let out = p.run(&mut host, &Params::new()).expect("run");
+    assert_eq!(
+        out,
+        Outcome::Message("Ok Ok [1.0, 2.0, 3.0, 4.0] [1, 2, 3, 4]".into())
+    );
+    use std::sync::atomic::Ordering::SeqCst;
+    assert_eq!(
+        host.at,
+        [(PLUGIN_F32.load(SeqCst), 4), (PLUGIN_U16.load(SeqCst), 4)],
+        "the host decoded somewhere other than the plugin's buffer"
+    );
+}
+
+/// Where the plugin below kept its two oversized buffers.
+static ROOMY_F32: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static ROOMY_U16: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// A buffer with room for more than one plane is legal in C — `cap` is a
+/// capacity, "at least `width * height`" — so it is read into, not refused:
+/// the plane goes into its first `width * height` samples and the rest is
+/// left as the plugin had it. The host's own reader is handed exactly the
+/// plane, a slice of `need` and not of `cap`, since a slice read is refused
+/// unless it is one plane long.
+///
+/// It fails if the callbacks build their slice over `cap`: the run's host
+/// then refuses it, and every C plugin that over-allocates gets `Error`.
+#[test]
+fn a_buffer_larger_than_the_plane_takes_the_plane_and_keeps_its_tail() {
+    unsafe extern "C" fn run(
+        host: *const abi::FtHost,
+        _v: *const abi::FtValue,
+        _n: u64,
+        sink: *const abi::FtSink,
+    ) -> abi::FtStatus {
+        use std::sync::atomic::Ordering::SeqCst;
+        let h = &*host;
+        // The plane is 4 samples; these hold 6 and 7, honestly declared.
+        let mut f = vec![f32::from_bits(0xABAB_ABAB); 6];
+        let mut u = vec![0xABABu16; 7];
+        ROOMY_F32.store(f.as_ptr() as usize, SeqCst);
+        ROOMY_U16.store(u.as_ptr() as usize, SeqCst);
+        let a = (h.read_plane_f32)(h.ctx, 0, 0, 0, f.as_mut_ptr(), 6);
+        let b = (h.read_plane_u16)(h.ctx, 0, 0, 0, u.as_mut_ptr(), 7);
+        let (plane, tail) = f.split_at(4);
+        let tail: Vec<String> = tail.iter().map(|v| format!("{:x}", v.to_bits())).collect();
+        let text = format!("{a:?} {b:?} {plane:?} {tail:?} {u:x?}");
+        let s = &*sink;
+        (s.set_outcome)(
+            s.ctx,
+            abi::FtOutcomeKind::Message,
+            abi::FtStr::from_str(&text),
+        );
+        abi::FtStatus::Ok
+    }
+
+    let mut p = plugin_with_run!(run);
+    let mut host = Destinations::default();
+    let out = p.run(&mut host, &Params::new()).expect("run");
+    assert_eq!(
+        out,
+        Outcome::Message(
+            "Ok Ok [1.0, 2.0, 3.0, 4.0] [\"abababab\", \"abababab\"] \
+             [1, 2, 3, 4, abab, abab, abab]"
+                .into()
+        )
+    );
+    use std::sync::atomic::Ordering::SeqCst;
+    assert_eq!(
+        host.at,
+        [(ROOMY_F32.load(SeqCst), 4), (ROOMY_U16.load(SeqCst), 4)],
+        "the host's reader was not handed exactly the plane of the plugin's buffer"
+    );
+}
+
+/// A buffer the plane cannot be decoded into — null, honestly declared too
+/// short, or misaligned for the sample type — is `BadArgument`, refused
+/// before the run's host is asked, so not a byte of it is written. A
+/// misaligned one is refused rather than written byte by byte because the
+/// host decodes into it as a Rust slice, which no misaligned pointer may be.
+#[test]
+fn a_buffer_the_plane_cannot_go_into_is_refused_with_nothing_written() {
+    unsafe extern "C" fn run(
+        host: *const abi::FtHost,
+        _v: *const abi::FtValue,
+        _n: u64,
+        sink: *const abi::FtSink,
+    ) -> abi::FtStatus {
+        let h = &*host;
+        // Room for a plane and more, aligned for both sample types; every
+        // byte 0xAB, so a write anywhere in it shows.
+        let mut words = [0xABAB_ABABu32; 6];
+        let base = words.as_mut_ptr();
+        let odd = base.cast::<u8>().add(1);
+        let null = std::ptr::null_mut();
+        let got = [
+            (h.read_plane_f32)(h.ctx, 0, 0, 0, null, 4),
+            (h.read_plane_u16)(h.ctx, 0, 0, 0, null.cast(), 4),
+            (h.read_plane_f32)(h.ctx, 0, 0, 0, base.cast(), 3),
+            (h.read_plane_u16)(h.ctx, 0, 0, 0, base.cast(), 3),
+            (h.read_plane_f32)(h.ctx, 0, 0, 0, odd.cast(), 4),
+            (h.read_plane_u16)(h.ctx, 0, 0, 0, odd.cast(), 4),
+        ];
+        let untouched = words.iter().all(|&w| w == 0xABAB_ABAB);
+        let text = format!("{got:?} untouched: {untouched}");
+        let s = &*sink;
+        (s.set_outcome)(
+            s.ctx,
+            abi::FtOutcomeKind::Message,
+            abi::FtStr::from_str(&text),
+        );
+        abi::FtStatus::Ok
+    }
+
+    let mut p = plugin_with_run!(run);
+    let mut host = Destinations::default();
+    let out = p.run(&mut host, &Params::new()).expect("run");
+    let refused = format!("{:?} untouched: true", [abi::FtStatus::BadArgument; 6]);
+    assert_eq!(out, Outcome::Message(refused));
+    assert!(host.at.is_empty(), "the host was asked: {:?}", host.at);
+}
+
 /// A plane the stack does not have must come back as `OutOfRange`, not as
 /// zeros the plugin would silently process.
 #[test]
@@ -911,11 +1111,11 @@ fn a_panic_in_the_hosts_own_callback_is_contained() {
         fn stack_info(&self) -> &StackInfo {
             self.0.stack_info()
         }
-        fn read_plane_u16(&mut self, p: Plane, o: &mut Vec<u16>) -> Result<(), PluginError> {
-            self.0.read_plane_u16(p, o)
+        fn read_plane_u16_into(&mut self, p: Plane, o: &mut [u16]) -> Result<(), PluginError> {
+            self.0.read_plane_u16_into(p, o)
         }
-        fn read_plane_f32(&mut self, p: Plane, o: &mut Vec<f32>) -> Result<(), PluginError> {
-            self.0.read_plane_f32(p, o)
+        fn read_plane_f32_into(&mut self, p: Plane, o: &mut [f32]) -> Result<(), PluginError> {
+            self.0.read_plane_f32_into(p, o)
         }
         fn progress(&mut self, _f: f32) -> bool {
             panic!("the host's progress reporting is broken");
@@ -2080,15 +2280,15 @@ impl HostContext for StreamingHost {
     fn stack_info(&self) -> &StackInfo {
         self.base.stack_info()
     }
-    fn read_plane_u16(&mut self, p: Plane, out: &mut Vec<u16>) -> Result<(), PluginError> {
-        self.base.read_plane_u16(p, out)
+    fn read_plane_u16_into(&mut self, p: Plane, out: &mut [u16]) -> Result<(), PluginError> {
+        self.base.read_plane_u16_into(p, out)
     }
-    fn read_plane_f32(&mut self, p: Plane, out: &mut Vec<f32>) -> Result<(), PluginError> {
+    fn read_plane_f32_into(&mut self, p: Plane, out: &mut [f32]) -> Result<(), PluginError> {
         if self.hold_reads {
             HELD.store(true, std::sync::atomic::Ordering::Release);
             wait_for(&RELEASE);
         }
-        self.base.read_plane_f32(p, out)
+        self.base.read_plane_f32_into(p, out)
     }
     fn progress(&mut self, f: f32) -> bool {
         self.base.progress(f)

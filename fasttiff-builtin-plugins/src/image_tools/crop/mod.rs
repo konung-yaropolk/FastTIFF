@@ -20,8 +20,8 @@
 //! counts: a crop has one answer.
 
 use fasttiff_plugin_api::{
-    HostContext, ImageSpec, ImageStream, Outcome, ParamDecl, Params, Plane, Plugin, PluginError,
-    PluginInfo, Roi, StreamTarget,
+    HostContext, HostContextExt, ImageSpec, ImageStream, Outcome, ParamDecl, Params, Plane, Plugin,
+    PluginError, PluginInfo, Roi, StreamTarget,
 };
 
 use crate::shared::{Store, Stored};

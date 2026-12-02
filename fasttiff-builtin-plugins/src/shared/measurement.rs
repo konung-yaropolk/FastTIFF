@@ -1,5 +1,5 @@
 //! Channel selection shared by the two stabilization plugins.
-use fasttiff_plugin_api::{HostContext, ParamDecl, ParamKind, Plane, PluginError};
+use fasttiff_plugin_api::{HostContext, HostContextExt, ParamDecl, ParamKind, Plane, PluginError};
 use image_registration_support::ChannelMean;
 
 /// How many channels the measurement selector should offer, and their labels.

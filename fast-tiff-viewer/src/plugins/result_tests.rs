@@ -62,7 +62,7 @@ fn a_result_round_trips_through_the_ordinary_reader() {
         },
     );
     let mut host = crate::plugins::StackHost::new(&stack, view);
-    use fasttiff_plugin_api::{HostContext, Plane};
+    use fasttiff_plugin_api::{HostContextExt, Plane};
     let mut buf = Vec::new();
     for t in 0..2 {
         for z in 0..3 {

@@ -29,8 +29,8 @@ use fast_tiff_viewer::plugins::{describe_view, StackHost};
 use fast_tiff_viewer::Document;
 use fasttiff_builtin_plugins as builtin;
 use fasttiff_plugin_api::{
-    DisplayMode, HostContext, ImageResult, Outcome, ParamKind, ParamValue, Params, PixelType,
-    Plane, PlaneData, Plugin, PluginError, Spacing, StackInfo, VolumeMode, VolumeView,
+    DisplayMode, HostContext, HostContextExt, ImageResult, Outcome, ParamKind, ParamValue, Params,
+    PixelType, Plane, PlaneData, Plugin, PluginError, Spacing, StackInfo, VolumeMode, VolumeView,
 };
 use std::io::Cursor;
 
@@ -665,6 +665,75 @@ fn repeated_plane_reads_reuse_one_buffer() {
         "capacity {} after 8 reads",
         out.capacity()
     );
+}
+
+/// The host's slice reads take exactly one plane. Any other length is an
+/// error before the file is touched, with nothing written — a shorter slice
+/// cannot hold the plane, and a longer one would keep a tail `Ok` claimed was
+/// read — and the right length still reads after a refusal.
+#[test]
+fn a_slice_that_is_not_one_plane_is_refused_with_nothing_written() {
+    let s = stack_u16(2, 2, 2);
+    let mut h = host(&s, 0);
+    let n = h.image().plane_len();
+    let p = Plane::new(1, 1, 1);
+    for len in [0, 1, n - 1, n + 1, 2 * n] {
+        let mut f = vec![-7.5f32; len];
+        let r = h.read_plane_f32_into(p, &mut f);
+        assert!(matches!(r, Err(PluginError::Failed(_))), "{len}: {r:?}");
+        assert!(f.iter().all(|&v| v == -7.5), "{len}: written into");
+
+        let mut u = vec![0xabab_u16; len];
+        let r = h.read_plane_u16_into(p, &mut u);
+        assert!(matches!(r, Err(PluginError::Failed(_))), "{len}: {r:?}");
+        assert!(u.iter().all(|&v| v == 0xabab), "{len}: written into");
+    }
+
+    let mut f = vec![-7.5f32; n];
+    h.read_plane_f32_into(p, &mut f).unwrap();
+    assert_eq!(f[0], plane_tag(1, 1, 1));
+    assert!(f.iter().all(|&v| v != -7.5), "a sample was left unwritten");
+}
+
+/// A frame whose header claims more pixels than its file holds is refused
+/// before a plugin's buffer is grown for it, rather than sized from.
+///
+/// The `Vec` reads size their buffer from the host, and `image()` is only
+/// what frame 0's header says. The fuzz regressions claim planes of billions
+/// of samples over a few bytes; growing a buffer to that before the decode
+/// refused it would zero gigabytes, or end the process when the allocation
+/// failed. The host vets the frame first ([`HostContext::plane_len`]), as its
+/// own reads always have.
+#[test]
+fn a_plane_the_file_cannot_hold_is_refused_before_a_buffer_is_grown() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../fast-tiff-lib/tests/fuzz-regressions");
+    let mut claimed = 0;
+    for entry in std::fs::read_dir(&dir).expect("the fuzz regressions") {
+        let path = entry.unwrap().path();
+        let bytes = std::fs::read(&path).unwrap();
+        let Ok(s) = Document::from_bytes(bytes, path.clone(), false) else {
+            continue;
+        };
+        let mut h = host(&s, 0);
+        if h.image().plane_len() < 1 << 28 {
+            continue;
+        }
+        claimed += 1;
+        let p = Plane::new(0, 0, 0);
+        assert!(h.plane_len(p).is_err(), "{}", path.display());
+        let mut f: Vec<f32> = Vec::new();
+        assert!(h.read_plane_f32(p, &mut f).is_err(), "{}", path.display());
+        let mut u: Vec<u16> = Vec::new();
+        assert!(h.read_plane_u16(p, &mut u).is_err(), "{}", path.display());
+        assert_eq!(
+            (f.capacity(), u.capacity()),
+            (0, 0),
+            "{}: a buffer was grown for a plane the file cannot hold",
+            path.display()
+        );
+    }
+    assert!(claimed > 0, "no fixture claims a plane that large");
 }
 
 // ------------------------------------------------- Plot third axis, end to end

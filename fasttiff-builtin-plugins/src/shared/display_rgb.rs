@@ -14,7 +14,7 @@
 //! renderer's own float path quantizes it. Which case applies is read from
 //! [`ImageInfo::pixel_type`].
 
-use fasttiff_plugin_api::{HostContext, ImageInfo, PixelType, Plane, PluginError};
+use fasttiff_plugin_api::{HostContext, HostContextExt, ImageInfo, PixelType, Plane, PluginError};
 
 #[cfg(any(feature = "plugin-jpeg", feature = "plugin-png"))]
 pub(crate) fn displayed_rgb(

@@ -32,7 +32,7 @@ use crate::volume::{build_volume, DEFAULT_VOLUME_BUDGET};
 use crate::worker::CancelToken;
 use crate::{VolumeInputs, VolumeSettings};
 use fast_tiff_lib::{Compression, SampleType, StackMetaWrite, TiffWriter, WriterOptions};
-use fasttiff_plugin_api::{HostContext, Plane, VolumeMode, VolumeView};
+use fasttiff_plugin_api::{HostContext, HostContextExt, Plane, VolumeMode, VolumeView};
 use scivis_render::pack::{self, PackedVolume};
 use scivis_render::VolumeCaps;
 use std::path::{Path, PathBuf};

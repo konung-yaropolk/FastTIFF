@@ -83,6 +83,20 @@ impl TestHost {
         (p.t * (z * c) + p.z * c + p.c) * plane
     }
 
+    /// Plane `p` for a read into a buffer `len` long, refused as the
+    /// contract refuses one: out of range, or a buffer that is not a plane.
+    fn plane(&self, p: Plane, len: usize) -> Result<&[f32], PluginError> {
+        if !self.image.contains(p.c, p.z, p.t) {
+            return Err(PluginError::OutOfRange(format!("{p:?}")));
+        }
+        let n = self.image.plane_len();
+        if len != n {
+            return Err(PluginError::failed(format!("{len} is not a plane of {n}")));
+        }
+        let at = self.at(p);
+        Ok(&self.pixels[at..at + n])
+    }
+
     /// Overwrite one plane.
     pub(crate) fn set_plane(&mut self, p: Plane, data: &[f32]) {
         let at = self.at(p);
@@ -108,19 +122,15 @@ impl HostContext for TestHost {
     fn pending_params(&self) -> &Params {
         &self.pending
     }
-    fn read_plane_u16(&mut self, p: Plane, out: &mut Vec<u16>) -> Result<(), PluginError> {
-        let mut f = Vec::new();
-        self.read_plane_f32(p, &mut f)?;
-        *out = f.iter().map(|&v| v.clamp(0.0, 65535.0) as u16).collect();
+    fn read_plane_u16_into(&mut self, p: Plane, out: &mut [u16]) -> Result<(), PluginError> {
+        let plane = self.plane(p, out.len())?;
+        for (o, &v) in out.iter_mut().zip(plane) {
+            *o = v.clamp(0.0, 65535.0) as u16;
+        }
         Ok(())
     }
-    fn read_plane_f32(&mut self, p: Plane, out: &mut Vec<f32>) -> Result<(), PluginError> {
-        if !self.image.contains(p.c, p.z, p.t) {
-            return Err(PluginError::OutOfRange(format!("{p:?}")));
-        }
-        let at = self.at(p);
-        out.clear();
-        out.extend_from_slice(&self.pixels[at..at + self.image.plane_len()]);
+    fn read_plane_f32_into(&mut self, p: Plane, out: &mut [f32]) -> Result<(), PluginError> {
+        out.copy_from_slice(self.plane(p, out.len())?);
         Ok(())
     }
     fn progress(&mut self, _f: f32) -> bool {

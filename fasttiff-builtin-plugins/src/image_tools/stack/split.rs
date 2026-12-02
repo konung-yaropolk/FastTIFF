@@ -7,8 +7,8 @@
 
 use crate::shared::Store;
 use fasttiff_plugin_api::{
-    DisplayMode, DocumentResult, HostContext, ImageResult, Outcome, Params, Plane, Plugin,
-    PluginError, PluginInfo,
+    DisplayMode, DocumentResult, HostContext, HostContextExt, ImageResult, Outcome, Params, Plane,
+    Plugin, PluginError, PluginInfo,
 };
 
 /// Split every source channel into its own document.

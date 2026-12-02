@@ -461,12 +461,25 @@ impl HostContext for CHost {
         &self.info
     }
 
-    fn read_plane_u16(&mut self, plane: Plane, out: &mut Vec<u16>) -> Result<(), PluginError> {
-        let n = self.image.plane_len();
-        out.clear();
-        out.resize(n, 0);
-        // SAFETY: `out` holds exactly `n` writable `u16`s, and `n` is the
-        // plane length the host itself reported.
+    // The plugin's own slice goes to the host as it is: no clearing, no
+    // resizing, no buffer of this crate's in between. The host writes every
+    // sample of it and never reads what it held (`FtHost::read_plane_f32`),
+    // so what the plugin left in it from the last plane does not matter, and
+    // a `HostContextExt` read sizes it once per run rather than once per
+    // plane.
+    //
+    // `plane_len` is not overridden: the C table has no call that asks the
+    // host whether a plane can be read before a buffer is grown for it, so a
+    // `Vec` read sizes its buffer from `image()` — frame 0's header, as it
+    // always has — and the host's refusal of a plane the file cannot hold
+    // comes from the read itself.
+
+    fn read_plane_u16_into(&mut self, plane: Plane, out: &mut [u16]) -> Result<(), PluginError> {
+        fits_plane(out.len(), self.image.plane_len(), plane)?;
+        // SAFETY: `out` is a live, aligned slice of exactly the plane's
+        // `u16`s, initialised as every slice is, and it stays borrowed for
+        // the call; the host writes within the `cap` it is told and keeps no
+        // pointer past the return.
         let st = unsafe {
             (self.host.read_plane_u16)(
                 self.host.ctx,
@@ -474,17 +487,15 @@ impl HostContext for CHost {
                 plane.z as u64,
                 plane.t as u64,
                 out.as_mut_ptr(),
-                n as u64,
+                out.len() as u64,
             )
         };
         status_to_result(st, plane)
     }
 
-    fn read_plane_f32(&mut self, plane: Plane, out: &mut Vec<f32>) -> Result<(), PluginError> {
-        let n = self.image.plane_len();
-        out.clear();
-        out.resize(n, 0.0);
-        // SAFETY: as above.
+    fn read_plane_f32_into(&mut self, plane: Plane, out: &mut [f32]) -> Result<(), PluginError> {
+        fits_plane(out.len(), self.image.plane_len(), plane)?;
+        // SAFETY: as above, for `f32`.
         let st = unsafe {
             (self.host.read_plane_f32)(
                 self.host.ctx,
@@ -492,7 +503,7 @@ impl HostContext for CHost {
                 plane.z as u64,
                 plane.t as u64,
                 out.as_mut_ptr(),
-                n as u64,
+                out.len() as u64,
             )
         };
         status_to_result(st, plane)
@@ -596,6 +607,22 @@ fn sink_status(st: FtStatus, what: &str) -> Result<(), PluginError> {
             "the host could not {what} ({other:?})"
         ))),
     }
+}
+
+/// Refuse a buffer that is not one plane long, before the host is asked.
+///
+/// The C contract takes any buffer at least a plane long and writes the
+/// plane's worth; the Rust one promises that `Ok` wrote every sample of the
+/// slice. A longer slice would satisfy the first and break the second, with a
+/// tail the plugin thinks was read, so it goes no further than a shorter one.
+fn fits_plane(len: usize, plane_len: usize, plane: Plane) -> Result<(), PluginError> {
+    if len == plane_len {
+        return Ok(());
+    }
+    Err(PluginError::failed(format!(
+        "a buffer of {len} samples cannot hold plane (c{}, z{}, t{}), which has {plane_len}",
+        plane.c, plane.z, plane.t
+    )))
 }
 
 fn status_to_result(st: FtStatus, plane: Plane) -> Result<(), PluginError> {

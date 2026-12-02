@@ -24,20 +24,16 @@ fn frame(tiff: &TiffStack, ifd: usize) -> Result<Frame<'_>> {
         .with_context(|| format!("IFD {ifd} is past the {} this file has", tiff.frame_count()))
 }
 
-/// How many samples a plane of IFD `ifd` holds: the length
-/// [`plane_f32_into`] needs. The frame's size is vetted against its strips
-/// first, so a hostile header is refused here rather than sized from.
-pub(crate) fn plane_len(tiff: &TiffStack, ifd: usize) -> Result<usize> {
-    Ok(frame(tiff, ifd)?.plane_len(File)?)
-}
-
-/// Decode `(ifd, sample)` of `tiff` into `out`, exactly
-/// [`plane_len`] long, as `f32` in the file's own units.
+/// Decode `(ifd, sample)` of `tiff` into `out`, as `f32` in the file's own
+/// units. `out` must be exactly a plane of that IFD long
+/// ([`Frame::plane_len`] in [`File`] units); any other length is refused with
+/// nothing written.
 ///
 /// `scratch` is the caller's, kept from one plane to the next, so a run over
 /// a compressed stack decodes with no allocation once it is warm. Every
 /// sample of `out` is written, and none is read first, so it needs no
-/// clearing; on `Err` what it holds is unspecified.
+/// clearing — which is what lets a plugin's own buffer be `out`; on `Err`
+/// what it holds is unspecified.
 pub(crate) fn plane_f32_into(
     tiff: &TiffStack,
     ifd: usize,

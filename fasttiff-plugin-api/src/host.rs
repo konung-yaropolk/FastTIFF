@@ -18,8 +18,21 @@ use crate::PluginError;
 /// The host guarantees, for the whole run:
 ///   * [`image`](Self::image) and [`view`](Self::view) do not change;
 ///   * a plane that was in range stays in range;
-///   * every `read_*` either fills the buffer to exactly `plane_len()` or
-///     returns `Err` — never a short read.
+///   * every `read_*` either writes every sample of the buffer or returns
+///     `Err` — never a short read.
+///
+/// # Reading a plane
+///
+/// The reads an implementor provides take a slice exactly
+/// [`plane_len()`](ImageInfo::plane_len) long, and write into it: nothing is
+/// staged in host memory and copied across, and nothing in the buffer is
+/// read first, so it needs no clearing between planes. A slice of any other
+/// length is refused with nothing written.
+///
+/// Most plugins call the [`Vec`] forms in [`HostContextExt`] instead —
+/// `read_plane_f32(plane, &mut buf)` — which size the buffer to the plane
+/// and then read into it. They resize only when the length differs, so a
+/// buffer reused from plane to plane is allocated and zeroed once per run.
 ///
 /// # One thread, one call at a time
 ///
@@ -53,21 +66,49 @@ pub trait HostContext {
     /// Name, calibration, channel names, and the rest of the file's metadata.
     fn stack_info(&self) -> &StackInfo;
 
-    /// Decode one plane as `u16`.
+    /// Decode one plane as `u16` into `out`, which must be exactly
+    /// `image().plane_len()` long.
     ///
     /// 8-bit data is widened (`v << 8 | v`, matching how the viewer treats it),
     /// signed data is offset into unsigned, and 32- or 64-bit data — float or
     /// integer — is rescaled through the channel's contrast window
     /// ([`ChannelView`](crate::ChannelView), in the file's units). A plugin
     /// that needs the untouched values should use
-    /// [`read_plane_f32`](Self::read_plane_f32).
+    /// [`read_plane_f32_into`](Self::read_plane_f32_into).
     ///
-    /// `out` is resized to `image().plane_len()`.
-    fn read_plane_u16(&mut self, plane: Plane, out: &mut Vec<u16>) -> Result<(), PluginError>;
+    /// `Ok` means every sample of `out` was written. A slice of the wrong
+    /// length is an `Err` with nothing written; after any other `Err`, what
+    /// `out` holds is unspecified. What it held before is never read.
+    fn read_plane_u16_into(&mut self, plane: Plane, out: &mut [u16]) -> Result<(), PluginError>;
 
     /// Decode one plane as `f32`, in the file's own units — no windowing, no
-    /// rescaling. This is the one to process with.
-    fn read_plane_f32(&mut self, plane: Plane, out: &mut Vec<f32>) -> Result<(), PluginError>;
+    /// rescaling — into `out`, which must be exactly `image().plane_len()`
+    /// long. This is the one to process with.
+    ///
+    /// Written and refused as [`read_plane_u16_into`](Self::read_plane_u16_into)
+    /// is.
+    fn read_plane_f32_into(&mut self, plane: Plane, out: &mut [f32]) -> Result<(), PluginError>;
+
+    /// How long a buffer a read of `plane` takes — `image().plane_len()` —
+    /// or why the plane cannot be read, said before anything is allocated
+    /// for it.
+    ///
+    /// What the [`Vec`] reads in [`HostContextExt`] ask before they grow a
+    /// buffer. A host that can tell from the file that a plane cannot be
+    /// decoded — a header claiming more pixels than the file holds bytes for,
+    /// which is what a damaged or hostile file looks like — refuses here, so
+    /// a plugin is not made to allocate and zero a buffer of the size the
+    /// header claims only for the read to refuse it.
+    ///
+    /// Provided: a host that cannot tell answers `image().plane_len()`, which
+    /// is the length every read takes anyway, and leaves the refusal to the
+    /// read. A plugin across the C table is one of those: the table has no
+    /// call to ask this through, so `fasttiff-plugin`'s host keeps the
+    /// default.
+    fn plane_len(&self, plane: Plane) -> Result<usize, PluginError> {
+        let _ = plane;
+        Ok(self.image().plane_len())
+    }
 
     /// Report progress, `0.0..=1.0`.
     ///
@@ -215,7 +256,35 @@ pub trait HostContext {
 
 /// Convenience helpers, available on every `HostContext` and not part of what
 /// an implementor has to provide.
+///
+/// The plane reads here are the ones most plugins call: they take a [`Vec`]
+/// and size it to the plane, so a plugin need not know the plane's length
+/// before its first read. Each resizes only when the length differs — a
+/// buffer reused from plane to plane is allocated and zero-filled once per
+/// run, not once per plane — and then reads into it through the host's own
+/// slice read, so the host writes straight into the plugin's memory. A
+/// buffer that has to grow is grown to what the host's
+/// [`plane_len`](HostContext::plane_len) says, after it has had the chance to
+/// refuse the plane, and fallibly: a plane too large to allocate is an `Err`.
 pub trait HostContextExt: HostContext {
+    /// Decode one plane as `u16` into `out`, resized to `image().plane_len()`
+    /// if it is not that already. See
+    /// [`read_plane_u16_into`](HostContext::read_plane_u16_into) for what the
+    /// values are.
+    fn read_plane_u16(&mut self, plane: Plane, out: &mut Vec<u16>) -> Result<(), PluginError> {
+        fit(self, plane, out)?;
+        self.read_plane_u16_into(plane, out)
+    }
+
+    /// Decode one plane as `f32`, in the file's own units, into `out`,
+    /// resized to `image().plane_len()` if it is not that already. This is the
+    /// one to process with; see
+    /// [`read_plane_f32_into`](HostContext::read_plane_f32_into).
+    fn read_plane_f32(&mut self, plane: Plane, out: &mut Vec<f32>) -> Result<(), PluginError> {
+        fit(self, plane, out)?;
+        self.read_plane_f32_into(plane, out)
+    }
+
     /// Read the plane the viewer is currently showing for display channel 0 —
     /// the common case for a filter that just wants "the frame on screen".
     fn read_current_plane_f32(&mut self, out: &mut Vec<f32>) -> Result<(), PluginError> {
@@ -223,16 +292,20 @@ pub trait HostContextExt: HostContext {
         self.read_plane_f32(Plane::new(0, 0, t), out)
     }
 
-    /// Every plane of one timepoint, channel-major.
+    /// Every plane of one timepoint, in `xyczt` order: the channels of slice
+    /// 0, then those of slice 1, and so on.
+    ///
+    /// `out` keeps its buffers from one call to the next — it is resized to
+    /// the timepoint's plane count and each buffer read into as
+    /// [`read_plane_f32`](Self::read_plane_f32) does — so a plugin walking
+    /// the timepoints allocates once. After an `Err`, what it holds is
+    /// unspecified.
     fn read_timepoint_f32(&mut self, t: usize, out: &mut Vec<Vec<f32>>) -> Result<(), PluginError> {
         let info = self.image();
-        out.clear();
-        for z in 0..info.slices.max(1) {
-            for c in 0..info.channels.max(1) {
-                let mut buf = Vec::new();
-                self.read_plane_f32(Plane::new(c, z, t), &mut buf)?;
-                out.push(buf);
-            }
+        let (slices, channels) = (info.slices.max(1), info.channels.max(1));
+        out.resize_with(slices * channels, Vec::new);
+        for (i, buf) in out.iter_mut().enumerate() {
+            self.read_plane_f32(Plane::new(i % channels, i / channels, t), buf)?;
         }
         Ok(())
     }
@@ -245,3 +318,37 @@ pub trait HostContextExt: HostContext {
 }
 
 impl<T: HostContext + ?Sized> HostContextExt for T {}
+
+/// Make `out` the length a read of `plane` takes, keeping what it holds.
+///
+/// A buffer one plane long already is left alone, which is what makes a
+/// reused one free. Any other is sized by the host's
+/// [`plane_len`](HostContext::plane_len), so a plane the host can tell is
+/// unreadable is refused before it is allocated; and grown fallibly, so a
+/// length no allocation can hold — a header's claim the host could not check
+/// — is an `Err` rather than the end of the process. The read that follows
+/// writes every sample, so only a buffer that grows is zero-filled, and only
+/// in the part that is new.
+fn fit<H, T>(host: &H, plane: Plane, out: &mut Vec<T>) -> Result<(), PluginError>
+where
+    H: HostContext + ?Sized,
+    T: Copy + Default,
+{
+    if out.len() == host.image().plane_len() {
+        return Ok(());
+    }
+    let n = host.plane_len(plane)?;
+    if let Some(more) = n.checked_sub(out.len()) {
+        out.try_reserve_exact(more).map_err(|_| {
+            PluginError::failed(format!(
+                "a plane of {n} samples is more than this process can allocate"
+            ))
+        })?;
+    }
+    out.resize(n, T::default());
+    Ok(())
+}
+
+#[cfg(test)]
+#[path = "host_tests.rs"]
+mod tests;

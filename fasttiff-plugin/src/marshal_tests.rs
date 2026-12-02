@@ -1659,3 +1659,140 @@ fn a_dialog_host_cannot_be_streamed_to() {
     assert!(!h.streams_results());
     assert!(h.push_plane(PlaneRef::U8(&[0; 4])).is_err());
 }
+
+// ------------------------------------------- plane reads into the plugin's buffer
+
+/// What a host's plane readers were handed, read back through `ctx`.
+///
+/// `Cell`s behind a shared reference rather than a `&mut`, because the test
+/// looks at it between reads while the table still holds the pointer: under
+/// Miri a unique borrow used in between would retire the one the callbacks
+/// were given.
+#[derive(Default)]
+struct Handed {
+    calls: core::cell::Cell<usize>,
+    at: core::cell::Cell<usize>,
+    cap: core::cell::Cell<u64>,
+}
+
+/// # Safety
+/// `ctx` must be a live `Handed`, as `quiet_host` sets it.
+unsafe fn handed(ctx: *mut core::ffi::c_void, out: usize, cap: u64) {
+    // SAFETY: the caller's.
+    let seen = unsafe { &*(ctx as *const Handed) };
+    seen.calls.set(seen.calls.get() + 1);
+    seen.at.set(out);
+    seen.cap.set(cap);
+}
+
+/// A plane reader that says it read the plane and writes nothing at all:
+/// whatever the buffer holds after the call is what the plugin's side left
+/// in it.
+unsafe extern "C" fn quiet_f32(
+    ctx: *mut core::ffi::c_void,
+    _c: u64,
+    _z: u64,
+    _t: u64,
+    out: *mut f32,
+    cap: u64,
+) -> FtStatus {
+    // SAFETY: `quiet_host` points `ctx` at a live `Handed`.
+    unsafe { handed(ctx, out as usize, cap) };
+    FtStatus::Ok
+}
+unsafe extern "C" fn quiet_u16(
+    ctx: *mut core::ffi::c_void,
+    _c: u64,
+    _z: u64,
+    _t: u64,
+    out: *mut u16,
+    cap: u64,
+) -> FtStatus {
+    // SAFETY: as above.
+    unsafe { handed(ctx, out as usize, cap) };
+    FtStatus::Ok
+}
+
+/// A current host of one 2x2 plane whose readers are the quiet ones above,
+/// recording into `seen`.
+fn quiet_host(seen: &Handed) -> FtHost {
+    let mut t = answering_host(core::mem::size_of::<FtHost>());
+    t.ctx = seen as *const Handed as *mut core::ffi::c_void;
+    t.read_plane_f32 = quiet_f32;
+    t.read_plane_u16 = quiet_u16;
+    t
+}
+
+/// The bits every sample of a plugin's buffer starts with in these tests.
+const AB: u32 = 0xABAB_ABAB;
+
+/// The plugin's own buffer is what the host is given — its pointer, its
+/// length — and nothing on the plugin's side of the boundary writes it
+/// first: a host that writes nothing leaves 0xAB in every byte. That is what
+/// makes a buffer reused from plane to plane cost no clearing, and it is what
+/// the host's "never reads what `out` held" rests on from this side.
+///
+/// It failed while the reads took a `Vec` and ran `out.clear();
+/// out.resize(n, 0)` before every call: the host was handed zeros.
+#[test]
+fn a_plane_read_hands_the_host_the_plugins_own_buffer_untouched() {
+    use crate::api::{HostContext, HostContextExt, Plane};
+    let seen = Handed::default();
+    let table = quiet_host(&seen);
+    let full = Exactly::holding(&table, core::mem::size_of::<FtHost>());
+    // SAFETY: a complete, well-formed table of this build's own size, whose
+    // `ctx` outlives the host.
+    let mut h = unsafe { crate::host::CHost::new(full.as_ptr()) }.expect("a current host");
+    let p = Plane::new(0, 0, 0);
+
+    let mut f = vec![f32::from_bits(AB); 4];
+    h.read_plane_f32_into(p, &mut f).expect("read");
+    assert_eq!(seen.calls.get(), 1);
+    assert_eq!((seen.at.get(), seen.cap.get()), (f.as_ptr() as usize, 4));
+    assert!(f.iter().all(|v| v.to_bits() == AB), "{f:?}");
+
+    // The `Vec` form, over a buffer already a plane long: the same buffer,
+    // still as the plugin left it.
+    h.read_plane_f32(p, &mut f).expect("read");
+    assert_eq!(seen.calls.get(), 2);
+    assert_eq!(seen.at.get(), f.as_ptr() as usize);
+    assert!(f.iter().all(|v| v.to_bits() == AB), "{f:?}");
+
+    let mut u = vec![AB as u16; 4];
+    h.read_plane_u16_into(p, &mut u).expect("read");
+    h.read_plane_u16(p, &mut u).expect("read");
+    assert_eq!(seen.calls.get(), 4);
+    assert_eq!((seen.at.get(), seen.cap.get()), (u.as_ptr() as usize, 4));
+    assert!(u.iter().all(|&v| v == AB as u16), "{u:?}");
+}
+
+/// A slice that is not exactly one plane is refused before the host is
+/// asked, so nothing is written to it. Shorter would be a short read; longer
+/// would leave a tail that `Ok` claimed was read.
+#[test]
+fn a_slice_that_is_not_one_plane_is_refused_with_nothing_written() {
+    use crate::api::{HostContext, Plane, PluginError};
+    let seen = Handed::default();
+    let table = quiet_host(&seen);
+    let full = Exactly::holding(&table, core::mem::size_of::<FtHost>());
+    // SAFETY: as above.
+    let mut h = unsafe { crate::host::CHost::new(full.as_ptr()) }.expect("a current host");
+    let p = Plane::new(0, 0, 0);
+
+    for len in [0, 3, 5] {
+        let mut f = vec![f32::from_bits(AB); len];
+        let r = h.read_plane_f32_into(p, &mut f);
+        assert!(matches!(r, Err(PluginError::Failed(_))), "{len}: {r:?}");
+        assert!(f.iter().all(|v| v.to_bits() == AB));
+
+        let mut u = vec![AB as u16; len];
+        let r = h.read_plane_u16_into(p, &mut u);
+        assert!(matches!(r, Err(PluginError::Failed(_))), "{len}: {r:?}");
+        assert!(u.iter().all(|&v| v == AB as u16));
+    }
+    assert_eq!(
+        seen.calls.get(),
+        0,
+        "the host was asked about a buffer it could not fill"
+    );
+}

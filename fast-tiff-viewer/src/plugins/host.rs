@@ -14,7 +14,7 @@ use super::result::{ResultDest, ResultTiff, ResultWriter};
 use crate::dimensions::plane_index;
 use crate::display::Dims;
 use crate::document::Document;
-use fast_tiff_lib::units::Display;
+use fast_tiff_lib::units::{Display, File};
 use fast_tiff_lib::{DecodeScratch, SampleFormat, TiffStack};
 use std::sync::Arc;
 
@@ -49,7 +49,10 @@ pub struct StackHost {
     /// Only the reads that genuinely need an intermediate touch it. The
     /// common case — an uncompressed, native-order frame, which is what this
     /// library's own writer and ImageJ both produce — is read straight from
-    /// the memory map into the plugin's buffer and leaves this empty.
+    /// the memory map into the plugin's buffer and leaves this empty. That
+    /// buffer is the plugin's own memory, across the C boundary too: the
+    /// host's callbacks hand this the plugin's slice rather than one of their
+    /// own to copy from.
     scratch: DecodeScratch,
     /// The regions the user has drawn, if any. See
     /// [`HostContext::selection`](fasttiff_plugin_api::HostContext::selection).
@@ -350,8 +353,15 @@ impl HostContext for StackHost {
         self.animating
     }
 
-    fn read_plane_u16(&mut self, plane: Plane, out: &mut Vec<u16>) -> Result<(), PluginError> {
+    // Both reads decode straight into `out` — the plugin's own buffer, across
+    // the C boundary as well — and write every sample of it or fail. The
+    // decode checks `out` against the plane's length before it writes, so a
+    // frame whose size is not frame 0's (the `image()` every plugin sizes
+    // from) is refused rather than read short.
+
+    fn read_plane_u16_into(&mut self, plane: Plane, out: &mut [u16]) -> Result<(), PluginError> {
         let (ifd, sample) = self.locate(plane)?;
+        fits_plane(&self.image, plane, out.len())?;
         // The contrast window is what a 32- or 64-bit plane is rescaled
         // through. It is in the channel's own units, which for such a plane are
         // the values being rescaled, so it can be handed to the decoder as it
@@ -359,24 +369,50 @@ impl HostContext for StackHost {
         let units = Display {
             range: self.view.channels.get(plane.c).map(|c| (c.min, c.max)),
         };
-        let read = self.tiff.frame(ifd).and_then(|frame| {
-            fit(out, frame.plane_len(units)?);
-            frame.read_into(units, sample, &mut [&mut out[..]], &mut self.scratch)
-        });
+        let read = self
+            .tiff
+            .frame(ifd)
+            .and_then(|frame| frame.read_into(units, sample, &mut [out], &mut self.scratch));
         read.map(|_maps| ())
             .map_err(|e| decoding_failed(plane, &anyhow::Error::from(e)))
     }
 
-    fn read_plane_f32(&mut self, plane: Plane, out: &mut Vec<f32>) -> Result<(), PluginError> {
+    fn read_plane_f32_into(&mut self, plane: Plane, out: &mut [f32]) -> Result<(), PluginError> {
         let (ifd, sample) = self.locate(plane)?;
+        fits_plane(&self.image, plane, out.len())?;
         // One definition of a sample's value in the file's units, so a
         // plugin's mean and anything else measuring the same pixels cannot
         // disagree. See `crate::planes`.
-        let read = crate::planes::plane_len(&self.tiff, ifd).and_then(|n| {
-            fit(out, n);
-            crate::planes::plane_f32_into(&self.tiff, ifd, sample, out, &mut self.scratch)
+        crate::planes::plane_f32_into(&self.tiff, ifd, sample, out, &mut self.scratch)
+            .map_err(|e| decoding_failed(plane, &e))
+    }
+
+    /// The plane's frame, vetted against its strips before a plugin's buffer
+    /// is grown for it: a header claiming more pixels than the file holds is
+    /// refused here rather than sized from. Asked in the file's units, then in
+    /// the display's, so a depth only one of the reads takes (4-bit for one,
+    /// half floats for the other) is that read's to refuse; the length is the
+    /// same in both.
+    fn plane_len(&self, plane: Plane) -> Result<usize, PluginError> {
+        let (ifd, _) = self.locate(plane)?;
+        let vetted = self.tiff.frame(ifd).and_then(|frame| {
+            frame
+                .plane_len(File)
+                .or_else(|_| frame.plane_len(Display { range: None }))
         });
-        read.map_err(|e| decoding_failed(plane, &e))
+        let n = vetted.map_err(|e| decoding_failed(plane, &anyhow::Error::from(e)))?;
+        // A frame of another size than frame 0, which `image()` describes, is
+        // one the reads refuse; say so before the buffer is grown to it.
+        if n != self.image.plane_len() {
+            return Err(PluginError::failed(format!(
+                "plane (c{}, z{}, t{}) has {n} samples where the stack's planes have {}",
+                plane.c,
+                plane.z,
+                plane.t,
+                self.image.plane_len()
+            )));
+        }
+        Ok(n)
     }
 
     fn progress(&mut self, fraction: f32) -> bool {
@@ -454,14 +490,17 @@ impl HostContext for StackHost {
     }
 }
 
-/// Make `out` `n` long, as the plugin contract's `Vec` reads promise: resized
-/// only when it is not that already, so a plugin reading plane after plane
-/// into one buffer pays for its allocation and zero-fill once. The decode
-/// writes every sample, so what it held before does not matter.
-fn fit<T: Copy + Default>(out: &mut Vec<T>, n: usize) {
-    if out.len() != n {
-        out.resize(n, T::default());
+/// Refuse a buffer that is not one plane of `image` long, before the file is
+/// touched: the contract's slice reads take exactly `plane_len()` samples.
+fn fits_plane(image: &ImageInfo, plane: Plane, len: usize) -> Result<(), PluginError> {
+    let n = image.plane_len();
+    if len == n {
+        return Ok(());
     }
+    Err(PluginError::failed(format!(
+        "a buffer of {len} samples cannot hold plane (c{}, z{}, t{}), which has {n}",
+        plane.c, plane.z, plane.t
+    )))
 }
 
 /// A plane read's error, saying which plane.

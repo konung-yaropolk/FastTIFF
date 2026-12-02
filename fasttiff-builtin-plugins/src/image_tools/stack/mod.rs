@@ -40,7 +40,9 @@
 //! ordering has to be right.
 
 use crate::shared::{Store, Stored};
-use fasttiff_plugin_api::{HostContext, ImageInfo, ImageSpec, ImageStream, PluginError};
+use fasttiff_plugin_api::{
+    HostContext, HostContextExt, ImageInfo, ImageSpec, ImageStream, PluginError,
+};
 
 mod order;
 mod slices;

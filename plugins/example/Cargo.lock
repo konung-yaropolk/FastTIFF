@@ -174,7 +174,7 @@ dependencies = [
 
 [[package]]
 name = "fast-tiff-viewer"
-version = "0.28.5"
+version = "0.28.8"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -198,7 +198,7 @@ checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
 
 [[package]]
 name = "fasttiff-builtin-plugins"
-version = "0.28.7"
+version = "0.28.8"
 dependencies = [
  "anyhow",
  "fast-tiff-lib",
@@ -224,7 +224,7 @@ dependencies = [
 
 [[package]]
 name = "fasttiff-plugin"
-version = "0.28.2"
+version = "0.28.8"
 dependencies = [
  "fasttiff-plugin-abi",
  "fasttiff-plugin-api",
@@ -232,15 +232,15 @@ dependencies = [
 
 [[package]]
 name = "fasttiff-plugin-abi"
-version = "0.28.2"
+version = "0.28.8"
 
 [[package]]
 name = "fasttiff-plugin-api"
-version = "0.28.2"
+version = "0.28.8"
 
 [[package]]
 name = "fasttiff-plugin-example"
-version = "0.19.1"
+version = "0.28.8"
 dependencies = [
  "fast-tiff-viewer",
  "fasttiff-builtin-plugins",

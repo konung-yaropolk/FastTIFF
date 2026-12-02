@@ -3,8 +3,8 @@
 use super::{result_spec, Axis};
 use crate::shared::{Store, Stored};
 use fasttiff_plugin_api::{
-    HostContext, ImageInfo, ImageStream, Outcome, ParamDecl, ParamKind, Params, Plane, Plugin,
-    PluginError, PluginInfo, StreamTarget,
+    HostContext, HostContextExt, ImageInfo, ImageStream, Outcome, ParamDecl, ParamKind, Params,
+    Plane, Plugin, PluginError, PluginInfo, StreamTarget,
 };
 
 #[derive(Default)]

@@ -788,7 +788,7 @@ impl Plugin for Panics {
 ///
 /// # Units
 ///
-/// The file's own sample values, which is what [`HostContext::read_plane_f32`]
+/// The file's own sample values, which is what [`HostContextExt::read_plane_f32`]
 /// promises — deliberately not the display's units, because a trace rescaled by
 /// the contrast slider would move when the slider did while the specimen sat
 /// still. The x axis is seconds when the file states a frame interval and
