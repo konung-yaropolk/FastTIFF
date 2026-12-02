@@ -6,6 +6,7 @@
 #   scripts/ci-local.sh            every job CI runs on every push
 #   scripts/ci-local.sh --quick    skip the slow ones (web bundle, oir package)
 #   scripts/ci-local.sh --fuzz     also the fuzz jobs (needs nightly + cargo-fuzz)
+#   scripts/ci-local.sh --miri     also Miri on the plugin ABI (needs nightly + miri)
 #   scripts/ci-local.sh --list     print the step names and stop
 #   scripts/ci-local.sh NAME...    only the steps named (see --list)
 #
@@ -43,12 +44,14 @@ mkdir -p "$LOGS"
 
 QUICK=0
 FUZZ=0
+MIRI=0
 ONLY=()
 LIST=0
 for arg in "$@"; do
     case "$arg" in
         --quick) QUICK=1 ;;
         --fuzz) FUZZ=1 ;;
+        --miri) MIRI=1 ;;
         --list) LIST=1 ;;
         -h|--help) awk 'NR > 1 && !/^#/ { exit } NR > 1' "$SELF" | sed 's/^# \{0,1\}//'; exit 0 ;;
         -*) echo "unknown option: $arg" >&2; exit 2 ;;
@@ -76,17 +79,18 @@ wanted() {
     return 1
 }
 
-# step NAME [slow|fuzz|explicit] -- COMMAND...
+# step NAME [slow|fuzz|miri|explicit] -- COMMAND...
 step() {
     local name=$1; shift
     local kind=normal
-    if [ "$1" = slow ] || [ "$1" = fuzz ] || [ "$1" = explicit ]; then kind=$1; shift; fi
+    case "$1" in slow | fuzz | miri | explicit) kind=$1; shift ;; esac
     [ "$1" = -- ] && shift
     if [ $LIST -eq 1 ]; then printf '  %-22s %s\n' "$name" "$*"; return; fi
     wanted "$name" || return
     if [ ${#ONLY[@]} -eq 0 ]; then
         [ "$kind" = slow ] && [ $QUICK -eq 1 ] && return
         [ "$kind" = fuzz ] && [ $FUZZ -eq 0 ] && return
+        [ "$kind" = miri ] && [ $MIRI -eq 0 ] && return
         [ "$kind" = explicit ] && return
     fi
     run_step "$name" "$@"
@@ -240,11 +244,45 @@ fuzz() {
         -max_total_time="$seconds" -rss_limit_mb=2048 -malloc_limit_mb=512
 }
 
+# The unsafe code on both sides of the plugin C ABI, under Miri: the
+# contract's own helpers (fasttiff-plugin-abi), the SDK that builds and reads
+# its tables for a plugin (fasttiff-plugin), and the host's side, which loads a
+# library and answers its callbacks (fast-tiff-viewer's plugins::library; its
+# tests call plugins built in the test itself, with no library file). Every
+# table carries its size and grows only by appending, and a side that reads
+# past the end of a smaller one passes every ordinary test, reading whatever
+# lies next to it. Miri is what fails it, and its leak check is on for all
+# three.
+#
+# `cargo miri setup` comes first. It builds Miri's standard library if that is
+# not built yet, adding the rust-src component it is built from if the
+# toolchain lacks it. A test run would stop to ask before adding it, with the
+# question in this step's log and the step seemingly hung; setup does not ask.
+#
+# A filter that matches nothing passes with nothing run, which is what a
+# renamed module would quietly do, so it has to have run something. The run's
+# output goes through tee rather than into a variable, so CI shows it as it
+# comes.
+#
+# It needs nightly with its miri component, which the workflow installs (with
+# rust-src), as it does the fuzz jobs' nightly; so locally it runs only with
+# --miri or by name.
+plugin_abi_miri() {
+    cargo +nightly miri setup || return
+    cargo +nightly miri test -p fasttiff-plugin-abi -p fasttiff-plugin --lib || return
+    local seen="$LOGS/plugin-abi-miri-host.txt" rc
+    cargo +nightly miri test -p fast-tiff-viewer --lib plugins::library 2>&1 | tee "$seen"
+    rc=${PIPESTATUS[0]}
+    [ "$rc" -eq 0 ] || return "$rc"
+    grep -qE '^test result: ok\. [1-9]' "$seen" ||
+        { echo "no test of plugins::library ran"; return 1; }
+}
+
 EXAMPLE_LOCK=plugins/example/Cargo.lock
 lock_was_clean=0
 git diff --quiet -- "$EXAMPLE_LOCK" 2>/dev/null && lock_was_clean=1
 
-[ $LIST -eq 1 ] && echo "Steps (slow ones are skipped by --quick, fuzz ones need --fuzz, explicit ones need naming):"
+[ $LIST -eq 1 ] && echo "Steps (slow ones are skipped by --quick, fuzz ones need --fuzz, miri ones --miri, explicit ones need naming):"
 
 step ci-coverage         -- every_step_in_ci
 step pinned-paths        -- no_pinned_paths
@@ -277,6 +315,7 @@ step fmt                 -- cargo fmt --all --check
 step clippy              -- clippy_all
 step fuzz-open fuzz      -- fuzz tiff_open 120
 step fuzz-decode fuzz    -- fuzz tiff_decode 180
+step plugin-abi-miri miri -- plugin_abi_miri
 
 [ $LIST -eq 1 ] && exit 0
 

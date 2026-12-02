@@ -224,6 +224,25 @@ button is drawn as a label saying it needs a newer FastTIFF; everything else
 works. Minor 1.4 added the colour tables (`view().luts`) and a result's channel
 names, which an older host simply does not send.
 
+### Changing the boundary itself
+
+This is for work on the boundary rather than on a plugin: `fasttiff-plugin-abi`,
+this crate's `src/marshal.rs` and `src/host.rs`, and the host's side in
+`fast-tiff-viewer/src/plugins/library.rs`. Each side copies only as many bytes
+of a table as the other declared, and a slip there, such as copying a whole
+table out of an older host's smaller one, passes every ordinary test, reading
+whatever lies next to the table. Miri fails it. CI runs the tests of all three
+under Miri; run them before pushing such a change (nightly with its `miri` and
+`rust-src` components):
+
+```sh
+scripts/ci-local.sh plugin-abi-miri
+```
+
+A test of this kind allocates the table to exactly its declared size, as
+`Exactly` in `src/marshal_tests.rs` does: a larger allocation hides the
+over-read from Miri as well.
+
 ## Where plugins live
 
 There is no single folder — `plugins/` beside the executable is the Windows
