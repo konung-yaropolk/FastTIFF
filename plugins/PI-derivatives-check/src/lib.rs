@@ -45,8 +45,8 @@
 //! or a set of averages quietly containing a truncated one.
 
 use fasttiff_plugin::api::{
-    HostContext, ImageResult, Outcome, ParamDecl, ParamKind, Params, PixelType, Plane, PlaneData,
-    Plugin, PluginError, PluginInfo,
+    HostContext, HostContextExt, ImageResult, Outcome, ParamDecl, ParamKind, Params, PixelType,
+    Plane, PlaneData, Plugin, PluginError, PluginInfo,
 };
 
 pub mod filter;

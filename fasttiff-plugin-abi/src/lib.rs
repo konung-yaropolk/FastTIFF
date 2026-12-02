@@ -76,9 +76,11 @@
 //!
 //! **No allocator is shared.** The plugin never frees host memory and the host
 //! never frees plugin memory. Pixels flow host → plugin into a buffer the
-//! *plugin* allocated and sized; results flow plugin → host through a sink the
-//! host copies out of before the call returns. A plugin linked against a
-//! different `malloc` is therefore fine.
+//! *plugin* allocated, sized and initialised, which the host decodes straight
+//! into without ever reading what it held (see [`FtHost::read_plane_f32`]);
+//! results flow plugin → host through a sink the host copies out of before
+//! the call returns. A plugin linked against a different `malloc` is
+//! therefore fine.
 //!
 //! **Panics never unwind across the boundary.** Unwinding out of an
 //! `extern "C"` function is undefined behaviour, and this workspace builds with
@@ -630,8 +632,25 @@ pub struct FtHost {
     pub stack_path: unsafe extern "C" fn(ctx: *mut c_void) -> FtStr,
 
     /// Decode one plane as `f32`, in the file's own units, into a buffer the
-    /// **plugin** owns. `cap` must be at least `width * height`; the host
-    /// writes exactly that many and never more.
+    /// **plugin** owns.
+    ///
+    /// `out` must be non-null, aligned for `f32`, and point to `cap`
+    /// **initialised** `f32`s, which the plugin leaves alone until the call
+    /// returns; `cap` must be at least `width * height`. The host writes
+    /// exactly `width * height` of them, never more, and **never reads what
+    /// `out` held**: a sample it reads at all — a byte swap or a predictor
+    /// undone in place — it wrote earlier in the same call. So what the
+    /// buffer held does not matter, and one reused from plane to plane needs
+    /// no clearing; but it is read as well as written, so it must be ordinary
+    /// memory, not memory that may only be written. A null, misaligned or
+    /// short buffer is `BadArgument` with nothing written. On any other
+    /// failure what `out` holds is unspecified.
+    ///
+    /// Initialised rather than merely allocated because the host decodes into
+    /// it as a Rust slice, and a slice over uninitialised memory is undefined
+    /// behaviour in Rust's model whether or not it is ever read. A C plugin
+    /// zeroes a fresh buffer once (`calloc`, or `memset` after `malloc`) and
+    /// reuses it; one written by the last read is initialised already.
     pub read_plane_f32: unsafe extern "C" fn(
         ctx: *mut c_void,
         c: u64,
@@ -640,7 +659,8 @@ pub struct FtHost {
         out: *mut f32,
         cap: u64,
     ) -> FtStatus,
-    /// As [`read_plane_f32`](Self::read_plane_f32), in `u16` display units.
+    /// As [`read_plane_f32`](Self::read_plane_f32), in `u16` display units,
+    /// with `out` aligned for `u16` and the same rules for it.
     pub read_plane_u16: unsafe extern "C" fn(
         ctx: *mut c_void,
         c: u64,

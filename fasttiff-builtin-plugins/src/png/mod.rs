@@ -26,7 +26,8 @@ mod import;
 pub use import::PngImport;
 
 use fasttiff_plugin_api::{
-    ExportRequest, Exporter, FileType, HostContext, PixelType, Plane, PluginError, PluginInfo,
+    ExportRequest, Exporter, FileType, HostContext, HostContextExt, PixelType, Plane, PluginError,
+    PluginInfo,
 };
 use std::io::BufWriter;
 

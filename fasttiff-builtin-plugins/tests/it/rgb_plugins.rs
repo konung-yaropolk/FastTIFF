@@ -11,8 +11,8 @@ use fast_tiff_viewer::plugins::{describe_view, Registry, ResultDest, StackHost};
 use fast_tiff_viewer::Document;
 use fasttiff_builtin_plugins as builtin;
 use fasttiff_plugin_api::{
-    DisplayMode, HostContext, ImageResult, Outcome, ParamKind, ParamValue, Params, PixelType,
-    Plane, PlaneData, Plugin, PluginError, StreamTarget, VolumeMode, VolumeView,
+    DisplayMode, HostContext, HostContextExt, ImageResult, Outcome, ParamKind, ParamValue, Params,
+    PixelType, Plane, PlaneData, Plugin, PluginError, StreamTarget, VolumeMode, VolumeView,
 };
 use std::io::Cursor;
 

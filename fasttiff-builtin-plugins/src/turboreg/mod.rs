@@ -37,8 +37,8 @@ mod params;
 
 use super::shared::{self, Store, Stored};
 use fasttiff_plugin_api::{
-    HostContext, ImageSpec, ImageStream, Outcome, ParamDecl, Params, Plane, Plugin, PluginError,
-    PluginInfo,
+    HostContext, HostContextExt, ImageSpec, ImageStream, Outcome, ParamDecl, Params, Plane, Plugin,
+    PluginError, PluginInfo,
 };
 use turboreg_registration::{Backend, Batch, Error, Pass, Reference, Session, Wanted};
 
