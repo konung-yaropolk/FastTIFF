@@ -3,7 +3,14 @@
 /// The sample format a plane's pixels arrive in.
 ///
 /// This is the *file's* format, not the display's. A plugin that wants to work
-/// in one type regardless can always ask for `f32` and let the host convert.
+/// in one type regardless can always ask for `f32` and let the host convert;
+/// one that keeps the samples as they are reads them in this type with
+/// [`read_plane_native`](crate::HostContext::read_plane_native).
+///
+/// A file's depth is reported as the one of these that holds its every
+/// value: FastTIFF reports 4- and 8-bit unsigned samples as `U8` (4-bit
+/// palette indices one to a byte), signed 8-bit as `I16`, 16-bit integers as
+/// `U16` or `I16`, and 32- and 64-bit samples, integer or float, as `F32`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum PixelType {
     U8,

@@ -121,7 +121,7 @@ pub mod stream;
 
 pub use animation::{Animation, AnimationOutput, MovieResolution, Pose};
 pub use export::{ExportRequest, Exporter};
-pub use host::{HostContext, HostContextExt};
+pub use host::{HostContext, HostContextExt, NativeBuf, NativeMut};
 pub use image::{
     ChannelView, ImageInfo, Lut, PixelType, Plane, ViewParams, VolumeMode, VolumeView,
 };
@@ -149,4 +149,10 @@ pub const API_VERSION_MAJOR: u32 = 1;
 /// behind them. Carried by the C ABI's existing sink, so the ABI is unchanged.
 /// 5: [`Outcome::NewDocuments`] lets a plugin return several independent
 /// images, with each image carrying its own display LUTs.
-pub const API_VERSION_MINOR: u32 = 5;
+/// 6: planes read into the plugin's own memory. The reads a host provides
+/// take a slice ([`HostContext::read_plane_f32_into`] and
+/// [`HostContext::read_plane_u16_into`]), with the `Vec` forms in
+/// [`HostContextExt`]; and [`HostContext::read_plane_native`], with
+/// [`NativeMut`], [`NativeBuf`] and [`HostContextExt::read_plane_native_buf`],
+/// reads a plane in the stack's own type, carried by the C ABI's minor 8.
+pub const API_VERSION_MINOR: u32 = 6;
