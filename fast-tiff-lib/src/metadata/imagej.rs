@@ -18,13 +18,14 @@
 //!    match before trusting the block.
 //!
 //! The block's overlay (`over` entries, one ImageJ `.roi` each) is read too:
-//! its point ROIs become [`StackMeta::overlay`]. Other shapes are dropped.
+//! its point ROIs become [`StackMeta::overlay`]. The original records,
+//! including non-point shapes, are retained in drawing order.
 //!
 //! The write side is two functions, one per tag. [`serialize`] renders the
 //! `key=value` description (the display range goes there, as `min=`/`max=`);
 //! `serialize_ij_metadata` renders the binary block, which this crate writes
-//! for two things the text cannot carry — per-channel LUTs and an overlay of
-//! point ROIs (see [`super::roi`]). Its ranges, labels and info entries are
+//! for per-channel LUTs, overlay ROIs and the active selection.
+//! Its ranges, labels and info entries are
 //! read but never written.
 
 use super::roi::{point_rois_from_imagej, PointRoi};
@@ -179,6 +180,8 @@ pub fn parse(
     // left over from before the file was reduced to fewer channels).
     let mut has_explicit_luts = false;
     let mut overlay = Vec::new();
+    let mut overlay_records = Vec::new();
+    let mut selection_roi = None;
     if let (Some(data), Some(counts)) = (ij_metadata, ij_metadata_counts) {
         // Byte order is self-describing (the block's magic), so one call.
         if let Some(blocks) = try_parse_ij_blocks(data, counts) {
@@ -213,6 +216,8 @@ pub fn parse(
             // The overlay's points, whatever the channel count: a position is
             // an IFD of the file, not a channel.
             overlay = blocks.overlay;
+            overlay_records = blocks.overlay_records;
+            selection_roi = blocks.selection_roi;
         }
     }
 
@@ -233,6 +238,8 @@ pub fn parse(
         has_explicit_luts,
         source_format: MetadataFormat::ImageJ,
         overlay,
+        overlay_records,
+        selection_roi,
     }
 }
 
@@ -362,14 +369,13 @@ fn owns(line: &str) -> bool {
 /// the overlay over the image.
 ///
 /// Emitted in the little-endian form this crate's writer uses: the `JIJI`
-/// magic, then one directory entry per type present — `stul` (`luts`) and then
-/// `revo` (`over`), byte-reversed for little-endian, each with its count —
+/// magic, then one directory entry per type present (LUTs, active selection,
+/// overlay), byte-reversed for little-endian, each with its count —
 /// then the bodies in the same order: a 768-byte planar R,G,B block per
 /// channel, then each ROI's `.roi` bytes verbatim (those are big-endian
 /// whatever the file is: `RoiEncoder` output, which ImageJ reads as-is). LUTs
 /// before overlay is ImageJ's own order (info, labels, ranges, luts, plot, roi,
-/// overlay, properties). The header is 12 or 20 bytes, well inside the 804 the
-/// readers allow.
+/// overlay, properties).
 ///
 /// Returns `(blob, byte_counts)` for the two tags — `byte_counts` is
 /// `[header, 768…, roi length…]` — or `None` when there is neither. The exact
@@ -378,8 +384,9 @@ fn owns(line: &str) -> bool {
 pub(crate) fn serialize_ij_metadata(
     luts: &[[[u8; 3]; 256]],
     overlay: &[Vec<u8>],
+    selection: Option<&[u8]>,
 ) -> Option<(Vec<u8>, Vec<u32>)> {
-    if luts.is_empty() && overlay.is_empty() {
+    if luts.is_empty() && overlay.is_empty() && selection.is_none() {
         return None;
     }
     // Header: the magic, then (type, count) per type present.
@@ -388,6 +395,10 @@ pub(crate) fn serialize_ij_metadata(
     if !luts.is_empty() {
         blob.extend_from_slice(b"stul"); // "luts" reversed for little-endian
         blob.extend_from_slice(&(luts.len() as u32).to_le_bytes());
+    }
+    if selection.is_some() {
+        blob.extend_from_slice(b" ior");
+        blob.extend_from_slice(&1u32.to_le_bytes());
     }
     if !overlay.is_empty() {
         blob.extend_from_slice(b"revo"); // "over" reversed for little-endian
@@ -402,6 +413,10 @@ pub(crate) fn serialize_ij_metadata(
         blob.extend(lut.iter().map(|px| px[2])); // 256 B
         byte_counts.push((blob.len() - start) as u32); // 768
     }
+    if let Some(roi) = selection {
+        blob.extend_from_slice(roi);
+        byte_counts.push(roi.len() as u32);
+    }
     for roi in overlay {
         blob.extend_from_slice(roi);
         byte_counts.push(roi.len() as u32);
@@ -414,17 +429,16 @@ struct IjBlocks {
     luts: Vec<[[u8; 3]; 256]>,
     /// The point ROIs of the `over` entries, in order.
     overlay: Vec<PointRoi>,
+    overlay_records: Vec<std::sync::Arc<[u8]>>,
+    selection_roi: Option<std::sync::Arc<[u8]>>,
 }
 
 /// Best-effort parse of the IJMetadata directory format. Returns `None` on any
 /// structural inconsistency rather than guessing — callers fall back to
 /// defaults in that case. See module docs for the honesty caveat here.
 ///
-/// A block is worth returning when it has ranges, LUTs or overlay points. The
-/// last alone is common: ImageJ saves a grey stack with an overlay as `info`
-/// and `over` entries and nothing else. An `over` entry that is not a point
-/// ROI, or not a readable one, adds nothing and costs the rest nothing — the
-/// directory's byte counts, not the entry, say where the next one starts.
+/// Extract ranges, LUTs, the active selection and overlay entries. The byte
+/// counts delimit each entry independently of its geometry.
 fn try_parse_ij_blocks(data: &[u8], byte_counts: &[u32]) -> Option<IjBlocks> {
     if byte_counts.is_empty() {
         return None;
@@ -472,6 +486,8 @@ fn try_parse_ij_blocks(data: &[u8], byte_counts: &[u32]) -> Option<IjBlocks> {
     let mut ranges: Option<Vec<(f64, f64)>> = None;
     let mut luts: Vec<[[u8; 3]; 256]> = Vec::new();
     let mut overlay: Vec<PointRoi> = Vec::new();
+    let mut overlay_records = Vec::new();
+    let mut selection_roi = None;
 
     for (code, n) in plan {
         for _ in 0..n {
@@ -503,13 +519,26 @@ fn try_parse_ij_blocks(data: &[u8], byte_counts: &[u32]) -> Option<IjBlocks> {
                         luts.push(lut);
                     }
                 // One `.roi` per entry, big-endian whatever the block's order.
-                b"over" => overlay.extend(point_rois_from_imagej(block)),
+                b"over" if block.starts_with(b"Iout") && block.len() >= 64 && block[6] != 10 => overlay_records.push(block.into()),
+                b"over" => {
+                    let points = point_rois_from_imagej(block);
+                    if !points.is_empty() {
+                        overlay_records.push(block.into());
+                        overlay.extend(points);
+                    }
+                }
+                b"roi " if block.starts_with(b"Iout") && block.len() >= 64 => selection_roi = Some(block.into()),
                 _ => { /* info / labl / roi / plot: not needed for rendering */ }
             }
         }
     }
 
-    if ranges.is_none() && luts.is_empty() && overlay.is_empty() {
+    if ranges.is_none()
+        && luts.is_empty()
+        && overlay.is_empty()
+        && overlay_records.is_empty()
+        && selection_roi.is_none()
+    {
         return None;
     }
     if cursor != data.len() {
@@ -521,7 +550,18 @@ fn try_parse_ij_blocks(data: &[u8], byte_counts: &[u32]) -> Option<IjBlocks> {
         ranges,
         luts,
         overlay,
+        overlay_records,
+        selection_roi,
     })
+}
+
+/// The private tags may accompany an ordinary TIFF or an OME description.
+pub(super) fn read_regions(meta: &mut StackMeta, data: &[u8], counts: &[u32]) {
+    if let Some(blocks) = try_parse_ij_blocks(data, counts) {
+        meta.overlay = blocks.overlay;
+        meta.overlay_records = blocks.overlay_records;
+        meta.selection_roi = blocks.selection_roi;
+    }
 }
 
 #[cfg(test)]

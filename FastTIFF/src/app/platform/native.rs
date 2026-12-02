@@ -94,6 +94,22 @@ impl Platform for Desktop {
                 .filter_map(|f| f.path.clone())
                 .collect()
         });
+        // Attachments belong to the current document, including when several
+        // ROI files arrive in a single drop.
+        #[cfg(feature = "plugin-roi-overlay")]
+        let (mut opened, dropped) = {
+            let (attachments, images): (Vec<_>, Vec<_>) = dropped
+                .into_iter()
+                .partition(|p| fasttiff_builtin_plugins::roi_overlay::accepts(p));
+            (
+                attachments
+                    .into_iter()
+                    .map(Opened::Path)
+                    .collect::<Vec<_>>(),
+                images,
+            )
+        };
+        #[cfg(not(feature = "plugin-roi-overlay"))]
         let mut opened = Vec::new();
         opened.extend(
             crate::process::open_all(&dropped)

@@ -99,6 +99,10 @@ pub struct StackMeta {
     /// are left out. Empty when there is no overlay, and for a file that is not
     /// ImageJ's: only that dialect has one.
     pub overlay: Vec<roi::PointRoi>,
+    /// Encoded ImageJ overlay entries in drawing order, including point styles.
+    pub overlay_records: Vec<std::sync::Arc<[u8]>>,
+    /// ImageJ's active selection (the separate `roi ` metadata entry).
+    pub selection_roi: Option<std::sync::Arc<[u8]>>,
 }
 
 impl StackMeta {
@@ -134,6 +138,8 @@ impl StackMeta {
             has_explicit_luts: false,
             source_format,
             overlay: Vec::new(),
+            overlay_records: Vec::new(),
+            selection_roi: None,
         }
     }
 
@@ -167,7 +173,7 @@ impl StackMeta {
 /// text. `x/y_resolution` are the TIFF resolution tags (pixels per unit); a
 /// dialect that carries its own pixel size (OME) prefers that and treats these
 /// as a fallback. `ij_metadata`/`ij_metadata_counts` are the binary IJMetadata
-/// block, only consulted on the ImageJ path.
+/// block. Overlay and active-selection entries can accompany any description.
 pub fn parse(
     description: Option<&str>,
     ij_metadata: Option<&[u8]>,
@@ -176,7 +182,7 @@ pub fn parse(
     x_resolution: Option<f64>,
     y_resolution: Option<f64>,
 ) -> StackMeta {
-    match detect(description) {
+    let mut meta = match detect(description) {
         MetadataFormat::Ome => {
             // OME-XML: fall back to the neutral inferred meta if the XML turns
             // out to be malformed, rather than failing the whole open.
@@ -188,14 +194,16 @@ pub fn parse(
             )
             .unwrap_or_else(|| StackMeta::inferred(total_ifds, MetadataFormat::None))
         }
-        MetadataFormat::ImageJ => imagej::parse(
-            description,
-            ij_metadata,
-            ij_metadata_counts,
-            total_ifds,
-            x_resolution,
-            y_resolution,
-        ),
+        MetadataFormat::ImageJ => {
+            return imagej::parse(
+                description,
+                ij_metadata,
+                ij_metadata_counts,
+                total_ifds,
+                x_resolution,
+                y_resolution,
+            )
+        }
         // No recognized dialect: neutral inferred metadata, but still honor the
         // TIFF resolution tags so a plain calibrated TIFF reports pixel size.
         _ => {
@@ -204,7 +212,11 @@ pub fn parse(
             meta.pixel_height = resolution_to_pixel(y_resolution);
             meta
         }
+    };
+    if let (Some(data), Some(counts)) = (ij_metadata, ij_metadata_counts) {
+        imagej::read_regions(&mut meta, data, counts);
     }
+    meta
 }
 
 /// Classify a description string by dialect. OME-XML is checked first: an
@@ -276,6 +288,7 @@ pub struct StackMetaWrite {
     /// Overlay ROIs, already in ImageJ's `.roi` encoding — see
     /// [`overlay`](Self::overlay).
     pub(crate) overlay: Vec<Vec<u8>>,
+    pub(crate) selection_roi: Option<std::sync::Arc<[u8]>>,
 }
 
 impl StackMetaWrite {
@@ -299,6 +312,7 @@ impl StackMetaWrite {
             extra: Vec::new(),
             trailing: None,
             overlay: Vec::new(),
+            selection_roi: None,
         }
     }
 
@@ -442,6 +456,17 @@ impl StackMetaWrite {
                 .filter(|r| !r.points.is_empty())
                 .map(|r| r.to_imagej_bytes()),
         );
+        self
+    }
+
+    /// Carry encoded ImageJ shapes and its active selection through a TIFF save.
+    pub fn imagej_regions(
+        mut self,
+        shapes: &[std::sync::Arc<[u8]>],
+        selection: Option<std::sync::Arc<[u8]>>,
+    ) -> Self {
+        self.overlay.extend(shapes.iter().map(|s| s.to_vec()));
+        self.selection_roi = selection;
         self
     }
 

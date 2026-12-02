@@ -61,7 +61,8 @@ fn ij_metadata_luts_round_trip_and_carry_the_magic() {
         red[i] = [i as u8, 0, 0];
         green[i] = [0, i as u8, 0];
     }
-    let (blob, counts) = serialize_ij_metadata(&[red, green], &[]).expect("two LUTs → a block");
+    let (blob, counts) =
+        serialize_ij_metadata(&[red, green], &[], None).expect("two LUTs → a block");
 
     // The blob must start with the (little-endian) ImageJ magic, and the
     // byte-count layout is [header(12), 768, 768].
@@ -75,7 +76,7 @@ fn ij_metadata_luts_round_trip_and_carry_the_magic() {
     assert_eq!(blocks.luts[1][255], [0, 255, 0]);
 
     // No LUTs → no block.
-    assert!(serialize_ij_metadata(&[], &[]).is_none());
+    assert!(serialize_ij_metadata(&[], &[], None).is_none());
 }
 
 /// Two overlay ROIs, as the point counter hands them over: one on two slices,
@@ -123,7 +124,7 @@ fn luts_and_rois() -> (Vec<[[u8; 3]; 256]>, Vec<Vec<u8>>) {
 #[test]
 fn ij_metadata_carries_luts_then_the_overlay() {
     let (luts, rois) = luts_and_rois();
-    let (blob, counts) = serialize_ij_metadata(&luts, &rois).expect("a block");
+    let (blob, counts) = serialize_ij_metadata(&luts, &rois, None).expect("a block");
 
     // "JIJI", then ("luts", 2) and ("over", 2), codes byte-reversed and
     // counts little-endian as the file is.
@@ -152,7 +153,7 @@ fn ij_metadata_carries_luts_then_the_overlay() {
 #[test]
 fn a_block_with_an_overlay_yields_its_luts_and_its_points() {
     let (luts, rois) = luts_and_rois();
-    let (blob, counts) = serialize_ij_metadata(&luts, &rois).unwrap();
+    let (blob, counts) = serialize_ij_metadata(&luts, &rois, None).unwrap();
     let blocks = try_parse_ij_blocks(&blob, &counts).expect("luts + over must parse");
     assert_eq!(blocks.luts.len(), 2);
     assert_eq!(blocks.luts[0][255], [255, 0, 0]);
@@ -180,7 +181,7 @@ fn a_block_with_an_overlay_yields_its_luts_and_its_points() {
 #[test]
 fn an_overlay_without_luts_is_a_block_of_its_own() {
     let (_, rois) = luts_and_rois();
-    let (blob, counts) = serialize_ij_metadata(&[], &rois).expect("an overlay → a block");
+    let (blob, counts) = serialize_ij_metadata(&[], &rois, None).expect("an overlay → a block");
     assert_eq!(&blob[..12], b"JIJIrevo\x02\0\0\0");
     assert_eq!(counts, vec![12, rois[0].len() as u32, rois[1].len() as u32]);
     let blocks = try_parse_ij_blocks(&blob, &counts).expect("an overlay alone must parse");
@@ -254,7 +255,7 @@ fn an_unreadable_overlay_entry_is_skipped_and_the_rest_read() {
         Vec::new(),
         rois[1].clone(),
     ];
-    let (blob, counts) = serialize_ij_metadata(&luts, &entries).unwrap();
+    let (blob, counts) = serialize_ij_metadata(&luts, &entries, None).unwrap();
     let blocks = try_parse_ij_blocks(&blob, &counts).expect("the block is sound");
     assert_eq!(blocks.luts.len(), 2, "the LUTs before them are read");
     assert_eq!(
@@ -264,7 +265,7 @@ fn an_unreadable_overlay_entry_is_skipped_and_the_rest_read() {
     );
 
     // Nothing readable at all, and nothing else: no block worth having.
-    let (blob, counts) = serialize_ij_metadata(&[], &[b"junk".to_vec()]).unwrap();
+    let (blob, counts) = serialize_ij_metadata(&[], &[b"junk".to_vec()], None).unwrap();
     assert!(try_parse_ij_blocks(&blob, &counts).is_none());
 }
 
@@ -274,6 +275,22 @@ fn parser_requires_the_magic() {
     // rejected, so we can't silently misread non-ImageJ bytes.
     let bogus = vec![b'r', b'a', b'n', b'g', 0, 0, 0, 1, 1, 2, 3, 4];
     assert!(try_parse_ij_blocks(&bogus, &[8, 4]).is_none());
+}
+
+#[test]
+fn active_selection_and_overlay_are_distinct_even_without_a_description() {
+    let mut selection = vec![0; 64];
+    selection[..4].copy_from_slice(b"Iout");
+    selection[6] = 2;
+    let mut shape = selection.clone();
+    shape[6] = 1;
+    let (data, counts) =
+        serialize_ij_metadata(&[], std::slice::from_ref(&shape), Some(&selection)).unwrap();
+    for description in [None, Some("ImageJ=1.54\nimages=1\n")] {
+        let meta = super::super::parse(description, Some(&data), Some(&counts), 1, None, None);
+        assert_eq!(meta.selection_roi.as_deref(), Some(selection.as_slice()));
+        assert_eq!(meta.overlay_records[0].as_ref(), shape.as_slice());
+    }
 }
 
 /// A carried-over description cannot redescribe the file it is carried into.

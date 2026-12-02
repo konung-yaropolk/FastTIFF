@@ -52,6 +52,8 @@ pub(super) enum UiCommand {
     Export(usize),
     /// Open the point counter, or raise it.
     OpenPointCounter,
+    #[cfg(feature = "plugin-roi-overlay")]
+    Regions(super::roi_overlay::Action),
     /// Take back the last edit of the canvas tools that keep an undo history:
     /// the point counter's.
     UndoTool,
@@ -231,6 +233,8 @@ impl UiCommand {
             UiCommand::OpenPluginFolder => (Toolbar, 3),
             UiCommand::StartPlugin(_) | UiCommand::Export(_) => (Toolbar, 4),
             UiCommand::OpenPointCounter => (Toolbar, 5),
+            #[cfg(feature = "plugin-roi-overlay")]
+            UiCommand::Regions(_) => (Toolbar, 5),
             // The chords, copy first, as the keys are read.
             UiCommand::Copy(Via::Hotkey) => (ToolWindows, 0),
             UiCommand::UndoTool => (ToolWindows, 1),
@@ -349,6 +353,8 @@ impl super::ViewerApp {
             UiCommand::Export(index) => self.ask_export(index),
             UiCommand::StartPlugin(index) => self.start_plugin(index),
             UiCommand::OpenPointCounter => self.open_point_counter(at.ctx),
+            #[cfg(feature = "plugin-roi-overlay")]
+            UiCommand::Regions(action) => self.roi_action(action, at.ctx),
             // Ctrl/Cmd+Z while the main window has the keyboard. The counter's
             // own window takes the chord when it has the keyboard instead — see
             // `point_counter::counter_window`.

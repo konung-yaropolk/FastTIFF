@@ -17,6 +17,8 @@ pub(super) enum MenuAction {
     Export(usize),
     /// Open the point counter, the app's own tool (see `point_counter`).
     PointCounter,
+    #[cfg(feature = "plugin-roi-overlay")]
+    Regions(super::roi_overlay::Action),
     /// Open the folder plugins are installed into, where there is one to
     /// open — see [`plugins_menu`].
     OpenPluginFolder,
@@ -31,14 +33,17 @@ const ANALYSIS: &str = "Analysis";
 #[derive(Clone, Copy)]
 enum Item<'a> {
     Plugin(usize, &'a PluginInfo),
-    PointCounter,
+    DocumentTools,
 }
 
 impl Item<'_> {
     fn name(&self) -> &str {
         match self {
             Item::Plugin(_, info) => &info.name,
-            Item::PointCounter => super::point_counter::NAME,
+            #[cfg(not(feature = "plugin-roi-overlay"))]
+            Item::DocumentTools => super::point_counter::NAME,
+            #[cfg(feature = "plugin-roi-overlay")]
+            Item::DocumentTools => fasttiff_builtin_plugins::roi_overlay::MENU,
         }
     }
 }
@@ -67,7 +72,7 @@ fn with_app_tools<'a>(
         groups.insert(at, (ANALYSIS, Vec::new()));
     }
     let items = &mut groups[at].1;
-    let tool = Item::PointCounter;
+    let tool = Item::DocumentTools;
     let at = items.partition_point(|item| item.name() < tool.name());
     items.insert(at, tool);
     groups
@@ -101,7 +106,30 @@ pub(super) fn plugins_menu(
                     Item::Plugin(i, info) => {
                         entry(ui, info).clicked().then_some(MenuAction::Run(i))
                     }
-                    Item::PointCounter => ui
+                    #[cfg(feature = "plugin-roi-overlay")]
+                    Item::DocumentTools => {
+                        let mut chosen = None;
+                        ui.menu_button(item.name(), |ui| {
+                            for &(title, action) in fasttiff_builtin_plugins::roi_overlay::COMMANDS
+                            {
+                                if ui
+                                    .add_enabled(has_stack, egui::Button::new(title))
+                                    .on_disabled_hover_text("Open an image first")
+                                    .clicked()
+                                {
+                                    chosen = Some(match action {
+                                        super::roi_overlay::Action::PointCounter => {
+                                            MenuAction::PointCounter
+                                        }
+                                        action => MenuAction::Regions(action),
+                                    });
+                                }
+                            }
+                        });
+                        chosen
+                    }
+                    #[cfg(not(feature = "plugin-roi-overlay"))]
+                    Item::DocumentTools => ui
                         .add_enabled(has_stack, egui::Button::new(item.name()))
                         .on_hover_text(
                             "Click on the image to count points, in named groups; export \

@@ -30,7 +30,7 @@ fn the_point_counter_makes_its_submenu_in_sorted_place() {
         layout(&with_app_tools(groups)),
         vec![
             ("", vec!["Invert".to_string()]),
-            ("Analysis", vec!["Point counter".to_string()]),
+            ("Analysis", vec![Item::DocumentTools.name().to_string()]),
             ("Filters", vec!["Gauss".to_string()]),
             ("Stack", vec!["Z".to_string()]),
         ]
@@ -44,26 +44,22 @@ fn the_point_counter_joins_the_analysis_plugins_in_name_order() {
     let (a, z) = (info("Derivatives", "Analysis"), info("Profile", "Analysis"));
     let groups = vec![("Analysis", vec![(4, &a), (7, &z)])];
     let merged = with_app_tools(groups);
-    assert_eq!(
-        layout(&merged),
-        vec![(
-            "Analysis",
-            vec![
-                "Derivatives".to_string(),
-                "Point counter".to_string(),
-                "Profile".to_string(),
-            ]
-        )]
-    );
-    let indices: Vec<Option<usize>> = merged[0]
+    let mut names = vec![
+        a.name.clone(),
+        z.name.clone(),
+        Item::DocumentTools.name().to_owned(),
+    ];
+    names.sort();
+    assert_eq!(layout(&merged), vec![("Analysis", names)]);
+    let indices: Vec<_> = merged[0]
         .1
         .iter()
-        .map(|item| match item {
+        .filter_map(|item| match item {
             Item::Plugin(i, _) => Some(*i),
-            Item::PointCounter => None,
+            Item::DocumentTools => None,
         })
         .collect();
-    assert_eq!(indices, vec![Some(4), None, Some(7)]);
+    assert_eq!(indices, [4, 7]);
 }
 
 /// No plugins at all — `plugins-none`, nothing installed — still lists it.
@@ -71,7 +67,7 @@ fn the_point_counter_joins_the_analysis_plugins_in_name_order() {
 fn the_point_counter_is_listed_with_no_plugins() {
     assert_eq!(
         layout(&with_app_tools(Vec::new())),
-        vec![("Analysis", vec!["Point counter".to_string()])]
+        vec![("Analysis", vec![Item::DocumentTools.name().to_string()])]
     );
 }
 
@@ -84,7 +80,7 @@ fn every_plugin_is_still_listed_beside_the_counter() {
     let all: Vec<&Item> = merged.iter().flat_map(|(_, items)| items).collect();
     let counters = all
         .iter()
-        .filter(|i| matches!(i, Item::PointCounter))
+        .filter(|i| matches!(i, Item::DocumentTools))
         .count();
     assert_eq!(counters, 1);
     assert_eq!(all.len(), registry.len() + 1);

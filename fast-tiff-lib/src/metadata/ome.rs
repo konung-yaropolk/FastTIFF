@@ -102,6 +102,8 @@ pub fn parse(
         source_format: MetadataFormat::Ome,
         // An overlay is an ImageJ `IJMetadata` thing; OME's ROIs are not read.
         overlay: Vec::new(),
+        overlay_records: Vec::new(),
+        selection_roi: None,
     })
 }
 
