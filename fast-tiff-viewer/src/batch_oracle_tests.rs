@@ -154,7 +154,7 @@ fn synthetic() -> Vec<(String, Vec<u8>)> {
     out
 }
 
-fn every_file() -> Vec<(String, Vec<u8>)> {
+pub(crate) fn every_file() -> Vec<(String, Vec<u8>)> {
     let mut all = files_in(&lib_dir("tests/fixtures"));
     all.extend(files_in(&lib_dir("tests/fuzz-regressions")));
     all.extend(files_in(&lib_dir("fuzz/seeds")));
@@ -218,7 +218,7 @@ fn digest_volume(built: &Option<PackedVolume>, h: &mut Fnv) {
 
 // ------------------------------------------------------------------ cases
 
-const VIEW: VolumeView = VolumeView {
+pub(crate) const VIEW: VolumeView = VolumeView {
     mode: VolumeMode::Mip,
     density: 1.0,
     iso: 0.5,

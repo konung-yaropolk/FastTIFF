@@ -2,7 +2,7 @@
 //! checkbox that decides where a result goes.
 
 use super::*;
-use fasttiff_plugin_api::ParamValue;
+use fasttiff_plugin_api::{ImageSpec, ParamValue};
 
 // The plane order these tools rely on — channel fastest, then Z, then T — is
 // pinned where it can actually be got wrong: in `tests/it/plugins.rs`, against a
@@ -193,4 +193,165 @@ fn encoding_into_a_kept_buffer_matches_storing_a_fresh_plane() {
             );
         }
     }
+}
+
+// ----------------------------------------------- planes kept as they are
+
+/// A host of two 2x2 planes of a stated type, whose native read writes plane
+/// `t`'s samples `[t - 3, 0.4, 300, -70000]` stored as the type, and which
+/// counts what it was asked for.
+struct Native {
+    ty: PixelType,
+    native_reads: usize,
+    f32_reads: usize,
+    view: fasttiff_plugin_api::ViewParams,
+    info: fasttiff_plugin_api::StackInfo,
+}
+
+impl Native {
+    fn new(ty: PixelType) -> Self {
+        use fasttiff_plugin_api::{ViewParams, VolumeMode, VolumeView};
+        Native {
+            ty,
+            native_reads: 0,
+            f32_reads: 0,
+            view: ViewParams {
+                frame_index: 0,
+                volume_view: false,
+                channels: Vec::new(),
+                luts: Vec::new(),
+                volume: VolumeView {
+                    mode: VolumeMode::Mip,
+                    density: 1.0,
+                    iso: 0.5,
+                    eye: [0.0; 3],
+                    forward: [0.0, 0.0, 1.0],
+                    up: [0.0, 1.0, 0.0],
+                    right: [1.0, 0.0, 0.0],
+                },
+            },
+            info: Default::default(),
+        }
+    }
+
+    fn values(t: usize) -> [f32; 4] {
+        [t as f32 - 3.0, 0.4, 300.0, -70000.0]
+    }
+}
+
+impl HostContext for Native {
+    fn image(&self) -> fasttiff_plugin_api::ImageInfo {
+        fasttiff_plugin_api::ImageInfo {
+            width: 2,
+            height: 2,
+            channels: 1,
+            slices: 1,
+            frames: 2,
+            samples_per_pixel: 1,
+            pixel_type: self.ty,
+        }
+    }
+    fn view(&self) -> &fasttiff_plugin_api::ViewParams {
+        &self.view
+    }
+    fn stack_info(&self) -> &fasttiff_plugin_api::StackInfo {
+        &self.info
+    }
+    fn read_plane_u16_into(&mut self, _p: Plane, _o: &mut [u16]) -> Result<(), PluginError> {
+        Err(PluginError::failed("not read here"))
+    }
+    fn read_plane_f32_into(&mut self, p: Plane, out: &mut [f32]) -> Result<(), PluginError> {
+        self.f32_reads += 1;
+        out.copy_from_slice(&Native::values(p.t));
+        Ok(())
+    }
+    fn read_plane_native(
+        &mut self,
+        p: Plane,
+        mut out: fasttiff_plugin_api::NativeMut<'_>,
+    ) -> Result<(), PluginError> {
+        self.native_reads += 1;
+        out.fits(&self.image(), p)?;
+        out.narrow_from(self.ty, &Native::values(p.t))
+    }
+    fn progress(&mut self, _f: f32) -> bool {
+        true
+    }
+    fn log(&mut self, _m: &str) {}
+}
+
+/// A plane pushed as it was read goes into the result as the host wrote it,
+/// in the stack's type — a signed one as its bits, negatives intact — with
+/// no `f32` read on the way: that is what a tool that keeps planes as they
+/// are reads with.
+#[test]
+fn a_plane_pushed_as_read_is_the_hosts_in_its_own_type() {
+    for ty in [
+        PixelType::U8,
+        PixelType::U16,
+        PixelType::I16,
+        PixelType::F32,
+    ] {
+        let mut host = Native::new(ty);
+        let store = Store::of(ty);
+        let spec = ImageSpec {
+            width: 2,
+            height: 2,
+            channels: 1,
+            slices: 1,
+            frames: 2,
+            pixel_type: store.pixel_type(),
+            channel_colors: Vec::new(),
+            metadata: None,
+            name: "kept".into(),
+        };
+        let mut out = ImageStream::begin(&mut host, spec).unwrap();
+        let mut buf = NativeBuf::new();
+        for t in 0..2 {
+            store
+                .push_native(&mut host, Plane::new(0, 0, t), &mut buf, &mut out)
+                .unwrap();
+        }
+        let Outcome::NewDocument(image) = out.finish(StreamTarget::NewDocument).unwrap() else {
+            panic!("a new document");
+        };
+        for (t, plane) in image.planes.iter().enumerate() {
+            let want = store.plane(Native::values(t).to_vec());
+            assert_eq!(plane, &want, "{ty:?} t{t}");
+        }
+        if ty == PixelType::I16 {
+            match &image.planes[0] {
+                PlaneData::U16(v) => assert_eq!(v[0] as i16, -3),
+                other => panic!("{:?}", other.pixel_type()),
+            }
+        }
+        assert_eq!((host.native_reads, host.f32_reads), (2, 0), "{ty:?}");
+    }
+}
+
+/// A store that is not the stack's type cannot take its planes unchanged,
+/// and is refused before anything is read.
+#[test]
+fn a_store_of_another_type_is_refused_before_reading() {
+    let mut host = Native::new(PixelType::I16);
+    let spec = ImageSpec {
+        width: 2,
+        height: 2,
+        channels: 1,
+        slices: 1,
+        frames: 2,
+        pixel_type: PixelType::U16,
+        channel_colors: Vec::new(),
+        metadata: None,
+        name: "kept".into(),
+    };
+    let mut out = ImageStream::begin(&mut host, spec).unwrap();
+    let r = Store::U16.push_native(
+        &mut host,
+        Plane::new(0, 0, 0),
+        &mut NativeBuf::new(),
+        &mut out,
+    );
+    assert!(matches!(r, Err(PluginError::Failed(_))), "{r:?}");
+    assert_eq!((host.native_reads, host.f32_reads, out.pushed()), (0, 0, 0));
 }

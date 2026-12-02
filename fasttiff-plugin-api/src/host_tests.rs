@@ -30,6 +30,11 @@ struct Recording {
     height: u32,
     /// A plane this host can tell is unreadable before reading it.
     unreadable: Option<Plane>,
+    /// The type `image()` states, F32 unless a test says otherwise.
+    pixel_type: PixelType,
+    /// Added to every `f32` sample, so a test can give the values a sign
+    /// and a fraction.
+    offset: f32,
 }
 
 impl Recording {
@@ -55,6 +60,8 @@ impl Recording {
             width: 3,
             height: 2,
             unreadable: None,
+            pixel_type: PixelType::F32,
+            offset: 0.0,
         }
     }
 
@@ -94,7 +101,7 @@ impl HostContext for Recording {
             slices: 2,
             frames: 3,
             samples_per_pixel: 1,
-            pixel_type: PixelType::F32,
+            pixel_type: self.pixel_type,
         }
     }
     fn view(&self) -> &ViewParams {
@@ -107,7 +114,8 @@ impl HostContext for Recording {
         self.read(p, out, u32::from, |v| v as u16)
     }
     fn read_plane_f32_into(&mut self, p: Plane, out: &mut [f32]) -> Result<(), PluginError> {
-        self.read(p, out, f32::to_bits, |v| v as f32)
+        let offset = self.offset;
+        self.read(p, out, f32::to_bits, |v| v as f32 + offset)
     }
     fn plane_len(&self, p: Plane) -> Result<usize, PluginError> {
         if self.unreadable == Some(p) {
@@ -256,4 +264,262 @@ fn a_plane_too_large_to_allocate_is_an_error() {
         .read_plane_u16(Plane::new(0, 0, 0), &mut shown)
         .is_err());
     assert!(host.seen.is_empty());
+}
+
+// --------------------------------------------------------- native-type reads
+
+/// What [`NativeMut::narrow_from`] makes of `values` as `ty`, in a buffer of
+/// the lane `ty` travels in, for comparing.
+fn narrowed(ty: PixelType, values: &[f32]) -> String {
+    let n = values.len();
+    let (mut a, mut b, mut c) = (vec![0u8; n], vec![0u16; n], vec![0f32; n]);
+    let mut out = match ty {
+        PixelType::U8 => NativeMut::U8(&mut a),
+        PixelType::U16 | PixelType::I16 => NativeMut::U16(&mut b),
+        PixelType::F32 => NativeMut::F32(&mut c),
+    };
+    out.narrow_from(ty, values).unwrap();
+    format!("{:?}", out.as_plane_ref())
+}
+
+/// The one narrowing: to the nearest whole sample, half away from zero,
+/// clamped into the type's range, `NaN` to the bottom of it, a signed sample
+/// as its bits, float as it is. `Store::encode` in the built-in plugins
+/// narrows the same way, so a value comes back the same whoever stores it.
+#[test]
+fn narrowing_rounds_clamps_and_sends_nan_to_the_bottom() {
+    let v = [
+        -40000.0,
+        -1.6,
+        -0.4,
+        0.5,
+        1.5,
+        254.6,
+        300.0,
+        70000.0,
+        f32::NAN,
+    ];
+    assert_eq!(
+        narrowed(PixelType::U8, &v),
+        format!("{:?}", PlaneRef::U8(&[0, 0, 0, 1, 2, 255, 255, 255, 0]))
+    );
+    assert_eq!(
+        narrowed(PixelType::U16, &v),
+        format!("{:?}", PlaneRef::U16(&[0, 0, 0, 1, 2, 255, 300, 65535, 0]))
+    );
+    let signed: Vec<u16> = [-32768i16, -2, 0, 1, 2, 255, 300, 32767, -32768]
+        .iter()
+        .map(|&s| s as u16)
+        .collect();
+    assert_eq!(
+        narrowed(PixelType::I16, &v),
+        format!("{:?}", PlaneRef::U16(&signed))
+    );
+    let mut f = vec![0f32; v.len()];
+    NativeMut::F32(&mut f)
+        .narrow_from(PixelType::F32, &v)
+        .unwrap();
+    let bits = |s: &[f32]| s.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+    assert_eq!(bits(&f), bits(&v), "float is stored as it is");
+}
+
+/// Narrowing into the wrong lane, or from the wrong number of values, is
+/// refused with nothing written.
+#[test]
+fn narrowing_into_a_buffer_that_does_not_fit_writes_nothing() {
+    let mut u = vec![0xababu16; 3];
+    assert!(NativeMut::U16(&mut u)
+        .narrow_from(PixelType::U8, &[1.0; 3])
+        .is_err());
+    assert!(NativeMut::U16(&mut u)
+        .narrow_from(PixelType::I16, &[1.0; 2])
+        .is_err());
+    assert_eq!(u, vec![0xabab; 3]);
+}
+
+/// Every type has one lane, and both 16-bit types share theirs.
+#[test]
+fn each_type_travels_in_one_lane() {
+    let (mut a, mut b, mut c) = ([0u8; 1], [0u16; 1], [0f32; 1]);
+    let lanes = [
+        NativeMut::U8(&mut a),
+        NativeMut::U16(&mut b),
+        NativeMut::F32(&mut c),
+    ];
+    let types = [
+        PixelType::U8,
+        PixelType::U16,
+        PixelType::I16,
+        PixelType::F32,
+    ];
+    let held: Vec<Vec<PixelType>> = lanes
+        .iter()
+        .map(|l| types.into_iter().filter(|&t| l.holds(t)).collect())
+        .collect();
+    assert_eq!(
+        held,
+        vec![
+            vec![PixelType::U8],
+            vec![PixelType::U16, PixelType::I16],
+            vec![PixelType::F32],
+        ]
+    );
+}
+
+/// A host that provides only the `f32` read gets a native read for free: the
+/// plane read as `f32` and narrowed to the stack's type, which for samples of
+/// that type is exact, and for these — fractions, negatives, past the range —
+/// is the narrowing above.
+#[test]
+fn a_native_read_by_default_is_the_f32_read_narrowed() {
+    let p = Plane::new(1, 0, 2);
+    for (ty, offset) in [
+        (PixelType::U8, 0.0),
+        (PixelType::U8, 300.0),
+        (PixelType::U16, 0.4),
+        (PixelType::U16, 70000.0),
+        (PixelType::I16, -1000.5),
+        (PixelType::I16, -40000.0),
+        (PixelType::F32, -0.25),
+    ] {
+        let mut host = Recording::new();
+        (host.pixel_type, host.offset) = (ty, offset);
+        let mut buf = NativeBuf::new();
+        let got = format!("{:?}", host.read_plane_native_buf(p, &mut buf).unwrap());
+        assert_eq!(got, narrowed(ty, &[102.0 + offset; 6]), "{ty:?} {offset}");
+        assert_eq!(host.seen.len(), 1, "{ty:?}: one f32 read");
+    }
+}
+
+/// [`NativeBuf`] keeps one buffer per lane: the second plane goes into the
+/// first's memory, handed over as it is, and the plane lent back is that
+/// buffer, in the lane of the stack's type.
+#[test]
+fn a_native_buffer_is_sized_once_and_reused() {
+    let mut host = Recording::new();
+    host.pixel_type = PixelType::I16;
+    host.offset = -50.0;
+    let mut buf = NativeBuf::new();
+    let first = match host.read_plane_native_buf(Plane::new(0, 0, 0), &mut buf) {
+        Ok(PlaneRef::U16(s)) => {
+            assert_eq!(s, &[(-50i16) as u16; 6]);
+            s.as_ptr() as usize
+        }
+        other => panic!("an I16 plane travels in U16: {other:?}"),
+    };
+    let second = match host.read_plane_native_buf(Plane::new(1, 1, 2), &mut buf) {
+        Ok(PlaneRef::U16(s)) => {
+            assert_eq!(s, &[62u16; 6]);
+            s.as_ptr() as usize
+        }
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(first, second, "the second plane went into a new buffer");
+}
+
+/// A buffer in another lane than the stack's type, or of another length than
+/// a plane, is refused before the host reads anything, with nothing written.
+#[test]
+fn a_native_buffer_that_is_not_the_plane_is_refused_with_nothing_written() {
+    let mut host = Recording::new();
+    host.pixel_type = PixelType::U16;
+    let p = Plane::new(0, 0, 0);
+    let mut f = vec![DIRTY; 6];
+    let r = host.read_plane_native(p, NativeMut::F32(&mut f));
+    assert!(matches!(r, Err(PluginError::Failed(_))), "{r:?}");
+    assert_eq!(f, vec![DIRTY; 6]);
+    for len in [0, 5, 7] {
+        let mut u = vec![0xababu16; len];
+        let r = host.read_plane_native(p, NativeMut::U16(&mut u));
+        assert!(matches!(r, Err(PluginError::Failed(_))), "{len}: {r:?}");
+        assert!(u.iter().all(|&v| v == 0xabab));
+    }
+    assert!(host.seen.is_empty(), "the host was asked: {:?}", host.seen);
+
+    // And a plane the stack lacks is the host's refusal, as it was given.
+    let mut u = vec![0u16; 6];
+    assert!(matches!(
+        host.read_plane_native(Plane::new(2, 0, 0), NativeMut::U16(&mut u)),
+        Err(PluginError::OutOfRange(_))
+    ));
+}
+
+/// The narrowing is `x.clamp(lo, hi).round()`, `NaN` to the bottom, written
+/// without `f32::round` (see `whole`). Checked here where the two could part:
+/// either side of every half and every whole number in and just past each
+/// type's range, signed zeros, the infinities, the smallest and largest
+/// values. A run over all 2^32 `f32`s found them equal everywhere.
+#[test]
+fn narrowing_is_clamp_then_round_at_every_boundary() {
+    fn reference(x: f32, lo: f32, hi: f32) -> i32 {
+        let w = if x.is_nan() {
+            lo
+        } else {
+            x.clamp(lo, hi).round()
+        };
+        w as i32
+    }
+    let up = |x: f32| {
+        f32::from_bits(if x >= 0.0 {
+            x.to_bits() + 1
+        } else {
+            x.to_bits() - 1
+        })
+    };
+    let down = |x: f32| {
+        f32::from_bits(if x > 0.0 {
+            x.to_bits() - 1
+        } else {
+            x.to_bits() + 1
+        })
+    };
+    let mut xs = vec![
+        0.0,
+        -0.0,
+        f32::MIN_POSITIVE,
+        -f32::MIN_POSITIVE,
+        f32::from_bits(1),
+        f32::MAX,
+        f32::MIN,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::NAN,
+        0.49999997,
+        -0.49999997,
+    ];
+    for k in -33000i32..=66000 {
+        for x in [k as f32, k as f32 + 0.5] {
+            xs.extend([x, up(x), down(x)]);
+        }
+    }
+    for (ty, lo, hi) in [
+        (PixelType::U8, 0.0f32, 255.0f32),
+        (PixelType::U16, 0.0, 65535.0),
+        (PixelType::I16, -32768.0, 32767.0),
+    ] {
+        let (mut a, mut b) = (vec![0u8; xs.len()], vec![0u16; xs.len()]);
+        let got: Vec<i32> = if ty == PixelType::U8 {
+            NativeMut::U8(&mut a).narrow_from(ty, &xs).unwrap();
+            a.iter().map(|&v| v as i32).collect()
+        } else {
+            NativeMut::U16(&mut b).narrow_from(ty, &xs).unwrap();
+            b.iter()
+                .map(|&v| {
+                    if ty == PixelType::I16 {
+                        v as i16 as i32
+                    } else {
+                        v as i32
+                    }
+                })
+                .collect()
+        };
+        for (x, g) in xs.iter().zip(got) {
+            assert_eq!(
+                g,
+                reference(*x, lo, hi),
+                "{ty:?}: {x:?} ({:#x})",
+                x.to_bits()
+            );
+        }
+    }
 }
