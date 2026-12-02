@@ -154,7 +154,14 @@ pub const ABI_MAJOR: u32 = 1;
 ///   whole per-channel table, and [`FtSink::finish_document`] closes one
 ///   result before the plugin starts the next; [`FtOutcomeKind::NewDocuments`]
 ///   then asks the host to open them all.
-pub const ABI_MINOR: u32 = 7;
+/// * **8** — [`FtHost::read_plane_native`]: a plane in the stack's own sample
+///   type, written straight into the plugin's buffer. A tool that moves
+///   samples rather than computing with them — a crop, a subset of the
+///   slices, a split — reads each plane once at its own width, rather than as
+///   float it narrows back. Appended to a table read with [`covers`]; on an
+///   older host `fasttiff-plugin` reads float and narrows, which gives the
+///   same values.
+pub const ABI_MINOR: u32 = 8;
 
 /// The one symbol a plugin library must export, NUL-terminated for `dlsym`.
 ///
@@ -731,6 +738,47 @@ pub struct FtHost {
     /// being rendered to a file, 0 otherwise. Appended in minor 5; a host
     /// that predates it has no animations, which a plugin should read as 0.
     pub animating: unsafe extern "C" fn(ctx: *mut c_void) -> u32,
+
+    /// Decode one plane in the stack's own sample type,
+    /// [`FtImageInfo::pixel_type`], into a buffer the **plugin** owns.
+    /// Appended in minor 8.
+    ///
+    /// The samples are the file's values, the ones
+    /// [`read_plane_f32`](Self::read_plane_f32) gives, held in that type
+    /// rather than in float: `U8` one byte each, `U16` two, `I16` two
+    /// holding the signed value's bits, `F32` four, every sample in the
+    /// host's byte order. Nothing is rescaled or windowed. A value the type
+    /// holds arrives as it is, so a narrower sample reported in a wider type
+    /// is sign- or zero-extended — FastTIFF reports signed 8-bit stacks as
+    /// `I16`. A value it cannot hold, as in a frame stored in another sign or
+    /// format than the reported type, arrives as the fallback below gives
+    /// it: rounded and clamped. A plugin that moves samples rather than
+    /// computing with them — a crop, a subset of the slices, a split — reads
+    /// each plane once at its own width this way, where reading float and
+    /// narrowing back moves it three times.
+    ///
+    /// `out` holds `cap_bytes` bytes. It must be non-null, aligned for the
+    /// type's sample (1, 2 or 4 bytes) and **initialised**, under the rules
+    /// of `read_plane_f32`, and `cap_bytes` must be at least
+    /// `width * height` samples' worth. The host writes exactly that many
+    /// bytes, never more, and never reads what `out` held. A null,
+    /// misaligned or short buffer is `BadArgument` with nothing written; on
+    /// any other failure what `out` holds is unspecified.
+    ///
+    /// A host that predates it does not have it, and `Unsupported` from one
+    /// that does means the same: read the plane as `f32` and narrow it —
+    /// round to the nearest whole sample, clamp into the type's range —
+    /// which for the stack's own type gives these values exactly.
+    /// `fasttiff-plugin` does that itself, so a plugin built on it sees one
+    /// read either way.
+    pub read_plane_native: unsafe extern "C" fn(
+        ctx: *mut c_void,
+        c: u64,
+        z: u64,
+        t: u64,
+        out: *mut c_void,
+        cap_bytes: u64,
+    ) -> FtStatus,
 }
 
 /// One channel's colour table as [`FtHost::channel_lut`] writes it: 256
@@ -1295,7 +1343,7 @@ const _: () = {
     assert!(size_of::<FtExporterVtable>() == 8 + 3 * p);
     assert!(size_of::<FtParamSink>() == 8 + 2 * p);
     assert!(size_of::<FtSink>() == 8 + 12 * p);
-    assert!(size_of::<FtHost>() == 8 + 18 * p);
+    assert!(size_of::<FtHost>() == 8 + 19 * p);
 
     // The append rule, pinned. `CORE` is what an older host declares, so it
     // has to end exactly where the appended field begins; and the appended
@@ -1305,7 +1353,7 @@ const _: () = {
     assert!(FtRegistrar::CORE == offset_of!(FtRegistrar, add_exporter));
     assert!(FtRegistrar::WITH_EXPORTERS == size_of::<FtRegistrar>());
 
-    // The same rule for the two tables minors 2 to 5 appended to. `CORE` still
+    // The same rule for the two tables minors 2 to 8 appended to. `CORE` still
     // ends where the first optional field begins, and the newest field is last
     // — which is what every `ft_covers!` check in the workspace assumes, and
     // what the stub-the-uncovered-tail code in `fasttiff-plugin` relies on.
@@ -1318,8 +1366,12 @@ const _: () = {
     assert!(FtHost::CORE == offset_of!(FtHost, stack_info));
     assert!(offset_of!(FtHost, param_value) + p == offset_of!(FtHost, channel_lut));
     assert!(offset_of!(FtHost, channel_lut) + p == offset_of!(FtHost, animating));
-    assert!(offset_of!(FtHost, animating) + p == size_of::<FtHost>());
+    assert!(offset_of!(FtHost, animating) + p == offset_of!(FtHost, read_plane_native));
+    assert!(offset_of!(FtHost, read_plane_native) + p == size_of::<FtHost>());
     assert!(FT_LUT_BYTES == 768);
+    // The minor the newest field was appended in, beside the assertions an
+    // append has to move: one that moves them without the bump fails here.
+    assert!(ABI_MINOR == 8);
 
     // Carried by value into a plugin's own allocation, so its prologue is
     // where a shorter one is detected.

@@ -134,6 +134,25 @@ with nothing written.
 process with. `read_plane_u16` gives what the viewer displays: 8-bit widened,
 signed offset into unsigned, float rescaled through the contrast window.
 
+A plugin that keeps samples as they are rather than computing with them — a
+crop, a subset of the slices, a split into channels — reads the plane in the
+stack's own type, `info.pixel_type`, and pushes it on unchanged:
+
+```rust
+let mut buf = NativeBuf::new();                       // kept for the run
+let plane = host.read_plane_native_buf(Plane::new(c, z, t), &mut buf)?;
+out.push(host, plane)?;    // a result declared with info.pixel_type
+```
+
+The values are the ones `read_plane_f32` gives, held in the type itself, so
+nothing is rounded and each sample is moved once in and once out at its own
+width, where reading float and narrowing back moves it three times. Signed
+16-bit samples come in the `U16` lane as their bits, as a result's planes carry
+them. FastTIFF reports a stack as one of four types: 4- and 8-bit unsigned as
+`U8` (4-bit palette indices one to a byte), signed 8-bit as `I16`, which holds
+every such value, 16-bit integers as `U16` or `I16`, and 32- and 64-bit
+samples, integer or float, as `F32`.
+
 Plane coordinates are **file** coordinates. `info.channels` is what the file
 has, not what the viewer is compositing — the renderer only has six texture
 slots, so a 12-channel stack shows six, and a plugin that could only reach those
@@ -215,7 +234,16 @@ carries its own size and fields are only ever appended, so an older plugin runs
 on a newer host and a newer plugin runs on an older one — each side reads only
 the fields both agree exist.
 
-The current minor is **1.6**, which added `Outcome::SelectRegion`: return it
+The current minor is **1.8**, which added `FtHost::read_plane_native`: a plane
+in the stack's own sample type, behind `HostContext::read_plane_native` and
+`read_plane_native_buf` (see [Reading pixels](#reading-pixels)). On an older
+host this crate reads the plane as `f32` and narrows it to the type, which
+gives the same values, so a plugin calls it the same way on every host. Minor
+1.7 added results of several documents: `Outcome::NewDocuments`, each ended
+with `ImageStream::finish_document`, with its own colour tables through
+`HostContext::set_result_luts`; an older host refuses such a run.
+
+Minor 1.6 added `Outcome::SelectRegion`: return it
 with a prompt and the host has the user drag a rectangle and press Enter, then
 runs the plugin again with the rectangle as its `selection()`. An older host
 refuses it as an outcome it does not know. Also `ParamKind::Radio`, a choice
@@ -235,9 +263,29 @@ names, which an older host simply does not send.
 
 ### What changed for plugin authors
 
-Changes to this crate and `fasttiff-plugin-api` that are not an ABI minor, so
-the version above does not show them:
+What changed in the code a plugin, or a host written for one, is made of,
+newest first. The minor above says what a host can do; this says what to
+change in yours. Both entries are `fasttiff-plugin-api` 1.6
+(`API_VERSION_MINOR`).
 
+* **Planes in the stack's own type (ABI minor 8).** `HostContext` gains
+  `read_plane_native`, which writes a plane in the stack's `pixel_type` into
+  a `NativeMut` — the `U8`, `U16` or `F32` lane, an `I16` stack's samples as
+  their bits in `U16` — and `HostContextExt` gains `read_plane_native_buf`,
+  which reads into a `NativeBuf` kept for the run and lends the plane back to
+  push. An implementor of `HostContext` has it provided, as the `f32` read
+  narrowed by `NativeMut::narrow_from` — which makes a plane of `f32` on
+  every call, fine for a test host — and overrides it to write the samples
+  straight in. FastTIFF now reports signed 8-bit stacks as `I16`, where they
+  were `U8`, which has no room for their negatives — a tool keeping the
+  stack's type clamped them to 0 — and 4-bit palette stacks as `U8` indices,
+  where they were `U16`. A result kept in the stack's type is `I16` or `U8`
+  accordingly, and so is the range a tool computes within: Invert on a 4-bit
+  stack now inverts about 0..255, where it inverted about 0..65535, and on a
+  signed 8-bit one about the `i16` range, giving `-1 - v`. Across the C
+  table, `FtHost::read_plane_native` takes the buffer's capacity in bytes,
+  and the buffer's rules are those of `read_plane_f32`, aligned for the
+  stack's type.
 * **`HostContext`'s plane reads take a slice.** What an implementor of
   `HostContext` provides — a test host, an embedding — is now
   `read_plane_u16_into` and `read_plane_f32_into`, over `&mut [T]` exactly

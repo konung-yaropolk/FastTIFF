@@ -995,6 +995,241 @@ fn a_buffer_the_plane_cannot_go_into_is_refused_with_nothing_written() {
     assert!(host.at.is_empty(), "the host was asked: {:?}", host.at);
 }
 
+/// [`Typed`]'s one plane in the file's units: a negative, a fraction, a
+/// value, and one past every integer type but `u16`'s range.
+const TYPED: [f32; 4] = [-2.0, 0.4, 3.0, 300.0];
+
+/// A [`FakeHost`] whose stack is of a stated type, holding [`TYPED`], and
+/// remembering where each native read was asked to write.
+struct Typed {
+    base: FakeHost,
+    ty: PixelType,
+    at: Vec<(usize, usize)>,
+}
+
+impl Typed {
+    fn new(ty: PixelType) -> Self {
+        Typed {
+            base: FakeHost::default(),
+            ty,
+            at: Vec::new(),
+        }
+    }
+}
+
+/// Where a native buffer starts.
+fn address(out: &NativeMut<'_>) -> usize {
+    match out {
+        NativeMut::U8(s) => s.as_ptr() as usize,
+        NativeMut::U16(s) => s.as_ptr() as usize,
+        NativeMut::F32(s) => s.as_ptr() as usize,
+    }
+}
+
+impl HostContext for Typed {
+    fn image(&self) -> ImageInfo {
+        ImageInfo {
+            pixel_type: self.ty,
+            ..self.base.image()
+        }
+    }
+    fn view(&self) -> &ViewParams {
+        self.base.view()
+    }
+    fn stack_info(&self) -> &StackInfo {
+        self.base.stack_info()
+    }
+    fn read_plane_u16_into(&mut self, p: Plane, out: &mut [u16]) -> Result<(), PluginError> {
+        self.base.read_plane_u16_into(p, out)
+    }
+    fn read_plane_f32_into(&mut self, p: Plane, out: &mut [f32]) -> Result<(), PluginError> {
+        fake_plane(p, out, TYPED)
+    }
+    fn read_plane_native(&mut self, p: Plane, mut out: NativeMut<'_>) -> Result<(), PluginError> {
+        self.at.push((address(&out), out.len()));
+        out.fits(&self.image(), p)?;
+        let mut values = [0f32; 4];
+        self.read_plane_f32_into(p, &mut values)?;
+        out.narrow_from(self.ty, &values)
+    }
+    fn progress(&mut self, f: f32) -> bool {
+        self.base.progress(f)
+    }
+    fn log(&mut self, m: &str) {
+        self.base.log(m)
+    }
+}
+
+/// Bytes a sample of `ty` takes, as the plugin below works it out.
+fn sample_bytes(ty: abi::FtPixelType) -> usize {
+    match ty {
+        abi::FtPixelType::U8 => 1,
+        abi::FtPixelType::U16 | abi::FtPixelType::I16 => 2,
+        _ => 4,
+    }
+}
+
+/// The stack's shape, as a plugin asks for it.
+///
+/// # Safety
+/// `h` must be the run's host table.
+unsafe fn image_of(h: &abi::FtHost) -> abi::FtImageInfo {
+    let mut info = std::mem::zeroed::<abi::FtImageInfo>();
+    info.struct_size = std::mem::size_of::<abi::FtImageInfo>() as u32;
+    assert_eq!((h.image_info)(h.ctx, &mut info), abi::FtStatus::Ok);
+    info
+}
+
+/// Where the plugin below kept its buffer.
+static NATIVE_AT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// A native read across the table writes the plane, in the stack's type and
+/// this machine's byte order, into the plugin's own buffer: the slice the
+/// run's host is handed is that memory, exactly a plane long.
+///
+/// The buffer is an allocation of exactly the plane's bytes, aligned only
+/// for the type, so under Miri a host that wrote one byte past `cap_bytes`,
+/// or read it as a wider type, fails.
+#[test]
+fn a_native_plane_crosses_into_the_plugins_buffer_in_the_stacks_type() {
+    unsafe extern "C" fn run(
+        host: *const abi::FtHost,
+        _v: *const abi::FtValue,
+        _n: u64,
+        sink: *const abi::FtSink,
+    ) -> abi::FtStatus {
+        let h = &*host;
+        let info = image_of(h);
+        let bytes = sample_bytes(info.pixel_type);
+        let len = (info.width * info.height) as usize * bytes;
+        let layout = std::alloc::Layout::from_size_align(len, bytes).unwrap();
+        let buf = std::alloc::alloc(layout);
+        assert!(!buf.is_null());
+        // Initialised, as the contract asks, and dirty, so a byte left
+        // unwritten shows.
+        std::ptr::write_bytes(buf, 0xab, len);
+        NATIVE_AT.store(buf as usize, std::sync::atomic::Ordering::SeqCst);
+        let st = (h.read_plane_native)(h.ctx, 0, 0, 0, buf.cast(), len as u64);
+        let got = std::slice::from_raw_parts(buf, len).to_vec();
+        std::alloc::dealloc(buf, layout);
+        let text = format!("{st:?} {got:02x?}");
+        let s = &*sink;
+        (s.set_outcome)(
+            s.ctx,
+            abi::FtOutcomeKind::Message,
+            abi::FtStr::from_str(&text),
+        );
+        abi::FtStatus::Ok
+    }
+
+    let mut p = plugin_with_run!(run);
+    for ty in [
+        PixelType::U8,
+        PixelType::U16,
+        PixelType::I16,
+        PixelType::F32,
+    ] {
+        let mut host = Typed::new(ty);
+        let out = p.run(&mut host, &Params::new()).expect("run");
+        let want: Vec<u8> = match ty {
+            PixelType::U8 => vec![0, 0, 3, 255],
+            PixelType::U16 => [0u16, 0, 3, 300]
+                .iter()
+                .flat_map(|v| v.to_ne_bytes())
+                .collect(),
+            PixelType::I16 => [-2i16, 0, 3, 300]
+                .iter()
+                .flat_map(|v| v.to_ne_bytes())
+                .collect(),
+            PixelType::F32 => TYPED.iter().flat_map(|v| v.to_ne_bytes()).collect(),
+        };
+        assert_eq!(out, Outcome::Message(format!("Ok {want:02x?}")), "{ty:?}");
+        assert_eq!(
+            host.at,
+            [(NATIVE_AT.load(std::sync::atomic::Ordering::SeqCst), 4)],
+            "{ty:?}: the host decoded somewhere other than the plugin's buffer"
+        );
+    }
+}
+
+/// A native buffer the plane cannot be decoded into — null, a byte short of
+/// the plane, or misaligned for the stack's type — is `BadArgument`, refused
+/// before the run's host is asked, so not a byte of it is written. Aligned
+/// for `u16` is not aligned for `f32`: the type decides. A `u8` buffer is
+/// aligned wherever it starts, so for `U8` only the first two apply.
+#[test]
+fn a_native_buffer_the_plane_cannot_go_into_is_refused_with_nothing_written() {
+    unsafe extern "C" fn run(
+        host: *const abi::FtHost,
+        _v: *const abi::FtValue,
+        _n: u64,
+        sink: *const abi::FtSink,
+    ) -> abi::FtStatus {
+        let h = &*host;
+        let info = image_of(h);
+        let bytes = sample_bytes(info.pixel_type);
+        let plane = (info.width * info.height) as u64 * bytes as u64;
+        // Room for a plane and more, aligned for every type; every byte
+        // 0xAB, so a write anywhere in it shows.
+        let mut words = [0xABAB_ABABu32; 8];
+        let base = words.as_mut_ptr().cast::<u8>();
+        let mut got = vec![
+            (h.read_plane_native)(h.ctx, 0, 0, 0, std::ptr::null_mut(), plane),
+            (h.read_plane_native)(h.ctx, 0, 0, 0, base.cast(), plane - 1),
+        ];
+        if bytes >= 2 {
+            got.push((h.read_plane_native)(
+                h.ctx,
+                0,
+                0,
+                0,
+                base.add(1).cast(),
+                plane,
+            ));
+        }
+        if bytes == 4 {
+            got.push((h.read_plane_native)(
+                h.ctx,
+                0,
+                0,
+                0,
+                base.add(2).cast(),
+                plane,
+            ));
+        }
+        let untouched = words.iter().all(|&w| w == 0xABAB_ABAB);
+        let text = format!("{got:?} untouched: {untouched}");
+        let s = &*sink;
+        (s.set_outcome)(
+            s.ctx,
+            abi::FtOutcomeKind::Message,
+            abi::FtStr::from_str(&text),
+        );
+        abi::FtStatus::Ok
+    }
+
+    let mut p = plugin_with_run!(run);
+    for (ty, refusals) in [
+        (PixelType::U8, 2),
+        (PixelType::U16, 3),
+        (PixelType::I16, 3),
+        (PixelType::F32, 4),
+    ] {
+        let mut host = Typed::new(ty);
+        let out = p.run(&mut host, &Params::new()).expect("run");
+        let refused = format!(
+            "{:?} untouched: true",
+            vec![abi::FtStatus::BadArgument; refusals]
+        );
+        assert_eq!(out, Outcome::Message(refused), "{ty:?}");
+        assert!(
+            host.at.is_empty(),
+            "{ty:?}: the host was asked: {:?}",
+            host.at
+        );
+    }
+}
+
 /// A plane the stack does not have must come back as `OutOfRange`, not as
 /// zeros the plugin would silently process.
 #[test]

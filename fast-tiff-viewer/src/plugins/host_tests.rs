@@ -1,0 +1,403 @@
+//! A plugin's reads of a real stack in the stack's own type, against what it
+//! read before there was such a read: the `f32` read, narrowed to the type.
+
+use super::*;
+use crate::batch_oracle_tests::{every_file, VIEW};
+use fasttiff_plugin_api::{HostContextExt, NativeBuf};
+use std::path::{Path, PathBuf};
+
+fn host_of(doc: &Document) -> StackHost {
+    StackHost::new(doc, describe_view(doc, 0, false, VIEW))
+}
+
+/// A plane's bytes, as a plugin pushing it hands them over.
+fn bytes_of(plane: PlaneRef<'_>) -> Vec<u8> {
+    match plane {
+        PlaneRef::U8(s) => s.to_vec(),
+        PlaneRef::U16(s) => bytemuck::cast_slice(s).to_vec(),
+        PlaneRef::F32(s) => bytemuck::cast_slice(s).to_vec(),
+    }
+}
+
+/// `values` stored as `ty` the way a tool keeping the type stored what it
+/// read as `f32`: narrowed, through the contract's one narrowing.
+fn narrowed(ty: PixelType, values: &[f32]) -> Vec<u8> {
+    let n = values.len();
+    let (mut a, mut b, mut c) = (vec![0u8; n], vec![0u16; n], vec![0f32; n]);
+    let mut out = match ty {
+        PixelType::U8 => NativeMut::U8(&mut a),
+        PixelType::U16 | PixelType::I16 => NativeMut::U16(&mut b),
+        PixelType::F32 => NativeMut::F32(&mut c),
+    };
+    out.narrow_from(ty, values).unwrap();
+    bytes_of(out.as_plane_ref())
+}
+
+/// One read's bytes, or `None` where it failed.
+type Read = Option<Vec<u8>>;
+
+/// Every plane of `doc` (the first 64), as `(plane, native, f32 narrowed)`.
+/// The native read is made into a fresh buffer and into one the reads before
+/// left dirty, which must agree.
+fn native_and_narrowed(name: &str, doc: &Document) -> Vec<(Plane, Read, Read)> {
+    let mut host = host_of(doc);
+    let image = host.image();
+    let mut dirty = NativeBuf::new();
+    let mut values = Vec::new();
+    let mut out = Vec::new();
+    'planes: for t in 0..image.frames {
+        for z in 0..image.slices {
+            for c in 0..image.channels {
+                if out.len() >= 64 {
+                    break 'planes;
+                }
+                let p = Plane::new(c, z, t);
+                let native = host
+                    .read_plane_native_buf(p, &mut NativeBuf::new())
+                    .ok()
+                    .map(bytes_of);
+                let again = host.read_plane_native_buf(p, &mut dirty).ok().map(bytes_of);
+                assert!(
+                    native == again,
+                    "{name} {p:?}: a dirty buffer reads differently"
+                );
+                let want = host
+                    .read_plane_f32(p, &mut values)
+                    .ok()
+                    .map(|()| narrowed(image.pixel_type, &values));
+                out.push((p, native, want));
+            }
+        }
+    }
+    out
+}
+
+/// On every file the other plugin-read oracles read — the fixtures, the fuzz
+/// seeds and regressions, and the synthetic matrix of depths, signs, channel
+/// counts, RGB chunky and planar, strips and codecs — a plane read in the
+/// stack's own type is the plane read as `f32` and narrowed to it, bit for
+/// bit, or both reads fail. So a tool that moves onto the native read keeps
+/// its results byte for byte, whatever the file.
+///
+/// The narrowing is exact wherever the frame is stored in the reported type,
+/// which is the case the native read writes straight from the file; the
+/// frames it narrows itself are exactly the ones the `f32` read was narrowed
+/// from.
+#[test]
+fn a_native_read_is_the_f32_read_narrowed_on_every_file() {
+    let files = every_file();
+    assert!(files.len() > 200, "only {} files", files.len());
+    let mut read = std::collections::BTreeMap::<String, usize>::new();
+    for (name, bytes) in files {
+        let Ok(doc) = Document::from_bytes(bytes, PathBuf::from(&name), false) else {
+            continue;
+        };
+        let ty = host_of(&doc).image().pixel_type;
+        for (p, native, want) in native_and_narrowed(&name, &doc) {
+            assert!(
+                native == want,
+                "{name} {p:?} ({ty:?}): native {} where f32 narrowed is {}",
+                native
+                    .as_ref()
+                    .map_or("refused".into(), |v| format!("{v:02x?}")),
+                want.as_ref()
+                    .map_or("refused".into(), |v| format!("{v:02x?}")),
+            );
+            if native.is_some() {
+                *read.entry(format!("{ty:?}")).or_default() += 1;
+            }
+        }
+    }
+    // Not vacuous: every type was read, many times over.
+    for ty in ["U8", "U16", "I16", "F32"] {
+        assert!(
+            read.get(ty).is_some_and(|&n| n > 50),
+            "too few {ty} planes read: {read:?}"
+        );
+    }
+}
+
+fn fixture(sub: &str, name: &str) -> Document {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../fast-tiff-lib")
+        .join(sub)
+        .join(name);
+    let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    Document::from_bytes(bytes, path, false).expect("the fixture opens")
+}
+
+/// The samples of a native plane of an I16 stack, as the signed values its
+/// `U16` lane carries the bits of.
+fn signed(host: &mut StackHost, p: Plane) -> Vec<i16> {
+    let mut buf = NativeBuf::new();
+    match host.read_plane_native_buf(p, &mut buf).expect("read") {
+        PlaneRef::U16(s) => s.iter().map(|&v| v as i16).collect(),
+        other => panic!("an I16 plane travels in U16: {other:?}"),
+    }
+}
+
+/// Signed 16-bit files, little- and big-endian, uncompressed and LZW with the
+/// predictor: the native read is the file's own values, negatives intact, as
+/// the bits of `i16`s in this machine's order.
+#[test]
+fn signed_16_bit_planes_arrive_as_their_bits() {
+    for name in [
+        "tff_i16_spp1_p2_none-le.tif",
+        "tff_i16_spp1_p2_none-be.tif",
+        "tff_i16_spp1_p2_lzw-pred2.tif",
+    ] {
+        let doc = fixture("tests/fixtures", name);
+        let mut host = host_of(&doc);
+        assert_eq!(host.image().pixel_type, PixelType::I16, "{name}");
+        let p = Plane::new(0, 0, 0);
+        let got = signed(&mut host, p);
+        let mut values = Vec::new();
+        host.read_plane_f32(p, &mut values).unwrap();
+        let want: Vec<i16> = values.iter().map(|&v| v as i16).collect();
+        assert_eq!(got, want, "{name}");
+        assert!(
+            got.iter().any(|&v| v < 0),
+            "{name}: no negative sample to keep"
+        );
+    }
+}
+
+/// A signed 8-bit stack is reported as `I16`, the contract having no signed
+/// 8-bit type: every value fits, and a tool keeping the stack's type keeps
+/// its negatives. It was reported as `U8`, which cannot hold them, so such a
+/// tool clamped every negative sample to 0.
+#[test]
+fn signed_8_bit_is_reported_as_i16_and_keeps_its_negatives() {
+    let doc = fixture("tests/fixtures", "tff_i8_spp1_p2_none-le.tif");
+    let mut host = host_of(&doc);
+    assert_eq!(host.image().pixel_type, PixelType::I16);
+    let p = Plane::new(0, 0, 0);
+    let got = signed(&mut host, p);
+    let mut values = Vec::new();
+    host.read_plane_f32(p, &mut values).unwrap();
+    assert_eq!(got, values.iter().map(|&v| v as i16).collect::<Vec<_>>());
+    assert!(got.iter().any(|&v| v < 0), "no negative sample to keep");
+    assert!(got.iter().all(|&v| (-128..=127).contains(&v)));
+}
+
+/// A 4-bit palette stack is reported as `U8`: its samples are the indices 0
+/// to 15, one to a byte, which is how every read gives them. It was `U16`,
+/// from the catch-all arm, which doubled the size of anything kept in the
+/// stack's type for nothing.
+#[test]
+fn a_4_bit_palette_stack_is_u8_indices() {
+    let doc = fixture("fuzz/seeds", "palette4.tif");
+    let mut host = host_of(&doc);
+    assert_eq!(host.image().pixel_type, PixelType::U8);
+    let p = Plane::new(0, 0, 0);
+    let mut buf = NativeBuf::new();
+    let got = match host.read_plane_native_buf(p, &mut buf).expect("read") {
+        PlaneRef::U8(s) => s.to_vec(),
+        other => panic!("{other:?}"),
+    };
+    let mut values = Vec::new();
+    host.read_plane_f32(p, &mut values).unwrap();
+    assert_eq!(got, values.iter().map(|&v| v as u8).collect::<Vec<_>>());
+    assert!(got.iter().all(|&v| v <= 15));
+    assert!(
+        got.iter().any(|&v| v > 0),
+        "a plane of zeros proves nothing"
+    );
+}
+
+/// The index of pixel `(x, y)` in a [`four_bit`] file.
+fn four_bit_index(x: u32, y: u32) -> u8 {
+    ((x + 3 * y) % 16) as u8
+}
+
+/// A little-endian 4-bit palette TIFF of one `width` x `height` frame,
+/// uncompressed, `rows` rows to a strip and at least two strips. Pixel
+/// `(x, y)` is [`four_bit_index`]; a row of odd width ends in a padding
+/// nibble of 0xF, which is no pixel's.
+fn four_bit(width: u32, height: u32, rows: u32) -> Vec<u8> {
+    let strips = height.div_ceil(rows);
+    assert!(
+        strips >= 2,
+        "the strip tables must not fit in their entries"
+    );
+    let row_bytes = width.div_ceil(2);
+    // The IFD (count, 9 entries of 12 bytes, next-IFD offset), then the
+    // colour map (3 x 16 SHORTs), the strip offsets and byte counts (LONGs),
+    // and the strips.
+    const ENTRIES: u16 = 9;
+    let colour_map = 8 + 2 + 12 * ENTRIES as u32 + 4;
+    let offsets = colour_map + 3 * 16 * 2;
+    let counts = offsets + 4 * strips;
+    let data = counts + 4 * strips;
+    let mut f = b"II*\0".to_vec();
+    f.extend(8u32.to_le_bytes());
+    f.extend(ENTRIES.to_le_bytes());
+    // (tag, type SHORT = 3 or LONG = 4, count, value or offset), in tag order.
+    for (tag, ty, count, value) in [
+        (256u16, 4u16, 1u32, width),  // ImageWidth
+        (257, 4, 1, height),          // ImageLength
+        (258, 3, 1, 4),               // BitsPerSample
+        (259, 3, 1, 1),               // Compression: none
+        (262, 3, 1, 3),               // Photometric: palette
+        (273, 4, strips, offsets),    // StripOffsets
+        (278, 4, 1, rows),            // RowsPerStrip
+        (279, 4, strips, counts),     // StripByteCounts
+        (320, 3, 3 * 16, colour_map), // ColorMap
+    ] {
+        f.extend(tag.to_le_bytes());
+        f.extend(ty.to_le_bytes());
+        f.extend(count.to_le_bytes());
+        if ty == 3 && count == 1 {
+            f.extend((value as u16).to_le_bytes());
+            f.extend([0, 0]);
+        } else {
+            f.extend(value.to_le_bytes());
+        }
+    }
+    f.extend(0u32.to_le_bytes());
+    assert_eq!(f.len() as u32, colour_map);
+    // Red, green and blue each a ramp: index i is grey level i.
+    for _ in 0..3 {
+        f.extend((0..16u16).flat_map(|i| (i * 0x1111).to_le_bytes()));
+    }
+    let strip_rows = |s: u32| rows.min(height - s * rows);
+    let mut at = data;
+    for s in 0..strips {
+        f.extend(at.to_le_bytes());
+        at += strip_rows(s) * row_bytes;
+    }
+    for s in 0..strips {
+        f.extend((strip_rows(s) * row_bytes).to_le_bytes());
+    }
+    assert_eq!(f.len() as u32, data);
+    for y in 0..height {
+        for x in (0..width).step_by(2) {
+            let low = if x + 1 < width {
+                four_bit_index(x + 1, y)
+            } else {
+                0xF
+            };
+            f.push(four_bit_index(x, y) << 4 | low);
+        }
+    }
+    f
+}
+
+/// 4-bit stacks of odd widths, in several strips: every row ends inside a
+/// byte, behind a padding nibble, and every strip starts a row of its own.
+/// Read in the stack's own type, into a fresh buffer and into a dirty one,
+/// each plane is its indices one to a byte, and the `f32` read narrowed.
+/// The every-file sweep has one 4-bit file, of an even width and one strip.
+#[test]
+fn an_odd_width_4_bit_stack_in_strips_is_its_indices() {
+    for (width, height, rows) in [(1, 3, 1), (5, 5, 2), (7, 4, 3)] {
+        let name = format!("{width}x{height}, {rows} rows a strip");
+        let doc = Document::from_bytes(
+            four_bit(width, height, rows),
+            PathBuf::from("four.tif"),
+            false,
+        )
+        .unwrap_or_else(|e| panic!("{name}: {e}"));
+        let mut host = host_of(&doc);
+        assert_eq!(host.image().pixel_type, PixelType::U8, "{name}");
+        let want: Vec<u8> = (0..height)
+            .flat_map(|y| (0..width).map(move |x| four_bit_index(x, y)))
+            .collect();
+        let [(_, native, narrowed)] = &native_and_narrowed(&name, &doc)[..] else {
+            panic!("{name}: one plane");
+        };
+        assert_eq!(native.as_deref(), Some(&want[..]), "{name}: native");
+        assert_eq!(narrowed.as_deref(), Some(&want[..]), "{name}: f32 narrowed");
+        let mut dirty = vec![0xEE; want.len()];
+        host.read_plane_native(Plane::new(0, 0, 0), NativeMut::U8(&mut dirty))
+            .unwrap();
+        assert_eq!(dirty, want, "{name}: into a dirty buffer");
+    }
+}
+
+/// A little-endian TIFF of two 2x1 frames, one strip each, both 16-bit:
+/// frame 0 unsigned, frame 1 signed. The index holds every frame to frame
+/// 0's size and depth, but not to its sign.
+fn mixed_signs() -> Vec<u8> {
+    // Each IFD: count, 9 entries of 12 bytes, next-IFD offset.
+    const ENTRIES: u16 = 9;
+    let ifd_len = 2 + 12 * ENTRIES as u32 + 4;
+    let (ifd0, ifd1) = (8u32, 8 + ifd_len);
+    let data0 = 8 + 2 * ifd_len;
+    let data1 = data0 + 4;
+    let mut f = b"II*\0".to_vec();
+    f.extend(ifd0.to_le_bytes());
+    for (format, data, next) in [(1u32, data0, ifd1), (2, data1, 0)] {
+        f.extend(ENTRIES.to_le_bytes());
+        // (tag, type SHORT = 3 or LONG = 4, value), in tag order.
+        for (tag, ty, value) in [
+            (256u16, 4u16, 2u32), // ImageWidth
+            (257, 4, 1),          // ImageLength
+            (258, 3, 16),         // BitsPerSample
+            (259, 3, 1),          // Compression: none
+            (262, 3, 1),          // Photometric: black is zero
+            (273, 4, data),       // StripOffsets
+            (278, 4, 1),          // RowsPerStrip
+            (279, 4, 4),          // StripByteCounts
+            (339, 3, format),     // SampleFormat: 1 unsigned, 2 signed
+        ] {
+            f.extend(tag.to_le_bytes());
+            f.extend(ty.to_le_bytes());
+            f.extend(1u32.to_le_bytes());
+            if ty == 3 {
+                f.extend((value as u16).to_le_bytes());
+                f.extend([0, 0]);
+            } else {
+                f.extend(value.to_le_bytes());
+            }
+        }
+        f.extend(next.to_le_bytes());
+    }
+    assert_eq!(f.len() as u32, data0);
+    f.extend([7u16, 60000].iter().flat_map(|v| v.to_le_bytes()));
+    f.extend([-5i16, 9].iter().flat_map(|v| v.to_le_bytes()));
+    f
+}
+
+/// A frame whose samples are not of the type `image()` reports — frame 0's —
+/// is read in the file's units and narrowed to that type: what a plugin
+/// reading `f32` and narrowing got, not the frame's bits under another
+/// type's name (`-5` as 65531). Into a buffer kept for the run, so a stack of
+/// such frames does not allocate one a plane.
+#[test]
+fn a_frame_of_another_sign_is_narrowed_to_the_stacks_type() {
+    let doc = Document::from_bytes(mixed_signs(), PathBuf::from("mixed.tif"), false)
+        .expect("the stack opens");
+    let mut host = host_of(&doc);
+    let image = host.image();
+    assert_eq!((image.pixel_type, image.frames), (PixelType::U16, 2));
+    let mut buf = NativeBuf::new();
+    let mut read = |host: &mut StackHost, t| match host
+        .read_plane_native_buf(Plane::new(0, 0, t), &mut buf)
+        .unwrap()
+    {
+        PlaneRef::U16(s) => s.to_vec(),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(
+        read(&mut host, 0),
+        [7, 60000],
+        "frame 0 is read as it is stored"
+    );
+    let mut values = Vec::new();
+    host.read_plane_f32(Plane::new(0, 0, 1), &mut values)
+        .unwrap();
+    assert_eq!(values, [-5.0, 9.0]);
+    assert_eq!(
+        read(&mut host, 1),
+        [0, 9],
+        "frame 1 narrowed as its f32 read is"
+    );
+    let kept = host.narrowing.as_ptr();
+    read(&mut host, 1);
+    assert_eq!(
+        host.narrowing.as_ptr(),
+        kept,
+        "the f32 buffer is kept for the run"
+    );
+}

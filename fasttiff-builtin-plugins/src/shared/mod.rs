@@ -12,14 +12,16 @@ pub(crate) mod measurement;
 
 // Each piece is compiled for the plugins that use it, so a build with only
 // some of them carries no unused code — and no warnings saying so.
-#[cfg(feature = "_shared-edges")]
+#[cfg(any(feature = "_shared-edges", feature = "_shared-store"))]
 use fasttiff_plugin_api::PluginError;
+#[cfg(feature = "_shared-store")]
+use fasttiff_plugin_api::{
+    HostContext, HostContextExt, ImageStream, NativeBuf, PixelType, Plane, PlaneData, PlaneRef,
+};
 #[cfg(feature = "_shared-deliver")]
 use fasttiff_plugin_api::{ImageResult, Outcome, StreamTarget};
 #[cfg(any(feature = "_shared-deliver", feature = "_shared-edges"))]
 use fasttiff_plugin_api::{ParamDecl, ParamKind, Params};
-#[cfg(feature = "_shared-store")]
-use fasttiff_plugin_api::{PixelType, PlaneData, PlaneRef};
 
 /// The key of the "open in a new window" checkbox.
 #[cfg(feature = "_shared-deliver")]
@@ -251,6 +253,41 @@ impl Store {
             }
             Store::F32 => PlaneRef::F32(v),
         }
+    }
+}
+
+#[cfg(feature = "_shared-store")]
+impl Store {
+    /// Read `plane` in this store's own type and push it to `out` as it came:
+    /// what a tool that keeps planes as they are does with each one, rather
+    /// than reading float and storing it back through
+    /// [`encode`](Self::encode).
+    ///
+    /// The host's native read ([`HostContextExt::read_plane_native_buf`])
+    /// into `buf`, which the tool keeps for its run, so one buffer holds
+    /// every plane, at the plane's own width: each sample is written once
+    /// coming in and read once going out, and nothing is rounded on the way.
+    /// The store has to be the stack's own type, `Store::of(pixel_type)`,
+    /// which is what a result declared with it takes unchanged; another is
+    /// refused before anything is read.
+    // Not called yet: crop, the slice tools and the splits still read float.
+    #[allow(dead_code)]
+    pub(crate) fn push_native(
+        self,
+        host: &mut dyn HostContext,
+        plane: Plane,
+        buf: &mut NativeBuf,
+        out: &mut ImageStream,
+    ) -> Result<(), PluginError> {
+        let source = host.image().pixel_type;
+        if Store::of(source) != self {
+            return Err(PluginError::failed(format!(
+                "a plane of a {source:?} stack cannot be pushed as it is into a {:?} result",
+                self.pixel_type()
+            )));
+        }
+        let read = host.read_plane_native_buf(plane, buf)?;
+        out.push(host, read)
     }
 }
 

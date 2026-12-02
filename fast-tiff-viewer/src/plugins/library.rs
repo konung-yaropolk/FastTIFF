@@ -58,8 +58,8 @@ use fasttiff_plugin_abi as abi;
 use fasttiff_plugin_api::{
     Animation, AnimationOutput, Confidence, DocumentResult, ExportRequest, Exporter, FileType,
     HostContext, ImageSpec, ImportHost, ImportRequest, ImportResult, Importer, Lut,
-    MovieResolution, Outcome, ParamDecl, ParamKind, ParamValue, Params, PixelType, Plane,
-    PlaneData, PlaneRef, Plot, Plugin, PluginError, PluginInfo, Pose, SelectionKind, Series,
+    MovieResolution, NativeMut, Outcome, ParamDecl, ParamKind, ParamValue, Params, PixelType,
+    Plane, PlaneData, PlaneRef, Plot, Plugin, PluginError, PluginInfo, Pose, SelectionKind, Series,
     StackInfo, StreamTarget,
 };
 
@@ -858,6 +858,55 @@ unsafe extern "C" fn cb_read_plane_u16(
     })
 }
 
+/// A plane in the stack's own sample type, into the plugin's buffer
+/// (`FtHost::read_plane_native`).
+///
+/// The sample is the stack's type's, `image().pixel_type` — what
+/// `cb_image_info` told the plugin — so that is what the buffer is checked
+/// against: aligned for it, and `cap_bytes` holding a plane of it. Counted in
+/// whole samples, a capacity that is a plane's bytes and no more is a plane;
+/// one byte short is a sample short. The checks are `read_plane_for`'s, so a
+/// buffer that fails one is refused before anything is decoded or written.
+unsafe extern "C" fn cb_read_plane_native(
+    ctx: *mut std::ffi::c_void,
+    c: u64,
+    z: u64,
+    t: u64,
+    out: *mut std::ffi::c_void,
+    cap_bytes: u64,
+) -> abi::FtStatus {
+    host_guard(|| {
+        let Some(mut cell) = enter::<HostCell>(ctx) else {
+            return abi::FtStatus::BadArgument;
+        };
+        let at = (c, z, t);
+        // SAFETY (each arm): `out` and `cap_bytes` are the plugin's, under
+        // the contract `plugin_plane` states, read as samples of the type the
+        // plugin was told; the slice lives only for this callback.
+        match cell.inner.image().pixel_type {
+            PixelType::U8 => {
+                read_plane_for(&mut cell, at, out.cast::<u8>(), cap_bytes, |h, p, s| {
+                    h.read_plane_native(p, NativeMut::U8(s))
+                })
+            }
+            PixelType::U16 | PixelType::I16 => read_plane_for(
+                &mut cell,
+                at,
+                out.cast::<u16>(),
+                cap_bytes / 2,
+                |h, p, s| h.read_plane_native(p, NativeMut::U16(s)),
+            ),
+            PixelType::F32 => read_plane_for(
+                &mut cell,
+                at,
+                out.cast::<f32>(),
+                cap_bytes / 4,
+                |h, p, s| h.read_plane_native(p, NativeMut::F32(s)),
+            ),
+        }
+    })
+}
+
 /// One plane read for a plugin: its buffer checked, then the run's host
 /// decoding straight into it.
 ///
@@ -1200,6 +1249,7 @@ fn host_table(cell: &Gated<HostCell>) -> abi::FtHost {
         param_value: cb_param_value,
         channel_lut: cb_channel_lut,
         animating: cb_animating,
+        read_plane_native: cb_read_plane_native,
     }
 }
 
@@ -2496,6 +2546,13 @@ impl HostContext for ImportOnly<'_> {
             "no stack is open during an import",
         ))
     }
+    // Refused here rather than by the default, which would read `f32` first:
+    // the answer is the same, and no buffer is made for a plane that is not.
+    fn read_plane_native(&mut self, _p: Plane, _o: NativeMut<'_>) -> Result<(), PluginError> {
+        Err(PluginError::unsupported(
+            "no stack is open during an import",
+        ))
+    }
     fn progress(&mut self, fraction: f32) -> bool {
         self.0.progress(fraction)
     }
@@ -2557,6 +2614,13 @@ impl HostContext for ReadOnly<'_> {
         ))
     }
     fn read_plane_f32_into(&mut self, _p: Plane, _o: &mut [f32]) -> Result<(), PluginError> {
+        Err(PluginError::failed(
+            "pixels cannot be read while declaring a dialog",
+        ))
+    }
+    // As the two above, and not left to the default, which would make a
+    // plane's worth of `f32` before the read beneath it refused.
+    fn read_plane_native(&mut self, _p: Plane, _o: NativeMut<'_>) -> Result<(), PluginError> {
         Err(PluginError::failed(
             "pixels cannot be read while declaring a dialog",
         ))

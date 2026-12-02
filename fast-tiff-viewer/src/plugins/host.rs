@@ -6,16 +6,16 @@
 //! own state — and not in the app.
 
 use fasttiff_plugin_api::{
-    ChannelView, DisplayMode, HostContext, ImageInfo, ImageSpec, Lut, PixelType, Plane, PlaneRef,
-    PluginError, Spacing, StackInfo, ViewParams, VolumeMode, VolumeView,
+    ChannelView, DisplayMode, HostContext, ImageInfo, ImageSpec, Lut, NativeMut, PixelType, Plane,
+    PlaneRef, PluginError, Spacing, StackInfo, ViewParams, VolumeMode, VolumeView,
 };
 
 use super::result::{ResultDest, ResultTiff, ResultWriter};
 use crate::dimensions::plane_index;
 use crate::display::Dims;
 use crate::document::Document;
-use fast_tiff_lib::units::{Display, File};
-use fast_tiff_lib::{DecodeScratch, SampleFormat, TiffStack};
+use fast_tiff_lib::units::{Display, File, Stored};
+use fast_tiff_lib::{ByteOrder, DecodeScratch, Frame, SampleFormat, TiffStack};
 use std::sync::Arc;
 
 /// Everything a plugin can reach for one run.
@@ -54,6 +54,12 @@ pub struct StackHost {
     /// host's callbacks hand this the plugin's slice rather than one of their
     /// own to copy from.
     scratch: DecodeScratch,
+    /// A plane in the file's units, for a native read of a frame whose
+    /// samples are not of the type [`image`](HostContext::image) reports,
+    /// frame 0's: read as `f32`, then narrowed. The index holds every frame
+    /// to frame 0's size and depth, but not to its sign or format. Kept for
+    /// the run; empty unless such a frame is read.
+    narrowing: Vec<f32>,
     /// The regions the user has drawn, if any. See
     /// [`HostContext::selection`](fasttiff_plugin_api::HostContext::selection).
     selection: Vec<fasttiff_plugin_api::Roi>,
@@ -94,6 +100,7 @@ impl StackHost {
             dims: stack.display.dims(),
             rgb: stack.display.layout().shown_as_rgb(),
             scratch: DecodeScratch::new(),
+            narrowing: Vec::new(),
             selection: Vec::new(),
             pending: Default::default(),
             animating: false,
@@ -387,6 +394,60 @@ impl HostContext for StackHost {
             .map_err(|e| decoding_failed(plane, &e))
     }
 
+    // Straight into `out` as well, and in one pass where the frame stores
+    // its samples in the type `image()` reports, which is every frame of a
+    // stack whose frames are frame 0's kind: read as stored, in this
+    // machine's byte order, so an uncompressed frame is one copy out of the
+    // memory map. Signed 8-bit, reported as I16, is widened inside `out`.
+    // A frame of another sign or format than frame 0's is read in the
+    // file's units and narrowed, which is what a plugin reading `f32` and
+    // narrowing got; so is a depth the `f32` read refuses (half floats,
+    // 8-bit floats), which is refused here too rather than handed over as
+    // raw bits.
+    fn read_plane_native(&mut self, plane: Plane, out: NativeMut<'_>) -> Result<(), PluginError> {
+        let (ifd, sample) = self.locate(plane)?;
+        out.fits(&self.image, plane)?;
+        let failed = |e: fast_tiff_lib::Error| decoding_failed(plane, &anyhow::Error::from(e));
+        let frame = self.tiff.frame(ifd).map_err(failed)?;
+        let depth = (frame.info().bits_per_sample, frame.info().sample_format);
+        let stored = Stored(ByteOrder::host());
+        let scratch = &mut self.scratch;
+        use SampleFormat::{SignedInt, UnsignedInt};
+        let read = match (out, self.image.pixel_type, depth) {
+            (NativeMut::U8(o), PixelType::U8, (4, _) | (8, UnsignedInt)) => {
+                frame.read_into(stored, sample, &mut [o], scratch)
+            }
+            (NativeMut::U16(o), PixelType::U16, (16, UnsignedInt))
+            | (NativeMut::U16(o), PixelType::I16, (16, SignedInt)) => {
+                frame.read_into(stored, sample, &mut [bytemuck::cast_slice_mut(o)], scratch)
+            }
+            (NativeMut::U16(o), PixelType::I16, (8, SignedInt)) => {
+                read_i8_widened(&frame, sample, o, scratch)
+            }
+            (NativeMut::F32(o), PixelType::F32, _) => {
+                frame.read_into(File, sample, &mut [o], scratch)
+            }
+            (mut out, ty, _) => {
+                let values = &mut self.narrowing;
+                if values.len() != out.len() {
+                    values.clear();
+                    values.try_reserve_exact(out.len()).map_err(|_| {
+                        PluginError::failed(format!(
+                            "a plane of {} samples is more than this process can allocate",
+                            out.len()
+                        ))
+                    })?;
+                    values.resize(out.len(), 0.0);
+                }
+                frame
+                    .read_into(File, sample, &mut [values.as_mut_slice()], scratch)
+                    .map_err(failed)?;
+                return out.narrow_from(ty, values);
+            }
+        };
+        read.map_err(failed)
+    }
+
     /// The plane's frame, vetted against its strips before a plugin's buffer
     /// is grown for it: a header claiming more pixels than the file holds is
     /// refused here rather than sized from. Asked in the file's units, then in
@@ -503,6 +564,37 @@ fn fits_plane(image: &ImageInfo, plane: Plane, len: usize) -> Result<(), PluginE
     )))
 }
 
+/// Signed 8-bit samples into `out` as the bits of `i16`s, the lane an I16
+/// stack's samples travel in.
+///
+/// The plane is read as stored into the upper half of `out`'s own bytes,
+/// then widened from the front, in place: sample `i` is read from byte
+/// `n + i` and then written to bytes `2i` and `2i + 1`. No earlier write
+/// reached byte `n + i` (they end at `2i`, and `2i <= n + i` for `i < n`),
+/// and this one ends before byte `n + i + 1`, the next to be read; so the
+/// plane needs no buffer of its own, and every byte read was written by this
+/// call.
+fn read_i8_widened(
+    frame: &Frame<'_>,
+    sample: usize,
+    out: &mut [u16],
+    scratch: &mut DecodeScratch,
+) -> fast_tiff_lib::Result<()> {
+    let n = out.len();
+    let bytes: &mut [u8] = bytemuck::cast_slice_mut(out);
+    frame.read_into(
+        Stored(ByteOrder::host()),
+        sample,
+        &mut [&mut bytes[n..]],
+        scratch,
+    )?;
+    for i in 0..n {
+        let v = bytes[n + i] as i8 as i16;
+        bytes[2 * i..2 * i + 2].copy_from_slice(&v.to_ne_bytes());
+    }
+    Ok(())
+}
+
 /// A plane read's error, saying which plane.
 fn decoding_failed(plane: Plane, e: &anyhow::Error) -> PluginError {
     PluginError::failed(format!(
@@ -513,10 +605,24 @@ fn decoding_failed(plane: Plane, e: &anyhow::Error) -> PluginError {
 
 /// The stack's shape in file terms — see [`ImageInfo`] on why this is not the
 /// display's channel count.
+///
+/// The pixel type is frame 0's samples in the contract's four types, chosen
+/// so that every value fits and a tool keeping the type keeps the values:
+///
+/// - 4-bit palette indices are `U8`, the indices 0 to 15 one to a byte, which
+///   is how every read gives them. They were `U16`, by the catch-all arm, so
+///   a crop of one came back twice the size it needed.
+/// - Signed 8-bit is `I16`. The contract has no signed 8-bit type, and `U8`,
+///   which it was, cannot hold a negative sample: a tool storing what it read
+///   in the stack's own type clamped every one to 0.
+/// - 32- and 64-bit samples, integer or float, are `F32`: their values as the
+///   `f32` read gives them.
 pub fn describe_image(stack: &Document) -> ImageInfo {
     let (width, height) = stack.dimensions().unwrap_or((0, 0));
     let f0 = stack.tiff.frames.first();
     let pixel_type = match f0.map(|f| (f.bits_per_sample, f.sample_format)) {
+        Some((4, _)) => PixelType::U8,
+        Some((8, SampleFormat::SignedInt)) => PixelType::I16,
         Some((8, _)) => PixelType::U8,
         Some((32, _)) | Some((64, _)) => PixelType::F32,
         Some((_, SampleFormat::SignedInt)) => PixelType::I16,
@@ -651,3 +757,7 @@ pub fn describe_volume(
         right,
     }
 }
+
+#[cfg(test)]
+#[path = "host_tests.rs"]
+mod tests;
