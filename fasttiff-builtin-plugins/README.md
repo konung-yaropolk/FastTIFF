@@ -56,6 +56,7 @@ fasttiff_builtin_plugins::share_gpu_device(&device, &queue, &adapter_info);
 |---|---|---|
 | `builtin-plugins` | on | Every plugin that ships. |
 | `plugin-image-tools` | via `builtin-plugins` | Invert, Crop, Slice Keeper, Slice Remover, Slice Order Invert, Split channels and Split Stack. |
+| `plugin-roi-overlay` | via `builtin-plugins` | ImageJ ROI files, zipped ROI Manager sets and embedded TIFF overlays. |
 | `plugin-<name>` | via `builtin-plugins` | One plugin, with whatever it alone depends on: `plugin-zproject`, `plugin-plot-axis`, `plugin-animation-3d`, `plugin-suite2p-stabilize`, `plugin-turboreg-stabilize`, `plugin-deconvolve`, `plugin-png`, `plugin-oir`, `plugin-hdf5`, `plugin-nifti`, `plugin-dicom`. A plugin left out has no module, no menu entry and no dependency of its own in the build. |
 | `gpu-registration` | off | The registrations' GPU paths, and `share_gpu_device`. Pulls in wgpu. |
 | `threads` | on | Deconvolution across threads; off for a single-threaded host such as `wasm32-unknown-unknown`. |
@@ -66,12 +67,16 @@ the features say: an importer is handed a path, and a browser has none. The PNG
 importer is compiled for every target, in the module it shares with the PNG
 exporter, but a browser host opens TIFF alone and never calls it.
 
-The point counter, also in FastTIFF's Plugins menu, is not here. It is a tool
-on the picture rather than a plugin — a session of clicks, with marks drawn
-over the image while its window is open — and the plugin contract has no kind
-of plugin for that yet, so it is written against the viewer's document and
-lives in `fast-tiff-viewer`. It moves here when the contract gains an
-interactive tool.
+**Analysis → ROI and Overlay** groups **Import from file…**, **Show embedded**
+and **Point counter**. Drop a `.roi` or an ROI Manager `.zip` on an open image
+to attach its annotations. The tool checks the coordinates and stack positions
+of every entry before applying the set. ImageJ ROI files can fit more than one
+image of the same dimensions. **Show embedded** displays the TIFF's ImageJ
+active selection and overlay. Saving as TIFF embeds the document's annotations.
+
+The built-in defines the commands and decodes the geometry. The host draws
+on its canvas and keeps the interactive point-counting session. Imported points
+use the same groups and coordinate conventions as points placed by hand.
 
 ## License
 

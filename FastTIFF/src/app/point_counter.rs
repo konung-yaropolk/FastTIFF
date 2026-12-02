@@ -188,7 +188,6 @@ pub(super) fn draw(painter: &egui::Painter, counter: &PointCounter, frame: usize
     // Room for a mark and its number whose point is just off the panel.
     let room = painter.clip_rect().expand(ARM + 4.0 * LABEL_SIZE);
     let font = egui::FontId::proportional(LABEL_SIZE);
-    let halo = Stroke::new(HALO_STROKE, HALO);
     let on_screen = |i: usize, p: &CountedPoint| {
         counter.shown_on(i, frame) && room.contains(xf.screen_at((p.x, p.y)))
     };
@@ -216,14 +215,7 @@ pub(super) fn draw(painter: &egui::Painter, counter: &PointCounter, frame: usize
         let c = xf.screen_at((p.x, p.y));
         let [r, g, b] = counter.groups[p.group].color;
         let color = Color32::from_rgb(r, g, b);
-        // Both halos first, a point longer at each end, so neither arm's
-        // outline is drawn over the other arm.
-        let (x, y) = (Vec2::new(ARM, 0.0), Vec2::new(0.0, ARM));
-        let (hx, hy) = (Vec2::new(ARM + 1.0, 0.0), Vec2::new(0.0, ARM + 1.0));
-        painter.line_segment([c - hx, c + hx], halo);
-        painter.line_segment([c - hy, c + hy], halo);
-        painter.line_segment([c - x, c + x], Stroke::new(STROKE, color));
-        painter.line_segment([c - y, c + y], Stroke::new(STROKE, color));
+        mark(painter, c, color);
         if !numbered {
             continue;
         }
@@ -246,6 +238,18 @@ pub(super) fn draw(painter: &egui::Painter, counter: &PointCounter, frame: usize
         }
         painter.galley(at, galley, color);
     }
+}
+
+pub(super) fn mark(painter: &egui::Painter, c: egui::Pos2, color: Color32) {
+    let halo = Stroke::new(HALO_STROKE, HALO);
+    // Both halos first, a point longer at each end, so neither arm's
+    // outline is drawn over the other arm.
+    let (x, y) = (Vec2::new(ARM, 0.0), Vec2::new(0.0, ARM));
+    let (hx, hy) = (Vec2::new(ARM + 1.0, 0.0), Vec2::new(0.0, ARM + 1.0));
+    painter.line_segment([c - hx, c + hx], halo);
+    painter.line_segment([c - hy, c + hy], halo);
+    painter.line_segment([c - x, c + x], Stroke::new(STROKE, color));
+    painter.line_segment([c - y, c + y], Stroke::new(STROKE, color));
 }
 
 /// What the status line says when a session on `stack` starts from its
@@ -659,9 +663,7 @@ impl super::ViewerApp {
             } else {
                 stack.set_overlay(Vec::new());
                 self.report_done(
-                    "Removed the overlay: there are no points. Save the file to write it \
-                     without one."
-                        .to_string(),
+                    "Removed the point annotations. Save to write the updated overlay.".to_string(),
                 );
             }
             return;

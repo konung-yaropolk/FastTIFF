@@ -832,7 +832,11 @@ impl<W: Write + Seek> TiffWriter<W> {
         // ImageJ dialect.
         let ij_metadata: Option<(Vec<u8>, Vec<u32>)> = match &self.metadata {
             Some(meta) if self.metadata_format == MetadataFormat::ImageJ => {
-                metadata::imagej::serialize_ij_metadata(&meta.channel_luts(), &meta.overlay)
+                metadata::imagej::serialize_ij_metadata(
+                    &meta.channel_luts(),
+                    &meta.overlay,
+                    meta.selection_roi.as_deref(),
+                )
             }
             _ => None,
         };

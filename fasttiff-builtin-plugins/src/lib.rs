@@ -200,6 +200,11 @@ macro_rules! builtins {
     };
 }
 
+// Interactive document tools are hosted by the canvas and can accept a dropped
+// attachment while the document remains open.
+#[cfg(feature = "plugin-roi-overlay")]
+pub mod roi_overlay;
+
 builtins! {
     // ---- filters
     zproject if (feature = "plugin-zproject") => plugins(ZProject);

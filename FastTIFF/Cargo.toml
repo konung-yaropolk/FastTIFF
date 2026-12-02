@@ -1,6 +1,6 @@
 [package]
 name = "FastTIFF"
-version = "1.28.3"
+version = "1.28.4"
 edition = "2021"
 description = "A lightning-fast multi-frame TIFF viewer with ImageJ-compatible rendering."
 license = "GPL-3.0-only"
@@ -52,6 +52,7 @@ renderer-glow = ["eframe/glow", "scivis-render/backend-glow"]
 # compile an application with no plugins at all unless `plugins-none` says it
 # was meant, so a forgotten one fails at the build rather than at the ship.
 builtin-plugins = [
+    "plugin-roi-overlay",
     "plugin-zproject",
     "plugin-plot-axis",
     "plugin-image-tools",
@@ -72,6 +73,7 @@ builtin-plugins = [
     # is one, and it is the only test run the Linux CI job has.
     "fasttiff-builtin-plugins/builtin-plugins",
 ]
+plugin-roi-overlay = ["fasttiff-builtin-plugins/plugin-roi-overlay", "_any-builtin"]
 plugin-image-tools = ["fasttiff-builtin-plugins/plugin-image-tools", "_any-builtin"]
 plugin-zproject = ["fasttiff-builtin-plugins/plugin-zproject", "_any-builtin"]
 plugin-plot-axis = ["fasttiff-builtin-plugins/plugin-plot-axis", "_any-builtin"]

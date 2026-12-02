@@ -136,6 +136,8 @@ pub struct Document {
     /// what it was without one; see [`crate::save`] for what a non-empty one
     /// changes.
     pub(crate) overlay: Vec<fast_tiff_lib::PointRoi>,
+    pub(crate) overlay_records: Vec<std::sync::Arc<[u8]>>,
+    overlay_revision: u64,
     /// The workers and caches every view of this document shares.
     pub(crate) services: Services,
     /// Set when this document is a plugin's result shown in this window: the
@@ -301,6 +303,8 @@ impl Document {
         // No worker is started here: each starts when a view first needs it
         // (see `Services`).
         let mut stack = Document {
+            overlay_records: tiff.meta.overlay_records.clone(),
+            overlay_revision: 0,
             tiff: Arc::new(tiff),
             path,
             frame_index: 0,
@@ -402,9 +406,38 @@ impl Document {
         &self.overlay
     }
 
-    /// Replace the overlay a save writes; empty, a save writes none.
+    /// Encoded ImageJ overlay entries in drawing order.
+    pub fn overlay_records(&self) -> &[std::sync::Arc<[u8]>] {
+        &self.overlay_records
+    }
+    /// Changes when a canvas layer needs to refresh its cached geometry.
+    pub fn overlay_revision(&self) -> u64 {
+        self.overlay_revision
+    }
+
+    /// Replace the point overlay a save writes; empty, a save writes none.
     pub fn set_overlay(&mut self, rois: Vec<fast_tiff_lib::PointRoi>) {
+        if self.overlay == rois {
+            return;
+        }
+        self.overlay_records.retain(|r| r.get(6) != Some(&10));
+        // The counter works in the displayed axes. Stored records always use
+        // the file's axes, including when a Z stack is displayed as a movie.
+        let file_axes = crate::display::Dims {
+            channels: self.tiff.meta.channels,
+            slices: self.tiff.meta.slices,
+            frames: self.tiff.meta.frames,
+        };
+        let rgb = self.display.layout().shown_as_rgb();
+        let shown = self.display.dims();
+        self.overlay_records
+            .extend(rois.iter().filter(|r| !r.points.is_empty()).map(|r| {
+                crate::save::placed_for_imagej(r.clone(), file_axes, rgb, shown)
+                    .to_imagej_bytes()
+                    .into()
+            }));
         self.overlay = rois;
+        self.overlay_revision += 1;
     }
 
     /// The histograms of the frame on screen, binned from the decodes that
@@ -603,6 +636,17 @@ impl<'a> DocumentMut<'a> {
     /// the last.
     pub fn step_frame(&mut self, by: isize) {
         self.doc.step_frame(by);
+    }
+
+    /// Attach validated regions to this document, keeping earlier annotations.
+    pub fn append_regions(
+        &mut self,
+        points: Vec<fast_tiff_lib::PointRoi>,
+        shapes: Vec<std::sync::Arc<[u8]>>,
+    ) {
+        self.doc.overlay.extend(points);
+        self.doc.overlay_records.extend(shapes);
+        self.doc.overlay_revision += 1;
     }
 
     /// [`Document::set_overlay`]: replace the overlay a save writes.

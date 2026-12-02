@@ -75,6 +75,8 @@ mod plot;
 mod plugins_ui;
 mod point_counter;
 mod region_pick;
+#[cfg(feature = "plugin-roi-overlay")]
+mod roi_overlay;
 mod scale;
 mod screen;
 mod scroll;
@@ -367,6 +369,11 @@ const ICON_SIZE: f32 = 14.0;
 /// somewhere other than this frame's user input, but for files, which come in
 /// through the platform ([`platform::Platform::take_incoming_files`]).
 enum Incoming {
+    #[cfg(feature = "plugin-roi-overlay")]
+    Regions(
+        u64,
+        Result<Vec<fasttiff_builtin_plugins::roi_overlay::Attachment>, String>,
+    ),
     #[cfg(not(target_arch = "wasm32"))]
     SavedScratch(Box<fast_tiff_viewer::save::SavedScratch>),
     ImportPrompt(ImportPrompt),
@@ -1019,6 +1026,8 @@ pub struct ViewerApp {
     /// The canvas tools: a plot's regions, a rectangle a plugin asked for, the
     /// point counter.
     tools: Tools,
+    #[cfg(feature = "plugin-roi-overlay")]
+    regions: roi_overlay::Layer,
     /// The rectangle a plugin asked for, drawn and confirmed, waiting for the
     /// run it is the selection of: which plugin, and the regions.
     ///
@@ -1205,6 +1214,8 @@ impl ViewerApp {
             open_rx,
             job: None,
             tools: Tools::default(),
+            #[cfg(feature = "plugin-roi-overlay")]
+            regions: Default::default(),
             picked: None,
             platform: Current::new(),
             target,
@@ -1223,6 +1234,11 @@ impl ViewerApp {
     /// the previous one. The core records any failure as a notice, which the
     /// bottom bar shows, and keeps the old stack loaded.
     fn apply_opened(&mut self, opened: Opened) {
+        #[cfg(feature = "plugin-roi-overlay")]
+        if roi_overlay::is_attachment(&opened) {
+            self.import_regions(opened);
+            return;
+        }
         // Started, not done: opening walks the whole IFD chain and then decodes
         // a frame per channel to find its display range, which on a large stack
         // is seconds. Doing that here would be seconds of a window that does not
@@ -1350,6 +1366,10 @@ impl ViewerApp {
         self.clear_message();
         self.view.reset();
         self.tools.reset();
+        #[cfg(feature = "plugin-roi-overlay")]
+        {
+            self.regions = Default::default();
+        }
         self.panel.reset();
         // The pop-ups mostly stay up on the desktop, repointed at the new
         // document; each says for itself (`AppWindow::outlives_document`).
@@ -1370,6 +1390,12 @@ impl ViewerApp {
     fn drain_pending_open(&mut self) {
         while let Ok(message) = self.open_rx.try_recv() {
             match message {
+                #[cfg(feature = "plugin-roi-overlay")]
+                Incoming::Regions(generation, result) => {
+                    if generation == self.document_generation() {
+                        self.apply_regions(result);
+                    }
+                }
                 #[cfg(not(target_arch = "wasm32"))]
                 Incoming::SavedScratch(saved) => {
                     if let Some(mut doc) = self.core.document_mut() {

@@ -276,6 +276,16 @@ fn an_armed_tool_has_the_primary_button_and_the_middle_one_still_pans() {
     h.drag(ON_CANVAS, ON_CANVAS - vec2(100.0, 80.0));
     assert_eq!(pan(&h), vec2(100.0, 80.0), "nothing armed: it pans");
 
+    #[cfg(feature = "plugin-roi-overlay")]
+    {
+        choose(&mut h, &["☰"]);
+        for submenu in ["Analysis", "ROI and Overlay"] {
+            h.hover(h.text_rect(submenu).center());
+            h.frames(3);
+        }
+        choose(&mut h, &["Point counter"]);
+    }
+    #[cfg(not(feature = "plugin-roi-overlay"))]
     choose(&mut h, &["☰", "Analysis", "Point counter"]);
     assert!(h.app.tools.point_counter.is_some(), "the menu armed it");
     let before = pan(&h);

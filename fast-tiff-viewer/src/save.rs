@@ -166,6 +166,7 @@ pub struct SaveSource {
     reuse_scratch: bool,
     /// [`Document::overlay`], as it was when the snapshot was taken.
     overlay: Vec<fast_tiff_lib::PointRoi>,
+    overlay_records: Vec<std::sync::Arc<[u8]>>,
 }
 
 impl SaveSource {
@@ -179,6 +180,7 @@ impl SaveSource {
             tiff: std::sync::Arc::clone(&stack.tiff),
             display: stack.display.snapshot(),
             overlay: stack.overlay.clone(),
+            overlay_records: stack.overlay_records.clone(),
             #[cfg(all(feature = "mmap", not(target_arch = "wasm32")))]
             scratch: stack.derived.as_ref().and_then(|d| d.scratch.clone()),
             #[cfg(all(feature = "mmap", not(target_arch = "wasm32")))]
@@ -192,6 +194,7 @@ impl SaveSource {
                         && initial.luts() == stack.display.luts()
                         && initial.window(0) == stack.display.window(0)
                         && stack.overlay == stack.tiff.meta.overlay
+                        && stack.overlay_records == stack.tiff.meta.overlay_records
                 }),
         }
     }
@@ -460,7 +463,9 @@ fn write_all<W: std::io::Write + std::io::Seek>(
     // reads `images=N` frames from.
     //
     // Not when that is past what a classic TIFF holds (module docs).
-    let uncompressed = !stack.overlay.is_empty()
+    let uncompressed = (!stack.overlay.is_empty()
+        || !stack.overlay_records.is_empty()
+        || stack.tiff.meta.selection_roi.is_some())
         && fits_classic_uncompressed(stack.tiff.frames.len(), bytes_per_frame);
     let options = if !uncompressed {
         options
@@ -601,7 +606,7 @@ pub(crate) fn hyperstack_to_flat(
 ///   they differ — an axis that was "all" stays all;
 /// * on a stack that is not a hyperstack, ImageJ goes by the ROI's position,
 ///   and a ROI that has one carries no hyperstack position to mislead it.
-fn placed_for_imagej(
+pub(crate) fn placed_for_imagej(
     mut roi: fast_tiff_lib::PointRoi,
     dims: Dims,
     rgb: bool,
@@ -633,6 +638,100 @@ fn placed_for_imagej(
         }
     }
     roi
+}
+
+/// Keep the bytes describing a region intact when the viewer folds a
+/// single Z or channel axis into time. Only its ImageJ placement changes.
+fn place_record(
+    raw: &std::sync::Arc<[u8]>,
+    old: Dims,
+    new: Dims,
+    rgb: bool,
+) -> std::sync::Arc<[u8]> {
+    let axes = |d: Dims| {
+        [
+            if rgb { 1 } else { d.channels.max(1) },
+            d.slices.max(1),
+            d.frames.max(1),
+        ]
+    };
+    let (a, b) = (axes(old), axes(new));
+    if a.into_iter().try_fold(1usize, usize::checked_mul).is_none() {
+        return raw.clone();
+    }
+    let get = |i: usize| {
+        raw.get(i..i.checked_add(4)?)
+            .map(|s| u32::from_be_bytes(s.try_into().unwrap()))
+    };
+    let Some(flat) = get(56) else {
+        return raw.clone();
+    };
+    let Some(h) = get(60).map(|h| h as usize) else {
+        return raw.clone();
+    };
+    let hs = if h >= 64 && h <= raw.len().saturating_sub(16) {
+        [4, 8, 12].map(|i| get(h + i).unwrap_or(0))
+    } else {
+        [0; 3]
+    };
+    if a == b || (hs == [0; 3] && (flat == 0 || flat > i32::MAX as u32)) {
+        return raw.clone();
+    }
+    let (new_flat, new_hs) = if hs == [0; 3] {
+        if !opens_as_imagej_hyperstack(new, rgb) {
+            return raw.clone();
+        }
+        (flat, flat_to_hyperstack(flat, new, rgb))
+    } else {
+        let Some(first) = hyperstack_to_flat(hs, old, rgb, false) else {
+            return raw.clone();
+        };
+        if Some(first) == hyperstack_to_flat(hs, old, rgb, true) {
+            (
+                first,
+                if opens_as_imagej_hyperstack(new, rgb) {
+                    flat_to_hyperstack(first, new, rgb)
+                } else {
+                    [0; 3]
+                },
+            )
+        } else {
+            let mut active = a.into_iter().zip(hs).filter(|&(n, _)| n > 1);
+            let mut mapped = [0; 3];
+            for (i, &n) in b.iter().enumerate().filter(|&(_, n)| *n > 1) {
+                let Some((len, pos)) = active.next() else {
+                    return raw.clone();
+                };
+                if len != n {
+                    return raw.clone();
+                }
+                mapped[i] = pos;
+            }
+            if active.next().is_some() {
+                return raw.clone();
+            }
+            (0, mapped)
+        }
+    };
+    if new_hs == hs && flat == new_flat {
+        return raw.clone();
+    }
+    let mut data = raw.to_vec();
+    let h = if h == 0 && new_hs != [0; 3] {
+        let h = data.len();
+        data.resize(h + 64, 0);
+        data[60..64].copy_from_slice(&(h as u32).to_be_bytes());
+        h
+    } else {
+        h
+    };
+    data[56..60].copy_from_slice(&new_flat.to_be_bytes());
+    if h >= 64 && h <= data.len().saturating_sub(16) {
+        for (i, v) in new_hs.into_iter().enumerate() {
+            data[h + 4 + i * 4..h + 8 + i * 4].copy_from_slice(&v.to_be_bytes());
+        }
+    }
+    data.into()
 }
 
 /// Whether ImageJ will read the overlay back from a save of `stack`: whether
@@ -711,15 +810,13 @@ fn metadata_of(stack: &SaveSource) -> StackMetaWrite {
     }
     // The overlay — the file's own points, or the point counter's — as ImageJ
     // overlay ROIs, each where ImageJ will draw it on these axes.
-    if !stack.overlay.is_empty() {
-        let rgb = stack.display.layout().shown_as_rgb();
-        // The axes the file was written with, which a hyperstack position read
-        // from it is in.
-        let read_in = Dims {
-            channels: meta.channels,
-            slices: meta.slices,
-            frames: meta.frames,
-        };
+    let rgb = stack.display.layout().shown_as_rgb();
+    let read_in = Dims {
+        channels: meta.channels,
+        slices: meta.slices,
+        frames: meta.frames,
+    };
+    if !stack.overlay.is_empty() && !stack.overlay_records.iter().any(|r| r.get(6) == Some(&10)) {
         out = out.overlay(
             stack
                 .overlay
@@ -727,7 +824,17 @@ fn metadata_of(stack: &SaveSource) -> StackMetaWrite {
                 .map(|roi| placed_for_imagej(roi.clone(), dims, rgb, read_in)),
         );
     }
-    out
+    let records: Vec<_> = stack
+        .overlay_records
+        .iter()
+        .map(|r| place_record(r, read_in, dims, rgb))
+        .collect();
+    out.imagej_regions(
+        &records,
+        meta.selection_roi
+            .as_ref()
+            .map(|r| place_record(r, read_in, dims, rgb)),
+    )
 }
 
 /// Whatever the source's `ImageDescription` said that this writer is not about

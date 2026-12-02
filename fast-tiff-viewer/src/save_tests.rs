@@ -939,6 +939,30 @@ fn the_overlay_is_readable_by_imagej_below_4_gib() {
     assert!(overlay_readable_by_imagej(&s));
 }
 
+#[test]
+fn shape_keeps_its_plane_and_style_when_z_becomes_time() {
+    let mut stack = open(source(SampleType::U8, 2, 5, 1));
+    let mut shape = vec![0; 128];
+    shape[..4].copy_from_slice(b"Iout");
+    shape[4..6].copy_from_slice(&228u16.to_be_bytes());
+    shape[6] = 2;
+    shape[12..14].copy_from_slice(&2u16.to_be_bytes());
+    shape[14..16].copy_from_slice(&3u16.to_be_bytes());
+    shape[40..44].copy_from_slice(&[255, 5, 100, 215]);
+    shape[60..64].copy_from_slice(&64u32.to_be_bytes());
+    shape[72..76].copy_from_slice(&3u32.to_be_bytes());
+    stack.overlay_records.push(shape.clone().into());
+    let saved = save_to_bytes(&SaveSource::of(&stack), &mut |_| true).unwrap();
+    let back = TiffStack::from_bytes(saved).unwrap();
+    assert_eq!(
+        (back.meta.channels, back.meta.slices, back.meta.frames),
+        (2, 1, 5)
+    );
+    shape[72..76].fill(0);
+    shape[76..80].copy_from_slice(&3u32.to_be_bytes());
+    assert_eq!(back.meta.overlay_records[0].as_ref(), shape);
+}
+
 /// A stack of `T` samples with display range `range` in its description, and
 /// the samples `0, 1, 2, ...` (wrapping).
 fn ranged(sample: SampleType, range: (f64, f64)) -> Document {

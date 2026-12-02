@@ -389,6 +389,17 @@ impl ViewerApp {
         // The tools' regions and marks, over the picture and clipped to the
         // panel like everything else here: one tool's regions, then the
         // counted points over them (see `canvas_tool::Layer`).
+        #[cfg(feature = "plugin-roi-overlay")]
+        if placed.is_visible() {
+            if let Some(doc) = self.core.document() {
+                self.regions.draw(
+                    &ui.painter().with_clip_rect(visible),
+                    &xf,
+                    doc,
+                    self.tools.point_counter.is_none(),
+                );
+            }
+        }
         for tool in tools.drawn.iter().filter_map(|&slot| self.tools.get(slot)) {
             tool.draw(&ui.painter().with_clip_rect(panel_rect), &xf, frame);
         }

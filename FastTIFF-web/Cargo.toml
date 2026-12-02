@@ -11,7 +11,7 @@
 # so the `panic = "abort"` this crate once set for itself changed nothing.
 [package]
 name = "fasttiff-web-egui"
-version = "1.28.3"
+version = "1.28.4"
 edition = "2021"
 description = "FastTIFF's egui interface, compiled to WebAssembly and drawn on a browser canvas."
 license = "GPL-3.0-only"
@@ -34,6 +34,7 @@ crate-type = ["cdylib", "rlib"]
 [features]
 default = ["builtin-plugins"]
 builtin-plugins = ["fasttiff/builtin-plugins"]
+plugin-roi-overlay = ["fasttiff/plugin-roi-overlay"]
 plugin-image-tools = ["fasttiff/plugin-image-tools"]
 plugin-zproject = ["fasttiff/plugin-zproject"]
 plugin-plot-axis = ["fasttiff/plugin-plot-axis"]

@@ -545,6 +545,11 @@ impl PointCounter {
     /// at 0 covers all of it) is on the one frame. When they are not, the
     /// points are on every frame.
     pub fn from_overlay(stack: &Document) -> Self {
+        Self::from_document_rois(stack, stack.overlay())
+    }
+
+    /// Interpret imported point positions in the same axes as embedded points.
+    pub fn from_document_rois(stack: &Document, rois: &[PointRoi]) -> Self {
         let meta = &stack.tiff.meta;
         let written = crate::display::Dims {
             channels: meta.channels,
@@ -552,8 +557,7 @@ impl PointCounter {
             frames: meta.frames,
         };
         let rgb = stack.display.layout().shown_as_rgb();
-        let rois: Vec<PointRoi> = stack
-            .overlay
+        let rois: Vec<PointRoi> = rois
             .iter()
             .map(|roi| {
                 let mut roi = roi.clone();

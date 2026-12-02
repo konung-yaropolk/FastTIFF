@@ -77,6 +77,10 @@ impl ViewerApp {
                     match plugins_ui::plugins_menu(ui, available, has_stack, folder) {
                         plugins_ui::MenuAction::Export(i) => cmds.push(UiCommand::Export(i)),
                         plugins_ui::MenuAction::Run(i) => cmds.push(UiCommand::StartPlugin(i)),
+                        #[cfg(feature = "plugin-roi-overlay")]
+                        plugins_ui::MenuAction::Regions(action) => {
+                            cmds.push(UiCommand::Regions(action))
+                        }
                         plugins_ui::MenuAction::PointCounter => {
                             cmds.push(UiCommand::OpenPointCounter)
                         }

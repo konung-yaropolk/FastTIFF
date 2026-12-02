@@ -1,6 +1,6 @@
 [package]
 name = "fasttiff-builtin-plugins"
-version = "0.28.3"
+version = "0.28.4"
 edition = "2021"
 rust-version.workspace = true
 description = "The plugins FastTIFF compiles in: filters, registration, deconvolution, and the PNG, OIR, NIfTI and DICOM importers, written against the FastTIFF plugin SDK alone."
@@ -56,6 +56,7 @@ default = ["threads", "mmap", "builtin-plugins"]
 # `src/lib.rs` — so that enabling one for a target it cannot serve is inert
 # rather than broken.
 builtin-plugins = [
+    "plugin-roi-overlay",
     "plugin-zproject",
     "plugin-plot-axis",
     "plugin-image-tools",
@@ -71,6 +72,7 @@ builtin-plugins = [
 ]
 
 # Tools with no external dependencies.
+plugin-roi-overlay = ["dep:fast-tiff-lib", "dep:zip", "dep:lyon_tessellation", "dep:anyhow"]
 plugin-image-tools = ["_shared-deliver", "_shared-store"]
 plugin-zproject = []
 plugin-plot-axis = []
@@ -151,6 +153,9 @@ threads = ["dep:rayon"]
 mmap = ["oir-reader?/mmap"]
 
 [dependencies]
+anyhow = { workspace = true, optional = true }
+zip = { version = "4.6.1", default-features = false, features = ["deflate-flate2"], optional = true }
+lyon_tessellation = { version = "1", optional = true }
 # What a third-party plugin depends on, and all a plugin here may use of the
 # host: the traits it implements and the dialog, image and result types
 # (`-api`), and the `Registrar` it is installed through (`fasttiff-plugin`,
