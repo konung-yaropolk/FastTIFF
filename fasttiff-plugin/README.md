@@ -111,7 +111,7 @@ to draw something the host did not expect.
 ```rust
 let info = host.image();          // width, height, channels, slices, frames
 for z in 0..info.slices {
-    host.read_plane_f32(Plane::new(c, z, t), &mut buf)?;   // fills to plane_len()
+    host.read_plane_f32(Plane::new(c, z, t), &mut buf)?;   // sized to plane_len()
     if !host.progress(z as f32 / info.slices as f32) {
         return Ok(Outcome::Cancelled);                     // the user pressed stop
     }
@@ -121,6 +121,14 @@ for z in 0..info.slices {
 One plane at a time, into a buffer you own. A 4 GB stack cannot be handed across
 a plugin boundary, and lending you a slice of the host's memory map would stop
 being sound the moment your library was compiled by a different toolchain.
+
+The host decodes straight into that buffer: no plane is staged on its side and
+copied across, and nothing the buffer held is read, so reusing one `Vec` from
+plane to plane costs no clearing. `read_plane_f32` resizes it only when it is
+not a plane long, so it is allocated and zeroed once per run. When the buffer is
+already the right length — a slice of a larger one, say — `read_plane_f32_into`
+takes the slice itself, exactly `plane_len()` long; any other length is an error
+with nothing written.
 
 `read_plane_f32` gives the file's own values, untouched — that is the one to
 process with. `read_plane_u16` gives what the viewer displays: 8-bit widened,
@@ -157,8 +165,9 @@ For the whole of one run:
   while you work; you will not see it, so a long run cannot produce a result
   computed from two different states.
 * A plane that was in range stays in range.
-* Every `read_*` either fills your buffer to exactly `plane_len()` or returns
-  `Err` — never a short read.
+* Every `read_*` either writes every sample of a buffer exactly `plane_len()`
+  long or returns `Err` — never a short read — and never reads what the buffer
+  held.
 
 And for every call: **your plugin is treated exactly as a built-in one is.**
 FastTIFF registers its own plugins through this same crate and this same C
@@ -223,6 +232,29 @@ with a message naming the version it needs, a Stop has nothing to stop, and a
 button is drawn as a label saying it needs a newer FastTIFF; everything else
 works. Minor 1.4 added the colour tables (`view().luts`) and a result's channel
 names, which an older host simply does not send.
+
+### What changed for plugin authors
+
+Changes to this crate and `fasttiff-plugin-api` that are not an ABI minor, so
+the version above does not show them:
+
+* **`HostContext`'s plane reads take a slice.** What an implementor of
+  `HostContext` provides — a test host, an embedding — is now
+  `read_plane_u16_into` and `read_plane_f32_into`, over `&mut [T]` exactly
+  `image().plane_len()` long: every sample written, or `Err` with a
+  wrong-length slice untouched. The `Vec` forms a plugin calls,
+  `read_plane_f32(plane, &mut buf)` and `read_plane_u16`, moved to
+  `HostContextExt`; `use fasttiff_plugin::api::*` brings it in, a narrower
+  import names it. They resize the buffer only when its length differs, to
+  what the host's `plane_len(plane)` answers (a provided method: a Rust host
+  that can tell a damaged file's plane is unreadable refuses it there, before
+  the buffer grows; across the C table, which has no such call yet, it is
+  `image().plane_len()` and the read itself refuses), and the host decodes
+  straight into it, where it used to decode into a buffer of its own and copy
+  across, after the plugin's side had zeroed yours. A plugin written against
+  the C table directly must pass a buffer aligned for its sample type and
+  initialised (`FtHost::read_plane_f32` says why); a null, misaligned or short
+  one is `BadArgument` with nothing written.
 
 ### Changing the boundary itself
 

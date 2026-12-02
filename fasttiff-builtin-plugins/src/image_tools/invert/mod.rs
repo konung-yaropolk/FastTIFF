@@ -29,8 +29,8 @@
 //! the mapping depends on the file.
 
 use fasttiff_plugin_api::{
-    HostContext, ImageSpec, ImageStream, Outcome, ParamDecl, Params, Plane, Plugin, PluginError,
-    PluginInfo,
+    HostContext, HostContextExt, ImageSpec, ImageStream, Outcome, ParamDecl, Params, Plane, Plugin,
+    PluginError, PluginInfo,
 };
 
 use crate::shared::{in_new_window, target, Store, Stored};

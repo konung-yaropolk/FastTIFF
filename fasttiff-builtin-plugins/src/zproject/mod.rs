@@ -1,8 +1,8 @@
 //! Z Project: flatten one of a stack's axes with a per-pixel statistic.
 
 use fasttiff_plugin_api::{
-    HostContext, ImageInfo, ImageResult, Outcome, ParamDecl, ParamKind, Params, PixelType, Plane,
-    PlaneData, Plugin, PluginError, PluginInfo,
+    HostContext, HostContextExt, ImageInfo, ImageResult, Outcome, ParamDecl, ParamKind, Params,
+    PixelType, Plane, PlaneData, Plugin, PluginError, PluginInfo,
 };
 
 /// An axis a projection can run along.

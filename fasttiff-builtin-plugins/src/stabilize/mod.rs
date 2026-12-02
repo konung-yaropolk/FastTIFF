@@ -31,8 +31,8 @@ mod params;
 
 use super::shared::{self, Store, Stored};
 use fasttiff_plugin_api::{
-    HostContext, ImageSpec, ImageStream, Outcome, ParamDecl, Params, Plane, Plugin, PluginError,
-    PluginInfo, StreamTarget,
+    HostContext, HostContextExt, ImageSpec, ImageStream, Outcome, ParamDecl, Params, Plane, Plugin,
+    PluginError, PluginInfo, StreamTarget,
 };
 use suite2p_registration::{work, Border, Measured, Registered, Session};
 

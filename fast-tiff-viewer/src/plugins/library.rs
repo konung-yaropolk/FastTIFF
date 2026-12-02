@@ -58,9 +58,9 @@ use fasttiff_plugin_abi as abi;
 use fasttiff_plugin_api::{
     Animation, AnimationOutput, Confidence, DocumentResult, ExportRequest, Exporter, FileType,
     HostContext, ImageSpec, ImportHost, ImportRequest, ImportResult, Importer, Lut,
-    MovieResolution, Outcome, ParamDecl, ParamKind, ParamValue, Params, PixelType, PlaneData,
-    PlaneRef, Plot, Plugin, PluginError, PluginInfo, Pose, SelectionKind, Series, StackInfo,
-    StreamTarget,
+    MovieResolution, Outcome, ParamDecl, ParamKind, ParamValue, Params, PixelType, Plane,
+    PlaneData, PlaneRef, Plot, Plugin, PluginError, PluginInfo, Pose, SelectionKind, Series,
+    StackInfo, StreamTarget,
 };
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -578,31 +578,19 @@ unsafe fn file_types_of(
 // ------------------------------------------------------------- host callbacks
 
 /// The host state a running plugin can reach, behind the C table.
+///
+/// No plane buffer of its own: the plane readers decode straight into the
+/// buffer the *plugin* passed (see [`plugin_plane`]), so a read costs the
+/// decode and nothing else — no plane-sized staging here, and no copy across.
 struct HostCell<'a> {
     inner: &'a mut dyn HostContext,
     name: String,
     path: String,
-    /// Staging for the plane readers, reused between calls.
-    ///
-    /// The C readers write into a buffer the *plugin* owns, so the host has to
-    /// decode somewhere of its own first and then copy across. Allocating that
-    /// somewhere per call — which is what this did — costs a plane-sized malloc
-    /// and free on every read, so a plugin walking a thousand planes paid a
-    /// thousand of each. The copy itself is inherent to the current contract;
-    /// the allocation was not.
-    scratch_f32: Vec<f32>,
-    scratch_u16: Vec<u16>,
 }
 
 impl<'a> HostCell<'a> {
     fn new(inner: &'a mut dyn HostContext, name: String, path: String) -> Self {
-        HostCell {
-            inner,
-            name,
-            path,
-            scratch_f32: Vec::new(),
-            scratch_u16: Vec::new(),
-        }
+        HostCell { inner, name, path }
     }
 }
 
@@ -843,31 +831,11 @@ unsafe extern "C" fn cb_read_plane_f32(
         let Some(mut cell) = enter::<HostCell>(ctx) else {
             return abi::FtStatus::BadArgument;
         };
-        let need = cell.inner.image().plane_len() as u64;
-        // The plugin states the buffer's capacity; writing past it would be a
-        // buffer overflow in the *plugin's* memory, caused by the host.
-        if out.is_null() || cap < need {
-            return abi::FtStatus::BadArgument;
-        }
-        // `take`/put-back rather than a borrow: `cell.inner` and `cell.scratch`
-        // are both behind the same `&mut cell`, and the reader needs the first
-        // mutably while writing into the second.
-        let mut buf = std::mem::take(&mut cell.scratch_f32);
-        let result = cell.inner.read_plane_f32(
-            fasttiff_plugin_api::Plane::new(c as usize, z as usize, t as usize),
-            &mut buf,
-        );
-        let status = match result {
-            Ok(()) => {
-                let n = buf.len().min(need as usize);
-                std::ptr::copy_nonoverlapping(buf.as_ptr(), out, n);
-                abi::FtStatus::Ok
-            }
-            Err(PluginError::OutOfRange(_)) => abi::FtStatus::OutOfRange,
-            Err(_) => abi::FtStatus::Error,
-        };
-        cell.scratch_f32 = buf;
-        status
+        // SAFETY: `out` and `cap` are the plugin's, under the contract
+        // `plugin_plane` states, and the slice lives only for this callback.
+        read_plane_for(&mut cell, (c, z, t), out, cap, |h, p, s| {
+            h.read_plane_f32_into(p, s)
+        })
     })
 }
 
@@ -883,27 +851,79 @@ unsafe extern "C" fn cb_read_plane_u16(
         let Some(mut cell) = enter::<HostCell>(ctx) else {
             return abi::FtStatus::BadArgument;
         };
-        let need = cell.inner.image().plane_len() as u64;
-        if out.is_null() || cap < need {
-            return abi::FtStatus::BadArgument;
-        }
-        let mut buf = std::mem::take(&mut cell.scratch_u16);
-        let result = cell.inner.read_plane_u16(
-            fasttiff_plugin_api::Plane::new(c as usize, z as usize, t as usize),
-            &mut buf,
-        );
-        let status = match result {
-            Ok(()) => {
-                let n = buf.len().min(need as usize);
-                std::ptr::copy_nonoverlapping(buf.as_ptr(), out, n);
-                abi::FtStatus::Ok
-            }
-            Err(PluginError::OutOfRange(_)) => abi::FtStatus::OutOfRange,
-            Err(_) => abi::FtStatus::Error,
-        };
-        cell.scratch_u16 = buf;
-        status
+        // SAFETY: as in `cb_read_plane_f32`.
+        read_plane_for(&mut cell, (c, z, t), out, cap, |h, p, s| {
+            h.read_plane_u16_into(p, s)
+        })
     })
+}
+
+/// One plane read for a plugin: its buffer checked, then the run's host
+/// decoding straight into it.
+///
+/// What comes back `Ok` was written whole: the inner host's slice read
+/// promises it, and the slice is exactly the plane, so there is no short read
+/// to report as a success. A buffer that cannot be the plane is refused before
+/// anything is decoded or written.
+///
+/// # Safety
+/// As [`plugin_plane`], for `out` and `cap`.
+unsafe fn read_plane_for<T>(
+    cell: &mut HostCell,
+    (c, z, t): (u64, u64, u64),
+    out: *mut T,
+    cap: u64,
+    read: impl FnOnce(&mut dyn HostContext, Plane, &mut [T]) -> Result<(), PluginError>,
+) -> abi::FtStatus {
+    let need = cell.inner.image().plane_len();
+    // SAFETY: the caller's.
+    let Some(out) = (unsafe { plugin_plane(out, cap, need) }) else {
+        return abi::FtStatus::BadArgument;
+    };
+    // An index this target's `usize` cannot hold names no plane of any
+    // stack; truncating it could name a real one.
+    let index = |i: u64| usize::try_from(i).ok();
+    let (Some(c), Some(z), Some(t)) = (index(c), index(z), index(t)) else {
+        return abi::FtStatus::OutOfRange;
+    };
+    match read(&mut *cell.inner, Plane::new(c, z, t), out) {
+        Ok(()) => abi::FtStatus::Ok,
+        Err(PluginError::OutOfRange(_)) => abi::FtStatus::OutOfRange,
+        Err(_) => abi::FtStatus::Error,
+    }
+}
+
+/// The plugin's buffer as the slice a plane is decoded into, or `None` when
+/// it cannot be one. Checked in this order, before anything is written:
+/// - null;
+/// - `cap` (in samples) short of the plane's `need`: the plugin states its
+///   buffer's capacity, and writing past it would be an overflow in the
+///   *plugin's* memory, caused by the host;
+/// - misaligned for `T`, which no Rust slice may be;
+/// - a plane too large to be one allocation (`isize::MAX` bytes), which no
+///   honest `cap` can cover.
+///
+/// # Safety
+/// When `out` passes those checks, it must point at `cap` initialised `T`s
+/// that the plugin owns and does not touch until the callback returns — the
+/// contract `FtHost::read_plane_f32` states — and the slice must not outlive
+/// the callback. Initialised because a slice over uninitialised memory is
+/// undefined behaviour whether or not it is read; the host never reads what
+/// it held, only samples it has written itself.
+unsafe fn plugin_plane<'b, T>(out: *mut T, cap: u64, need: usize) -> Option<&'b mut [T]> {
+    if out.is_null() || cap < need as u64 || !out.is_aligned() {
+        return None;
+    }
+    if need
+        .checked_mul(std::mem::size_of::<T>())
+        .is_none_or(|bytes| bytes > isize::MAX as usize)
+    {
+        return None;
+    }
+    // SAFETY: non-null and aligned, checked above; `need` elements are at
+    // most `cap`, which the caller vouches are initialised, the plugin's, and
+    // not aliased for the callback; and `need` of them fit in `isize` bytes.
+    Some(unsafe { std::slice::from_raw_parts_mut(out, need) })
 }
 
 unsafe extern "C" fn cb_stack_info(
@@ -2466,20 +2486,12 @@ impl HostContext for ImportOnly<'_> {
         static EMPTY: std::sync::OnceLock<StackInfo> = std::sync::OnceLock::new();
         EMPTY.get_or_init(StackInfo::default)
     }
-    fn read_plane_u16(
-        &mut self,
-        _p: fasttiff_plugin_api::Plane,
-        _o: &mut Vec<u16>,
-    ) -> Result<(), PluginError> {
+    fn read_plane_u16_into(&mut self, _p: Plane, _o: &mut [u16]) -> Result<(), PluginError> {
         Err(PluginError::unsupported(
             "no stack is open during an import",
         ))
     }
-    fn read_plane_f32(
-        &mut self,
-        _p: fasttiff_plugin_api::Plane,
-        _o: &mut Vec<f32>,
-    ) -> Result<(), PluginError> {
+    fn read_plane_f32_into(&mut self, _p: Plane, _o: &mut [f32]) -> Result<(), PluginError> {
         Err(PluginError::unsupported(
             "no stack is open during an import",
         ))
@@ -2539,20 +2551,12 @@ impl HostContext for ReadOnly<'_> {
     fn stack_info(&self) -> &StackInfo {
         self.0.stack_info()
     }
-    fn read_plane_u16(
-        &mut self,
-        _p: fasttiff_plugin_api::Plane,
-        _o: &mut Vec<u16>,
-    ) -> Result<(), PluginError> {
+    fn read_plane_u16_into(&mut self, _p: Plane, _o: &mut [u16]) -> Result<(), PluginError> {
         Err(PluginError::failed(
             "pixels cannot be read while declaring a dialog",
         ))
     }
-    fn read_plane_f32(
-        &mut self,
-        _p: fasttiff_plugin_api::Plane,
-        _o: &mut Vec<f32>,
-    ) -> Result<(), PluginError> {
+    fn read_plane_f32_into(&mut self, _p: Plane, _o: &mut [f32]) -> Result<(), PluginError> {
         Err(PluginError::failed(
             "pixels cannot be read while declaring a dialog",
         ))

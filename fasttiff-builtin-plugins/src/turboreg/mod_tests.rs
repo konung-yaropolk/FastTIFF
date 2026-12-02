@@ -355,14 +355,17 @@ impl HostContext for Memory {
     fn stack_info(&self) -> &StackInfo {
         &self.info
     }
-    fn read_plane_u16(&mut self, _: Plane, _: &mut Vec<u16>) -> Result<(), PluginError> {
+    fn read_plane_u16_into(&mut self, _: Plane, _: &mut [u16]) -> Result<(), PluginError> {
         unreachable!("TurboReg reads float planes")
     }
-    fn read_plane_f32(&mut self, p: Plane, out: &mut Vec<f32>) -> Result<(), PluginError> {
+    fn read_plane_f32_into(&mut self, p: Plane, out: &mut [f32]) -> Result<(), PluginError> {
         self.reads.push(p);
         self.read_at.push(self.progress);
-        out.clear();
-        out.extend_from_slice(self.plane(p));
+        let plane = self.plane(p);
+        if out.len() != plane.len() {
+            return Err(PluginError::failed("the buffer is not one plane long"));
+        }
+        out.copy_from_slice(plane);
         Ok(())
     }
     fn progress(&mut self, fraction: f32) -> bool {

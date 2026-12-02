@@ -55,10 +55,10 @@ impl HostContext for Counting {
     fn stack_info(&self) -> &StackInfo {
         &self.info
     }
-    fn read_plane_u16(&mut self, _p: Plane, _o: &mut Vec<u16>) -> Result<(), PluginError> {
+    fn read_plane_u16_into(&mut self, _p: Plane, _o: &mut [u16]) -> Result<(), PluginError> {
         unreachable!()
     }
-    fn read_plane_f32(&mut self, _p: Plane, _o: &mut Vec<f32>) -> Result<(), PluginError> {
+    fn read_plane_f32_into(&mut self, _p: Plane, _o: &mut [f32]) -> Result<(), PluginError> {
         unreachable!()
     }
     fn progress(&mut self, _f: f32) -> bool {
