@@ -162,104 +162,10 @@ fn an_answered_dialog_reaches_the_settings() {
     assert_eq!(s.backend, suite2p_registration::Backend::SingleThread);
 }
 
-// ------------------------------------------------ what the result is stored in
-
-/// The result comes back at the file's own width, whatever the correction was.
-///
-/// A stabilised 16-bit recording is a 16-bit recording. It used to widen to
-/// float whenever `nonrigid` was on — which is the default here — so every
-/// stabilised file was twice the size of the one it came from.
-#[test]
-fn the_result_keeps_the_source_width() {
-    assert_eq!(Store::of(PixelType::U8), Store::U8);
-    assert_eq!(Store::of(PixelType::U16), Store::U16);
-    assert_eq!(Store::of(PixelType::I16), Store::I16);
-    assert_eq!(Store::of(PixelType::F32), Store::F32);
-
-    // And each one declares itself as what it is, so the file says so too.
-    assert_eq!(Store::U8.pixel_type(), PixelType::U8);
-    assert_eq!(Store::U16.pixel_type(), PixelType::U16);
-    assert_eq!(Store::I16.pixel_type(), PixelType::I16);
-    assert_eq!(Store::F32.pixel_type(), PixelType::F32);
-}
-
-/// Signed samples travel as their bit pattern, and come back as themselves.
-///
-/// The contract has no `PlaneData::I16`: a signed result is `PlaneData::U16`
-/// holding the same sixteen bits, declared `PixelType::I16`. Get that wrong and
-/// every negative sample reads as a very bright one — a picture that still
-/// looks like a picture.
-#[test]
-fn every_signed_16_bit_value_round_trips_exactly() {
-    let samples: Vec<i16> = (i16::MIN..=i16::MAX).collect();
-    let as_f32: Vec<f32> = samples.iter().map(|&v| v as f32).collect();
-    match Store::I16.plane(as_f32) {
-        PlaneData::U16(back) => {
-            let signed: Vec<i16> = back.iter().map(|&v| v as i16).collect();
-            assert_eq!(signed, samples);
-        }
-        other => panic!("stored as {:?}", other.pixel_type()),
-    }
-}
-
-/// An interpolated sample is rounded to the nearest whole one, not truncated.
-///
-/// Only a non-rigid run produces these — a rigid shift moves whole samples —
-/// and truncating them would darken every warped frame by half a sample on
-/// average, which is a bias, not noise.
-#[test]
-fn interpolated_samples_are_rounded_to_nearest() {
-    match Store::U16.plane(vec![41.6, 41.4, 0.5, 1.5, 2.49]) {
-        // 0.5 and 1.5 round away from zero, as `f32::round` does.
-        PlaneData::U16(v) => assert_eq!(v, vec![42, 41, 1, 2, 2]),
-        other => panic!("stored as {:?}", other.pixel_type()),
-    }
-    match Store::I16.plane(vec![-3.4, -3.6, -0.5]) {
-        PlaneData::U16(v) => {
-            let signed: Vec<i16> = v.iter().map(|&x| x as i16).collect();
-            assert_eq!(signed, vec![-3, -4, -1]);
-        }
-        other => panic!("stored as {:?}", other.pixel_type()),
-    }
-}
-
-/// Every 16-bit value survives the trip through the registration's `f32`
-/// exactly, including both ends of the range.
-///
-/// This is the whole justification for storing the result at the source's
-/// width: `f32` has a 24-bit mantissa, so every `u16` is representable, and a
-/// rigid shift only moves them.
-#[test]
-fn every_16_bit_value_round_trips_exactly() {
-    let samples: Vec<u16> = (0..=u16::MAX).collect();
-    let as_f32: Vec<f32> = samples.iter().map(|&v| v as f32).collect();
-    match Store::U16.plane(as_f32) {
-        PlaneData::U16(back) => assert_eq!(back, samples),
-        other => panic!("stored as {:?}", other.pixel_type()),
-    }
-
-    let bytes: Vec<u8> = (0..=u8::MAX).collect();
-    let as_f32: Vec<f32> = bytes.iter().map(|&v| v as f32).collect();
-    match Store::U8.plane(as_f32) {
-        PlaneData::U8(back) => assert_eq!(back, bytes),
-        other => panic!("stored as {:?}", other.pixel_type()),
-    }
-}
-
-/// A value that could not have come from the source is clamped rather than
-/// wrapped.
-///
-/// It cannot happen through the plugin. It is guarded because the failure mode
-/// if it ever did — `as u16` on a negative float is 0, but on a large one it
-/// saturates in a way that reads as a bright speck — is a picture that looks
-/// like data.
-#[test]
-fn an_out_of_range_sample_is_clamped_not_wrapped() {
-    match Store::U16.plane(vec![-5.0, 70000.0, 1234.0]) {
-        PlaneData::U16(v) => assert_eq!(v, vec![0, 65535, 1234]),
-        other => panic!("stored as {:?}", other.pixel_type()),
-    }
-}
+// What a corrected plane is stored as, `shared::Store`, is tested beside it in
+// `shared/mod_tests.rs`: the width kept, every 16-bit value through `f32`
+// and back, an interpolated sample rounded to the nearest, and a value out
+// of range clamped.
 
 // ------------------------------------------------- a dialog that follows itself
 
