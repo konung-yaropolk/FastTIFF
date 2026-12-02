@@ -18,7 +18,7 @@
 //! the difference between light and dark and the difference between first and
 //! last read as the same choice.
 
-use super::{axes, map_planes, result_spec, Axis};
+use super::{axes, push_planes, result_spec, Axis};
 use crate::shared::{in_new_window, target, Store};
 use fasttiff_plugin_api::{
     HostContext, ImageStream, Outcome, ParamDecl, ParamKind, Params, Plugin, PluginError,
@@ -88,7 +88,7 @@ impl Plugin for SliceOrderInvert {
         let store = Store::of(info.pixel_type);
         let spec = result_spec(host, store, out_slices, out_frames, "reversed");
         let mut out = ImageStream::begin(host, spec)?;
-        if !map_planes(host, &pairs, store, &mut out, |_| {})? {
+        if !push_planes(host, &pairs, store, &mut out)? {
             return Ok(Outcome::Cancelled);
         }
 

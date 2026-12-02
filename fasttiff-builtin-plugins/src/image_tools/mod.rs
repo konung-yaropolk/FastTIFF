@@ -6,3 +6,6 @@ pub mod crop;
 pub use crop::Crop;
 pub mod stack;
 pub use stack::{SliceKeeper, SliceOrderInvert, SliceRemover, SplitChannels, SplitStack};
+
+#[cfg(test)]
+mod test_host;

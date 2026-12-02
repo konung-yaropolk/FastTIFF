@@ -16,7 +16,8 @@ pub(crate) mod measurement;
 use fasttiff_plugin_api::PluginError;
 #[cfg(feature = "_shared-store")]
 use fasttiff_plugin_api::{
-    HostContext, HostContextExt, ImageStream, NativeBuf, PixelType, Plane, PlaneData, PlaneRef,
+    HostContext, HostContextExt, ImageStream, NativeBuf, NativeMut, PixelType, Plane, PlaneData,
+    PlaneRef,
 };
 #[cfg(feature = "_shared-deliver")]
 use fasttiff_plugin_api::{ImageResult, Outcome, StreamTarget};
@@ -155,10 +156,23 @@ pub(crate) fn target(params: &Params) -> StreamTarget {
 /// What a result's samples are stored as, so a tool gives back what it was
 /// given.
 ///
-/// A tool here changes which planes there are, not what a sample means, so a
-/// 16-bit recording must come back 16-bit. Widening everything to float — which
-/// is what reading through `read_plane_f32` and storing the result would do —
-/// doubles every file for nothing.
+/// A tool here changes which planes there are, or where a sample sits, not
+/// what a sample means, so a 16-bit recording must come back 16-bit. Widening
+/// everything to float — which is what reading through `read_plane_f32` and
+/// storing the result would do — doubles every file for nothing.
+///
+/// Two ways in, by what the tool does with a sample:
+///
+/// - One that moves samples — a crop, a subset or a reordering of the
+///   planes, a split — reads each plane in the stack's own type and hands it
+///   on as it came ([`push_native`](Self::push_native)): each sample is read
+///   once and written once, at its own width, and nothing is rounded.
+/// - One that computes — an inversion, a registration, a deconvolution —
+///   reads `f32`, works on it, and stores what it made at the source's width
+///   through [`encode`](Self::encode) or [`plane`](Self::plane): rounded and
+///   clamped by the plugin contract's one narrowing,
+///   [`NativeMut::narrow_from`], the one a host narrows with as well, so a
+///   value is stored the same whoever stores it.
 #[cfg(feature = "_shared-store")]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Store {
@@ -204,7 +218,10 @@ impl Store {
         }
     }
 
-    /// Store a plane of `f32` samples as this width.
+    /// Store a plane of `f32` samples as this width: each rounded to the
+    /// nearest whole sample, half away from zero, and clamped into the
+    /// width's range, `NaN` to the bottom of it rather than to zero — which
+    /// for a signed stack is mid-grey, data rather than nothing.
     ///
     /// The signed arm is the one to be careful with: the contract has no
     /// `PlaneData::I16`, so signed samples travel as the same sixteen bits in
@@ -214,45 +231,48 @@ impl Store {
     #[cfg_attr(not(feature = "plugin-deconvolve"), allow(dead_code))]
     pub(crate) fn plane(self, v: Vec<f32>) -> PlaneData {
         match self {
-            Store::U8 => PlaneData::U8(v.iter().map(|&x| whole(x, 0.0, 255.0) as u8).collect()),
-            Store::U16 => {
-                PlaneData::U16(v.iter().map(|&x| whole(x, 0.0, 65535.0) as u16).collect())
+            Store::U8 => {
+                let mut out = vec![0; v.len()];
+                self.narrow(NativeMut::U8(&mut out), &v);
+                PlaneData::U8(out)
             }
-            Store::I16 => PlaneData::U16(
-                v.iter()
-                    .map(|&x| whole(x, -32768.0, 32767.0) as i16 as u16)
-                    .collect(),
-            ),
+            Store::U16 | Store::I16 => {
+                let mut out = vec![0; v.len()];
+                self.narrow(NativeMut::U16(&mut out), &v);
+                PlaneData::U16(out)
+            }
             Store::F32 => PlaneData::F32(v),
         }
     }
 
     /// [`plane`](Self::plane), into a buffer kept from one plane to the next,
     /// lent out for the push: what a tool streaming its result uses, so a
-    /// recording of a thousand planes costs one buffer rather than a thousand.
-    /// A float plane is lent as it is.
+    /// recording of a thousand planes costs one buffer rather than a thousand,
+    /// sized at the first and written over after. A float plane is lent as
+    /// it is.
     pub(crate) fn encode<'a>(self, v: &'a [f32], into: &'a mut Stored) -> PlaneRef<'a> {
         match self {
             Store::U8 => {
-                into.u8.clear();
-                into.u8
-                    .extend(v.iter().map(|&x| whole(x, 0.0, 255.0) as u8));
+                into.u8.resize(v.len(), 0);
+                self.narrow(NativeMut::U8(&mut into.u8), v);
                 PlaneRef::U8(&into.u8)
             }
-            Store::U16 => {
-                into.u16.clear();
-                into.u16
-                    .extend(v.iter().map(|&x| whole(x, 0.0, 65535.0) as u16));
-                PlaneRef::U16(&into.u16)
-            }
-            Store::I16 => {
-                into.u16.clear();
-                into.u16
-                    .extend(v.iter().map(|&x| whole(x, -32768.0, 32767.0) as i16 as u16));
+            Store::U16 | Store::I16 => {
+                into.u16.resize(v.len(), 0);
+                self.narrow(NativeMut::U16(&mut into.u16), v);
                 PlaneRef::U16(&into.u16)
             }
             Store::F32 => PlaneRef::F32(v),
         }
+    }
+
+    /// `v` into `out` as this width's samples, through the contract's
+    /// narrowing. `out` is always the lane this width travels in and as long
+    /// as `v` — [`plane`](Self::plane) and [`encode`](Self::encode) make it
+    /// so — which is all the narrowing refuses, so it cannot refuse here.
+    fn narrow(self, mut out: NativeMut<'_>, v: &[f32]) {
+        out.narrow_from(self.pixel_type(), v)
+            .expect("a store narrows into its own lane, one sample for each value");
     }
 }
 
@@ -270,8 +290,11 @@ impl Store {
     /// The store has to be the stack's own type, `Store::of(pixel_type)`,
     /// which is what a result declared with it takes unchanged; another is
     /// refused before anything is read.
-    // Not called yet: crop, the slice tools and the splits still read float.
-    #[allow(dead_code)]
+    ///
+    /// Its users — the slice tools and the two splits — are all
+    /// `plugin-image-tools`, which can be compiled out; hence the conditional
+    /// allow, as on [`range`](Self::range).
+    #[cfg_attr(not(feature = "plugin-image-tools"), allow(dead_code))]
     pub(crate) fn push_native(
         self,
         host: &mut dyn HostContext,
@@ -299,19 +322,6 @@ pub(crate) struct Stored {
     u16: Vec<u16>,
 }
 
-/// Round to the nearest whole sample, clamped into range.
-///
-/// `NaN` becomes the bottom of the range rather than zero-by-cast: `as u16` on
-/// a `NaN` is 0, which for a signed stack is the middle of the range and reads
-/// as mid-grey rather than as nothing.
-#[cfg(feature = "_shared-store")]
-fn whole(x: f32, lo: f32, hi: f32) -> f32 {
-    if x.is_nan() {
-        return lo;
-    }
-    x.clamp(lo, hi).round()
-}
-
 // The tests are of the window and storage pieces, so they build with them.
 #[cfg(all(
     test,
@@ -322,13 +332,11 @@ fn whole(x: f32, lo: f32, hi: f32) -> f32 {
 ))]
 #[path = "edges_tests.rs"]
 mod edges_tests;
-#[cfg(all(
-    test,
-    any(
-        feature = "plugin-image-tools",
-        feature = "plugin-deconvolve",
-        feature = "plugin-turboreg-stabilize",
-    )
-))]
+// Built with the store, which every plugin built from this module brings in.
+// Suite2p stabilization stores through it but offers no window checkbox, so
+// gating on the store, not on the plugins with the checkbox, is what keeps a
+// build of it alone testing the narrowing it stores with. The checkbox's
+// tests are held to `_shared-deliver` inside.
+#[cfg(all(test, feature = "_shared-store"))]
 #[path = "mod_tests.rs"]
 mod tests;
