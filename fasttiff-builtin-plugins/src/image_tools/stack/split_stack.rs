@@ -1,10 +1,13 @@
 //! Split a stack before a one-based frame or slice, keeping whole channel sets.
+//!
+//! Each plane goes into its part as it was read, in the stack's own type
+//! ([`Store::push_native`]).
 
 use super::{result_spec, Axis};
-use crate::shared::{Store, Stored};
+use crate::shared::Store;
 use fasttiff_plugin_api::{
-    HostContext, HostContextExt, ImageInfo, ImageStream, Outcome, ParamDecl, ParamKind, Params,
-    Plane, Plugin, PluginError, PluginInfo, StreamTarget,
+    HostContext, ImageInfo, ImageStream, NativeBuf, Outcome, ParamDecl, ParamKind, Params, Plane,
+    Plugin, PluginError, PluginInfo, StreamTarget,
 };
 
 #[derive(Default)]
@@ -102,8 +105,8 @@ impl Plugin for SplitStack {
             luts.resize_with(channels, super::split::gray_lut);
         }
         let store = Store::of(info.pixel_type);
-        let mut samples = Vec::new();
-        let mut stored = Stored::default();
+        // Every plane of both parts passes through this one buffer.
+        let mut buf = NativeBuf::new();
         let mut documents = Vec::new();
         let total = info.plane_count();
         let mut done = 0;
@@ -125,8 +128,7 @@ impl Plugin for SplitStack {
                         if !host.progress(done as f32 / total as f32) {
                             return Ok(Outcome::Cancelled);
                         }
-                        host.read_plane_f32(Plane::new(c, z, t), &mut samples)?;
-                        out.push(host, store.encode(&samples, &mut stored))?;
+                        store.push_native(host, Plane::new(c, z, t), &mut buf, &mut out)?;
                         done += 1;
                     }
                 }

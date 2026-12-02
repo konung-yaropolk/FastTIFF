@@ -4,11 +4,21 @@
 //! processed one label at a time. This makes a separate grayscale stack for
 //! every channel, retaining the source's geometry and calibration and writing
 //! that channel's actual 256-entry lookup table into its output TIFF.
+//!
+//! # Plane by plane, as read
+//!
+//! Each channel's stack is a result streamed to the host as it is read, one
+//! document after another ([`ImageStream::finish_document`]), as Split Stack
+//! streams its two parts: the run holds one plane, not the stack. Each plane
+//! is read in the stack's own type and pushed as it came
+//! ([`Store::push_native`]), so nothing is widened to `f32` and rounded
+//! back. A host that takes results only whole gets the documents together
+//! at the end, as [`Outcome::NewDocuments`].
 
 use crate::shared::Store;
 use fasttiff_plugin_api::{
-    DisplayMode, DocumentResult, HostContext, HostContextExt, ImageResult, Outcome, Params, Plane,
-    Plugin, PluginError, PluginInfo,
+    DisplayMode, HostContext, ImageSpec, ImageStream, NativeBuf, Outcome, Params, Plane, Plugin,
+    PluginError, PluginInfo, StreamTarget,
 };
 
 /// Split every source channel into its own document.
@@ -45,22 +55,12 @@ impl Plugin for SplitChannels {
         let frames = info.frames.max(1);
         let total = (channels * slices * frames).max(1);
         let mut done = 0usize;
-        let mut documents = Vec::with_capacity(channels);
+        // Every plane of every channel passes through this one buffer.
+        let mut buf = NativeBuf::new();
+        // Filled only by a host that takes results whole.
+        let mut documents = Vec::new();
 
         for c in 0..channels {
-            let mut planes = Vec::with_capacity(slices * frames);
-            let mut buf = Vec::new();
-            for t in 0..frames {
-                for z in 0..slices {
-                    if !host.progress(done as f32 / total as f32) {
-                        return Ok(Outcome::Cancelled);
-                    }
-                    host.read_plane_f32(Plane::new(c, z, t), &mut buf)?;
-                    planes.push(store.plane(std::mem::take(&mut buf)));
-                    done += 1;
-                }
-            }
-
             let mut metadata = host.stack_info().clone();
             // It is now a one-channel image, where the source channel's LUT is
             // its display identity. The rest of its calibration survives.
@@ -69,30 +69,43 @@ impl Plugin for SplitChannels {
             // No table is a legitimate source state. In that case let the
             // output stay neutral rather than inventing a colour convention.
             let lut = host.view().luts.get(c).copied().unwrap_or_else(gray_lut);
-            let image = ImageResult {
+            let spec = ImageSpec {
                 width: info.width,
                 height: info.height,
                 channels: 1,
                 slices,
                 frames,
                 pixel_type: store.pixel_type(),
-                planes,
                 channel_colors: Vec::new(),
                 metadata: Some(metadata),
                 name: format!("{}_ch{}", host.stack_info().stem(), c + 1),
             };
-            image.validate()?;
-            documents.push(DocumentResult {
-                image,
-                luts: vec![lut],
-            });
+            let mut out = ImageStream::begin(host, spec)?;
+            for t in 0..frames {
+                for z in 0..slices {
+                    if !host.progress(done as f32 / total as f32) {
+                        return Ok(Outcome::Cancelled);
+                    }
+                    store.push_native(host, Plane::new(c, z, t), &mut buf, &mut out)?;
+                    done += 1;
+                }
+            }
+            if let Some(document) = out.finish_document(host, vec![lut])? {
+                documents.push(document);
+            }
         }
 
         host.progress(1.0);
         host.log(&format!(
             "split {channels} channel(s) into separate documents"
         ));
-        Ok(Outcome::NewDocuments(documents))
+        Ok(if host.streams_results() {
+            Outcome::Streamed {
+                target: StreamTarget::NewDocuments,
+            }
+        } else {
+            Outcome::NewDocuments(documents)
+        })
     }
 }
 

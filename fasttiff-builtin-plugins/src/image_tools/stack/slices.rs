@@ -19,7 +19,7 @@
 //! 1-based and converted exactly once, on the way in. Everything past that
 //! point is an index.
 
-use super::{axes, map_planes, result_spec, Axis};
+use super::{axes, push_planes, result_spec, Axis};
 use crate::shared::{in_new_window, target, Store};
 use fasttiff_plugin_api::{
     HostContext, ImageInfo, ImageStream, Outcome, ParamDecl, ParamKind, Params, Plugin,
@@ -195,7 +195,7 @@ fn run(host: &mut dyn HostContext, params: &Params, sense: Sense) -> Result<Outc
         Axis::T => (info.slices.max(1), keep_along.len()),
     };
     let mut pairs = Vec::with_capacity(out_slices * out_frames);
-    // z varies fastest within t, and `map_planes` walks the channels inside
+    // z varies fastest within t, and `push_planes` walks the channels inside
     // each pair, which together is the `xyczt` order the contract asks for.
     for t in 0..out_frames {
         for z in 0..out_slices {
@@ -212,7 +212,7 @@ fn run(host: &mut dyn HostContext, params: &Params, sense: Sense) -> Result<Outc
     let store = Store::of(info.pixel_type);
     let spec = result_spec(host, store, out_slices, out_frames, verb);
     let mut out = ImageStream::begin(host, spec)?;
-    if !map_planes(host, &pairs, store, &mut out, |_| {})? {
+    if !push_planes(host, &pairs, store, &mut out)? {
         return Ok(Outcome::Cancelled);
     }
 

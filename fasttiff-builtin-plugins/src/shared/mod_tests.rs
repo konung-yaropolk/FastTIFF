@@ -2,20 +2,27 @@
 //! checkbox that decides where a result goes.
 
 use super::*;
-use fasttiff_plugin_api::{ImageSpec, ParamValue};
+// Named here, not taken from `super`, which imports them only with the
+// checkbox: the store's tests build without it.
+use fasttiff_plugin_api::{ImageSpec, Outcome, StreamTarget};
+
+#[cfg(feature = "_shared-deliver")]
+use fasttiff_plugin_api::{ImageResult, ParamValue, Params};
 
 // The plane order these tools rely on — channel fastest, then Z, then T — is
 // pinned where it can actually be got wrong: in `tests/it/plugins.rs`, against a
 // real stack whose every plane carries its own `(c, z, t)`. There is no
 // formula here to unit-test, because none of the tools computes an index.
-// Each chooses which `(z, t)` pairs to walk and hands them to `map_planes`
+// Each chooses which `(z, t)` pairs to walk and hands them to `push_planes`
 // already in order, so the order is the loop nesting and the integration
 // tests are what hold it.
 
 // ------------------------------------------------------------- sample width
 
 /// A tool here changes which planes there are, not what a sample means, so the
-/// width it was handed is the width it gives back.
+/// width it was handed is the width it gives back — a stabilised 16-bit
+/// recording is a 16-bit recording, which a non-rigid run, the default, used
+/// to widen to float.
 #[test]
 fn the_sample_width_survives() {
     for (src, want) in [
@@ -62,17 +69,42 @@ fn every_integer_sample_round_trips_exactly() {
     }
 }
 
-/// A sample that could not have come from the source is clamped, not wrapped.
+/// A sample that could not have come from the source is clamped, not wrapped:
+/// `as u16` on a negative float is 0, but a large one saturating reads as a
+/// bright speck, a picture that looks like data.
 #[test]
 fn an_out_of_range_sample_is_clamped() {
     match Store::U8.plane(vec![-5.0, 300.0, 7.0]) {
         PlaneData::U8(v) => assert_eq!(v, vec![0, 255, 7]),
         other => panic!("{:?}", other.pixel_type()),
     }
+    match Store::U16.plane(vec![-5.0, 70000.0, 1234.0]) {
+        PlaneData::U16(v) => assert_eq!(v, vec![0, 65535, 1234]),
+        other => panic!("{:?}", other.pixel_type()),
+    }
     match Store::I16.plane(vec![-40000.0, 40000.0]) {
         PlaneData::U16(v) => {
             let s: Vec<i16> = v.iter().map(|&x| x as i16).collect();
             assert_eq!(s, vec![i16::MIN, i16::MAX]);
+        }
+        other => panic!("{:?}", other.pixel_type()),
+    }
+}
+
+/// A computed sample — an interpolated one from a non-rigid registration, a
+/// deconvolved one — is rounded to the nearest whole one, half away from
+/// zero, not truncated: truncating would darken every such frame by half a
+/// sample on average, which is a bias, not noise.
+#[test]
+fn a_computed_sample_is_rounded_to_the_nearest() {
+    match Store::U16.plane(vec![41.6, 41.4, 0.5, 1.5, 2.49]) {
+        PlaneData::U16(v) => assert_eq!(v, vec![42, 41, 1, 2, 2]),
+        other => panic!("{:?}", other.pixel_type()),
+    }
+    match Store::I16.plane(vec![-3.4, -3.6, -0.5]) {
+        PlaneData::U16(v) => {
+            let signed: Vec<i16> = v.iter().map(|&x| x as i16).collect();
+            assert_eq!(signed, vec![-3, -4, -1]);
         }
         other => panic!("{:?}", other.pixel_type()),
     }
@@ -108,9 +140,13 @@ fn only_float_has_no_range_of_its_own() {
 }
 
 // ----------------------------------------------------------- where it goes
+//
+// The checkbox is compiled for the plugins that offer it (`_shared-deliver`),
+// and so are its tests.
 
 /// The checkbox decides, and its default is the answer that cannot lose
 /// anything.
+#[cfg(feature = "_shared-deliver")]
 #[test]
 fn the_default_opens_a_window_rather_than_replacing_one() {
     let image = ImageResult {
@@ -151,12 +187,14 @@ fn the_default_opens_a_window_rather_than_replacing_one() {
 /// Spelled in two places — the declaration and the read — and a drift between
 /// them would silently always take the default, which is a checkbox that does
 /// nothing.
+#[cfg(feature = "_shared-deliver")]
 #[test]
 fn the_checkbox_key_matches_what_is_read() {
     assert_eq!(in_new_window().key, NEW_WINDOW);
 }
 
 /// A streamed result goes where a returned one would.
+#[cfg(feature = "_shared-deliver")]
 #[test]
 fn a_streamed_result_goes_where_the_box_says() {
     assert_eq!(target(&Params::new()), StreamTarget::NewDocument);

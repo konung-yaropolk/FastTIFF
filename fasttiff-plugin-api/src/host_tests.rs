@@ -284,8 +284,9 @@ fn narrowed(ty: PixelType, values: &[f32]) -> String {
 
 /// The one narrowing: to the nearest whole sample, half away from zero,
 /// clamped into the type's range, `NaN` to the bottom of it, a signed sample
-/// as its bits, float as it is. `Store::encode` in the built-in plugins
-/// narrows the same way, so a value comes back the same whoever stores it.
+/// as its bits, float as it is. The built-in plugins store what they compute
+/// through it as well (`Store` in their `shared` module), so a value comes
+/// back the same whoever stores it.
 #[test]
 fn narrowing_rounds_clamps_and_sends_nan_to_the_bottom() {
     let v = [

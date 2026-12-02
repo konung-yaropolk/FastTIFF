@@ -36,12 +36,19 @@
 //! None of these tools has to *call* that formula: each walks the planes in
 //! that order and emits them in that order, so the order is the loop nesting.
 //! What they do instead is choose which `(z, t)` pairs to walk, and hand them
-//! to [`map_planes`] already in order — which is why that is the one place the
-//! ordering has to be right.
+//! to `push_planes` already in order — which is why that is the one place
+//! the ordering has to be right.
+//!
+//! # The samples as they are
+//!
+//! Every tool here moves planes and computes nothing, so each reads a plane
+//! in the stack's own type and pushes it as it came (`Store::push_native`,
+//! in `shared`): a 16-bit sample is read once and written once, never
+//! widened to `f32` and rounded back, and a signed one keeps its bits.
 
-use crate::shared::{Store, Stored};
+use crate::shared::Store;
 use fasttiff_plugin_api::{
-    HostContext, HostContextExt, ImageInfo, ImageSpec, ImageStream, PluginError,
+    HostContext, ImageInfo, ImageSpec, ImageStream, NativeBuf, Plane, PluginError,
 };
 
 mod order;
@@ -93,30 +100,29 @@ pub(crate) fn axes(info: &ImageInfo) -> Vec<Axis> {
     }
 }
 
-/// Read every plane of the source, in `xyczt` order, applying `f` to each and
-/// pushing it to `out`.
+/// Read the planes of every `(z, t)` pair in `keep`, every channel of each,
+/// in `xyczt` order, and push each to `out` as it was read.
 ///
 /// Shared because three of the four tools are "walk the planes and keep some of
-/// them": what differs is which, and what happens to the samples on the way.
-/// Kept planes go to the host as they are read, so a tool that keeps most of a
-/// recording never holds it — `out` is the result the tool began, and each
-/// plane is the host's before the next is read.
+/// them": what differs is which. Kept planes go to the host as they are read,
+/// so a tool that keeps most of a recording never holds it — `out` is the
+/// result the tool began, declared as `store`, the stack's own type, and each
+/// plane is the host's before the next is read. One buffer holds every plane
+/// on its way through.
 ///
 /// `Ok(false)` means the user cancelled, which is the house convention and is
 /// not the same thing as an error. Returning `Err` for it — which this once
 /// did — puts the word "cancelled" in the status bar styled as a failure, for
 /// something the user asked for.
-pub(crate) fn map_planes(
+pub(crate) fn push_planes(
     host: &mut dyn HostContext,
     keep: &[(usize, usize)],
     store: Store,
     out: &mut ImageStream,
-    mut f: impl FnMut(&mut Vec<f32>),
 ) -> Result<bool, PluginError> {
     let info = host.image();
     let channels = info.channels.max(1);
-    let mut buf = Vec::new();
-    let mut stored = Stored::default();
+    let mut buf = NativeBuf::new();
     let total = (keep.len() * channels).max(1);
     let mut done = 0usize;
     for &(z, t) in keep {
@@ -124,9 +130,7 @@ pub(crate) fn map_planes(
             if !host.progress(done as f32 / total as f32) {
                 return Ok(false);
             }
-            host.read_plane_f32(fasttiff_plugin_api::Plane::new(c, z, t), &mut buf)?;
-            f(&mut buf);
-            out.push(host, store.encode(&buf, &mut stored))?;
+            store.push_native(host, Plane::new(c, z, t), &mut buf, out)?;
             done += 1;
         }
     }
@@ -155,3 +159,7 @@ pub(crate) fn result_spec(
         name: format!("{}-{suffix}", host.stack_info().stem()),
     }
 }
+
+#[cfg(test)]
+#[path = "mod_tests.rs"]
+mod tests;

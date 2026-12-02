@@ -18,13 +18,19 @@
 //! The host's tool can draw ellipses for a plot, and an image is rectangular,
 //! so a crop keeps a selection's bounding box. Only the first selection
 //! counts: a crop has one answer.
+//!
+//! # The samples as they are
+//!
+//! A crop moves samples and computes none, so each plane is read in the
+//! stack's own type ([`HostContextExt::read_plane_native_buf`]) and the
+//! rectangle is cut from it at that width: a 16-bit sample is read once,
+//! copied once into the cut and pushed, never widened to `f32` and rounded
+//! back, and a signed one keeps its bits. The result is the stack's type.
 
 use fasttiff_plugin_api::{
-    HostContext, HostContextExt, ImageSpec, ImageStream, Outcome, ParamDecl, Params, Plane, Plugin,
-    PluginError, PluginInfo, Roi, StreamTarget,
+    HostContext, HostContextExt, ImageSpec, ImageStream, NativeBuf, Outcome, ParamDecl, Params,
+    Plane, PlaneRef, Plugin, PluginError, PluginInfo, Roi, StreamTarget,
 };
-
-use crate::shared::{Store, Stored};
 
 /// What the status line says while the rectangle is being drawn.
 pub(crate) const PROMPT: &str =
@@ -75,7 +81,6 @@ impl Plugin for Crop {
         let channels = info.channels.max(1);
         let slices = info.slices.max(1);
         let frames = info.frames.max(1);
-        let store = Store::of(info.pixel_type);
         let n_planes = channels * slices * frames;
         let width = info.width as usize;
 
@@ -87,14 +92,16 @@ impl Plugin for Crop {
             channels,
             slices,
             frames,
-            pixel_type: store.pixel_type(),
+            pixel_type: info.pixel_type,
             channel_colors: Vec::new(),
             metadata: Some(host.stack_info().clone()),
             name: format!("{}-crop", host.stack_info().stem()),
         };
         let mut out = ImageStream::begin(host, spec)?;
-        let mut stored = Stored::default();
-        let mut buf = Vec::new();
+        // The plane as read and the rectangle cut from it, each one buffer
+        // kept for the run: sized at the first plane, written over after.
+        let mut read = NativeBuf::new();
+        let mut kept = Cuts::default();
         let mut done = 0usize;
         for t in 0..frames {
             for z in 0..slices {
@@ -102,9 +109,8 @@ impl Plugin for Crop {
                     if !host.progress(done as f32 / n_planes as f32) {
                         return Ok(Outcome::Cancelled);
                     }
-                    host.read_plane_f32(Plane::new(c, z, t), &mut buf)?;
-                    let piece = cut(&buf, width, (x0, y0, w, h));
-                    out.push(host, store.encode(&piece, &mut stored))?;
+                    let plane = host.read_plane_native_buf(Plane::new(c, z, t), &mut read)?;
+                    out.push(host, kept.cut(plane, width, (x0, y0, w, h)))?;
                     done += 1;
                 }
             }
@@ -132,17 +138,48 @@ pub(crate) fn bounds(roi: &Roi, width: u32, height: u32) -> Option<(usize, usize
     ))
 }
 
-/// The rows of `plane` (`width` samples a row) inside the rectangle.
-pub(crate) fn cut(
-    plane: &[f32],
+/// The rows of `plane` (`width` samples a row) inside the rectangle, into
+/// `into`, and lent back. Whatever `into` held is replaced; its allocation is
+/// kept, so a buffer cut into for every plane is allocated at the first.
+pub(crate) fn cut<'a, T: Copy>(
+    plane: &[T],
     width: usize,
     (x0, y0, w, h): (usize, usize, usize, usize),
-) -> Vec<f32> {
-    let mut out = Vec::with_capacity(w * h);
+    into: &'a mut Vec<T>,
+) -> &'a [T] {
+    into.clear();
+    into.reserve_exact(w * h);
     for row in plane.chunks_exact(width).skip(y0).take(h) {
-        out.extend_from_slice(&row[x0..x0 + w]);
+        into.extend_from_slice(&row[x0..x0 + w]);
     }
-    out
+    into
+}
+
+/// Where the rectangle of each plane is cut to: one buffer for each lane a
+/// plane can come in, of which a run uses the one its stack's type travels
+/// in.
+#[derive(Default)]
+struct Cuts {
+    u8: Vec<u8>,
+    u16: Vec<u16>,
+    f32: Vec<f32>,
+}
+
+impl Cuts {
+    /// The rectangle of `plane`, in `plane`'s own lane: a signed 16-bit
+    /// sample is cut as the bits it travels as.
+    fn cut<'a>(
+        &'a mut self,
+        plane: PlaneRef<'_>,
+        width: usize,
+        rect: (usize, usize, usize, usize),
+    ) -> PlaneRef<'a> {
+        match plane {
+            PlaneRef::U8(s) => PlaneRef::U8(cut(s, width, rect, &mut self.u8)),
+            PlaneRef::U16(s) => PlaneRef::U16(cut(s, width, rect, &mut self.u16)),
+            PlaneRef::F32(s) => PlaneRef::F32(cut(s, width, rect, &mut self.f32)),
+        }
+    }
 }
 
 #[cfg(test)]
