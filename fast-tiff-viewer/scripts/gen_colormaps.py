@@ -24,8 +24,9 @@ COLORMAPS = [
     ("MAKO", "mako"),
     ("CREST", "crest_r"),
     ("TURBO", "turbo"),
-    ("BONE", "bone"),
     ("SUMMER", "summer"),
+    ("BONE", "bone"),
+    ("CIVIDIS", "cividis"), 
 ]
 
 
