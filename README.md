@@ -70,6 +70,10 @@ latest release. [All releases](https://github.com/konung-yaropolk/FastTIFF/relea
 |[`FastTIFF-arm64.AppImage`](https://github.com/konung-yaropolk/FastTIFF/releases/latest/download/FastTIFF-arm64.AppImage) |<img width="16" height="16" alt="linux-tux" src="https://github.com/user-attachments/assets/78810b28-56ac-4d72-b0b1-ad8a93b9d2a9" />&nbsp;**Any Linux** · AppImage — ARM64 | `chmod +x FastTIFF-arm64.AppImage && ./FastTIFF-arm64.AppImage` |
 |[`FastTIFF-x86_64.AppImage`](https://github.com/konung-yaropolk/FastTIFF/releases/latest/download/FastTIFF-x86_64.AppImage) |<img width="16" height="16" alt="linux-tux" src="https://github.com/user-attachments/assets/78810b28-56ac-4d72-b0b1-ad8a93b9d2a9" />&nbsp;**Any Linux** · AppImage — x86-64 | `chmod +x FastTIFF-x86_64.AppImage && ./FastTIFF-x86_64.AppImage` |
 
+Arch Linux users can install the precompiled x86-64 release with `yay -S fasttiff-bin`
+or build from source with `yay -S fasttiff`. See the AUR entries for
+[fasttiff-bin](https://aur.archlinux.org/packages/fasttiff-bin) and [fasttiff](https://aur.archlinux.org/packages/fasttiff).
+
 After installing a native Linux package, launch FastTIFF from the apps menu or
 run `fasttiff` in a terminal. Linux packages use wgpu with Vulkan. The AppImage
 uses the host's Vulkan loader and graphics driver. On Linux systems with only OpenGL, use the

@@ -352,6 +352,32 @@ jobs:
             exit 1
           fi
 
+      - name: Build and verify the precompiled AUR variant
+        shell: bash
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          set -euo pipefail
+          archive=arch-release/FastTIFF-x86_64.pkg.tar.zst
+          bash FastTIFF/packaging/arch/prepare-bin.sh "$TAG" "$archive" > arch-release/PKGBUILD-bin
+          bin_dir=/home/builder/bin-package
+          install -d -o builder -g builder "$bin_dir"
+          cp arch-release/PKGBUILD-bin "$bin_dir/PKGBUILD"
+          cp /home/builder/fasttiff-*.pkg.tar.zst "$bin_dir/"
+          runuser -u builder -- bash -ec 'cd "$1"; makepkg --cleanbuild --noconfirm; makepkg --printsrcinfo > .SRCINFO' _ "$bin_dir"
+          cp "$bin_dir/.SRCINFO" arch-release/SRCINFO-bin
+
+          # Compare the complete installed tree, including the lowercase executable symlink.
+          mkdir original-payload binary-payload
+          bsdtar -xf "$archive" -C original-payload usr/
+          bsdtar -xf "$bin_dir"/fasttiff-bin-*.pkg.tar.zst -C binary-payload usr/
+          diff -r --no-dereference original-payload/usr binary-payload/usr
+          pacman -R --noconfirm fasttiff
+          pacman -U --noconfirm "$bin_dir"/fasttiff-bin-*.pkg.tar.zst
+          test -x /usr/bin/FastTIFF
+          test /usr/bin/FastTIFF -ef /usr/bin/fasttiff
+          gio mime image/tiff | grep -F fasttiff.desktop
+
       - name: Attach Arch package, sources and AUR files
         uses: softprops/action-gh-release@v3
         with:
@@ -361,6 +387,8 @@ jobs:
             arch-release/FastTIFF-*.tar.gz
             arch-release/PKGBUILD
             arch-release/SRCINFO
+            arch-release/PKGBUILD-bin
+            arch-release/SRCINFO-bin
             arch-release/PKGBUILD-LICENSE
 
   publish-aur:
@@ -368,14 +396,24 @@ jobs:
     if: vars.AUR_PUBLISH_ENABLED == 'true' && !github.event.release.prerelease
     runs-on: ubuntu-24.04
     container: archlinux:latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - pkgbase: fasttiff
+            suffix: ''
+          - pkgbase: fasttiff-bin
+            suffix: '-bin'
     environment: aur
     permissions:
       contents: read
     concurrency:
-      group: publish-aur-fasttiff
+      group: publish-aur-${{ matrix.pkgbase }}
       cancel-in-progress: false
     env:
       RELEASE_TAG: ${{ github.event.release.tag_name }}
+      AUR_PACKAGE: ${{ matrix.pkgbase }}
+      ASSET_SUFFIX: ${{ matrix.suffix }}
     steps:
       - name: Install publishing tools
         run: pacman -Syu --noconfirm --needed git openssh github-cli
@@ -389,9 +427,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --dir aur-files \
-            --pattern PKGBUILD --pattern SRCINFO --pattern PKGBUILD-LICENSE
+            --pattern "PKGBUILD$ASSET_SUFFIX" --pattern "SRCINFO$ASSET_SUFFIX" --pattern PKGBUILD-LICENSE
 
-      - name: Publish fasttiff to the AUR
+      - name: Publish ${{ matrix.pkgbase }} to the AUR
         shell: bash
         env:
           AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
@@ -407,9 +445,9 @@ jobs:
           # Arch's published ED25519 fingerprint is SHA256:RFzBCUItH9LZS0cKB5UE6ceAYhBD5C8GeOBip8Z11+4.
           echo 'aur.archlinux.org ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEuBKrPzbawxA/k2g6NcyV5jmqwJ2s+zpgZGZ7tpLIcN' > "$aur_ssh_dir/known_hosts"
           export GIT_SSH_COMMAND='ssh -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$aur_ssh_dir/known_hosts" -i "$aur_ssh_dir/key"'
-          git -c init.defaultBranch=master clone ssh://aur@aur.archlinux.org/fasttiff.git aur-checkout
+          git -c init.defaultBranch=master clone "ssh://aur@aur.archlinux.org/$AUR_PACKAGE.git" aur-checkout
           cd aur-checkout
-          bash ../FastTIFF/packaging/arch/publish-aur.sh "$RELEASE_TAG" ../aur-files
+          bash ../FastTIFF/packaging/arch/publish-aur.sh "$RELEASE_TAG" ../aur-files "$AUR_PACKAGE"
 
   # Builds a distributable Flatpak bundle (.flatpak) for both architectures on
   # native runners (ubuntu-24.04 -> x86_64, ubuntu-24.04-arm -> arm64) and
