@@ -32,7 +32,7 @@ jobs:
       - name: Install Rust toolchain
         run: rustup toolchain install
 
-      - name: Cache cargo build --locked
+      - name: Cache cargo build
         uses: Swatinem/rust-cache@v2
 
       # Release-mode tests so the optimized build below reuses these artifacts.
@@ -122,7 +122,7 @@ jobs:
 
       # Its own cache key: a from-source std for a different target shares
       # nothing with the Windows 10/11 job's artifacts.
-      - name: Cache cargo build --locked
+      - name: Cache cargo build
         uses: Swatinem/rust-cache@v2
         with:
           key: win7
@@ -204,7 +204,7 @@ jobs:
       - name: Install Rust toolchain
         run: rustup toolchain install
 
-      - name: Cache cargo build --locked
+      - name: Cache cargo build
         uses: Swatinem/rust-cache@v2
 
       # GTK3 provides the file dialog. winit uses the X11 and Wayland libraries.
@@ -217,7 +217,7 @@ jobs:
             libxkbcommon-dev libwayland-dev
 
       - name: Install cargo-deb
-        run: cargo install cargo-deb --locked
+        run: cargo install cargo-deb --version 3.8.0 --locked
 
       # Maintainer scripts are committed from Windows without the exec bit;
       # dpkg requires them executable.
@@ -268,7 +268,7 @@ jobs:
       - name: Install Rust toolchain
         run: rustup toolchain install
 
-      - name: Cache cargo build --locked
+      - name: Cache cargo build
         uses: Swatinem/rust-cache@v2
 
       - name: Install system dependencies
@@ -280,7 +280,7 @@ jobs:
             libxkbcommon-dev libwayland-dev
 
       - name: Install cargo-generate-rpm
-        run: cargo install cargo-generate-rpm --locked
+        run: cargo install cargo-generate-rpm --version 0.21.1 --locked
 
       # The release profile already strips the binary, which cargo-generate-rpm
       # packages as-is; auto-req still reads the ELF's NEEDED sonames.
@@ -313,8 +313,8 @@ jobs:
         run: |
           pacman -Syu --noconfirm --needed \
             base-devel git rust vulkan-icd-loader vulkan-swrast \
-            libxkbcommon libx11 libxcursor libxi libxrandr wayland fontconfig \
-            zstd hicolor-icon-theme xdg-desktop-portal
+            libxkbcommon libxkbcommon-x11 libx11 libxcursor libxi libxrandr wayland fontconfig \
+            zstd desktop-file-utils hicolor-icon-theme dbus xdg-desktop-portal xdg-desktop-portal-gtk
 
       - uses: actions/checkout@v6
         with:
@@ -334,6 +334,20 @@ jobs:
           runuser -u builder -- bash -c 'cd "$HOME" && makepkg --cleanbuild --noconfirm && makepkg --printsrcinfo > .SRCINFO'
           cp /home/builder/.SRCINFO arch-release/SRCINFO
           cp /home/builder/fasttiff-*.pkg.tar.zst arch-release/FastTIFF-x86_64.pkg.tar.zst
+
+      - name: Verify installed Arch desktop integration
+        shell: bash
+        run: |
+          set -euo pipefail
+          pacman -U --noconfirm arch-release/FastTIFF-x86_64.pkg.tar.zst
+          desktop-file-validate /usr/share/applications/fasttiff.desktop
+          test -x /usr/bin/FastTIFF
+          test /usr/bin/FastTIFF -ef /usr/bin/fasttiff
+          test -s /usr/share/icons/hicolor/256x256/apps/fasttiff.png
+          gio mime image/tiff | grep -F fasttiff.desktop
+          if pacman -Qlq fasttiff | grep '/mimetypes/image-tiff[.]png$'; then
+            exit 1
+          fi
 
       - name: Attach Arch package, sources and AUR files
         uses: softprops/action-gh-release@v3
@@ -446,7 +460,7 @@ jobs:
       - name: Install Rust toolchain
         run: rustup toolchain install
 
-      - name: Cache cargo build --locked
+      - name: Cache cargo build
         uses: Swatinem/rust-cache@v2
 
       - name: Install system dependencies
@@ -564,7 +578,7 @@ jobs:
       - name: Add the Apple targets
         run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
 
-      - name: Cache cargo build --locked
+      - name: Cache cargo build
         uses: Swatinem/rust-cache@v2
 
       # Release-mode tests so the arm64 build below reuses these artifacts.

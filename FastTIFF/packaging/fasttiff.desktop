@@ -2,10 +2,10 @@
 Type=Application
 Name=FastTIFF
 GenericName=TIFF Viewer
-Comment= A lightning-fast multi-frame 2D- and 3D-viewer with ImageJ-compatible GPU-rendering
+Comment=View multi-frame TIFF stacks in 2D and 3D
 Exec=FastTIFF %F
 Icon=fasttiff
 Terminal=false
-Categories=Graphics;Viewer;Science;
+Categories=Graphics;Viewer;
 MimeType=image/tiff;
 StartupNotify=true

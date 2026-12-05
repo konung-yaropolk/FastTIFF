@@ -8,8 +8,8 @@ arch=('x86_64')
 url="https://github.com/konung-yaropolk/FastTIFF"
 license=('GPL-3.0-only')
 depends=('gcc-libs' 'glibc' 'vulkan-icd-loader' 'vulkan-driver' 'libxkbcommon'
-         'libx11' 'libxcursor' 'libxi' 'libxrandr' 'wayland' 'fontconfig' 'zstd'
-         'hicolor-icon-theme' 'xdg-desktop-portal')
+         'libxkbcommon-x11' 'libx11' 'libxcursor' 'libxi' 'libxrandr' 'wayland' 'fontconfig' 'zstd'
+         'desktop-file-utils' 'hicolor-icon-theme' 'dbus' 'xdg-desktop-portal' 'xdg-desktop-portal-impl')
 makedepends=('rust')
 options=('!debug' 'strip')
 source=("$url/releases/download/@TAG@/FastTIFF-$pkgver.tar.gz")

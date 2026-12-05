@@ -134,7 +134,7 @@ was removed, and this is the one web build.
 
 ```bash
 rustup target add wasm32-unknown-unknown
-cargo install wasm-pack
+cargo install wasm-pack --version 0.15.0 --locked
 wasm-pack build --target web --out-dir pkg --release -- --locked
 ```
 

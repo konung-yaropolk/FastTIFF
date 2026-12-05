@@ -370,7 +370,7 @@ jobs:
           workspaces: ". -> target\nfast-tiff-lib/fuzz -> fast-tiff-lib/fuzz/target"
 
       - name: Install cargo-fuzz
-        run: cargo +nightly install cargo-fuzz --locked
+        run: cargo +nightly install cargo-fuzz --version 0.13.2 --locked
 
       # The corpus directory goes first — libFuzzer writes discoveries into it
       # and treats later directories as read-only, which keeps the committed
