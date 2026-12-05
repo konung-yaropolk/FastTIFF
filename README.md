@@ -18,10 +18,18 @@ importers for Olympus OIR, HDF5, NIfTI, and DICOM images.
 
 [![FastTIFF](https://github.com/user-attachments/assets/b935b2fa-86cc-4edf-ab5a-255a1aa73e4d)](https://github.com/konung-yaropolk/FastTIFF/releases)
 
-<img width="871" height="724" alt="image (1)" src="https://github.com/user-attachments/assets/70e7ec1b-8857-4513-9274-53cdf25cffb9" />
-<img width="557" height="629" alt="image" src="https://github.com/user-attachments/assets/6fb3f2ef-fa5e-4c2c-b08a-38429c905613" />
-<img width="971" height="660" alt="image" src="https://github.com/user-attachments/assets/43d76abe-bf05-4f8e-b5e2-b0db3d2f5204" />
-<img width="1038" height="888" alt="image (2)" src="https://github.com/user-attachments/assets/1b4541a2-0f50-4480-99f2-d4cc2d2903bc" />
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <img width="100%" alt="FastTIFF stabilization menu" src="https://github.com/user-attachments/assets/6fb3f2ef-fa5e-4c2c-b08a-38429c905613" /><br>
+      <img width="100%" alt="Astronomical image in FastTIFF" src="https://github.com/user-attachments/assets/43d76abe-bf05-4f8e-b5e2-b0db3d2f5204" />
+    </td>
+    <td width="50%" valign="top">
+      <img width="100%" alt="FastTIFF 3D volume rendering" src="https://github.com/user-attachments/assets/70e7ec1b-8857-4513-9274-53cdf25cffb9" /><br>
+      <img width="100%" alt="FastTIFF 3D volume rendering" src="https://github.com/user-attachments/assets/1b4541a2-0f50-4480-99f2-d4cc2d2903bc" />
+    </td>
+  </tr>
+</table>
 
 <table align="center" style="border: none;">
   <tr>
