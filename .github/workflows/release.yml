@@ -360,6 +360,54 @@ jobs:
             arch-release/SRCINFO
             arch-release/PKGBUILD-LICENSE
 
+  publish-aur:
+    needs: build-arch
+    if: vars.AUR_PUBLISH_ENABLED == 'true' && !github.event.release.prerelease
+    runs-on: ubuntu-24.04
+    container: archlinux:latest
+    environment: aur
+    permissions:
+      contents: read
+    concurrency:
+      group: publish-aur-fasttiff
+      cancel-in-progress: false
+    env:
+      RELEASE_TAG: ${{ github.event.release.tag_name }}
+    steps:
+      - name: Install publishing tools
+        run: pacman -Syu --noconfirm --needed git openssh github-cli
+
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Download packaging files from this release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --dir aur-files \
+            --pattern PKGBUILD --pattern SRCINFO --pattern PKGBUILD-LICENSE
+
+      - name: Publish fasttiff to the AUR
+        shell: bash
+        env:
+          AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          umask 077
+          : "${AUR_SSH_PRIVATE_KEY:?Set AUR_SSH_PRIVATE_KEY in the aur environment}"
+          aur_ssh_dir=$(mktemp -d)
+          export aur_ssh_dir
+          trap 'rm -rf -- "$aur_ssh_dir"' EXIT
+          printf '%s\n' "${AUR_SSH_PRIVATE_KEY//$'\r'/}" > "$aur_ssh_dir/key"
+          unset AUR_SSH_PRIVATE_KEY
+          # Arch's published ED25519 fingerprint is SHA256:RFzBCUItH9LZS0cKB5UE6ceAYhBD5C8GeOBip8Z11+4.
+          echo 'aur.archlinux.org ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEuBKrPzbawxA/k2g6NcyV5jmqwJ2s+zpgZGZ7tpLIcN' > "$aur_ssh_dir/known_hosts"
+          export GIT_SSH_COMMAND='ssh -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$aur_ssh_dir/known_hosts" -i "$aur_ssh_dir/key"'
+          git -c init.defaultBranch=master clone ssh://aur@aur.archlinux.org/fasttiff.git aur-checkout
+          cd aur-checkout
+          bash ../FastTIFF/packaging/arch/publish-aur.sh "$RELEASE_TAG" ../aur-files
+
   # Builds a distributable Flatpak bundle (.flatpak) for both architectures on
   # native runners (ubuntu-24.04 -> x86_64, ubuntu-24.04-arm -> arm64) and
   # attaches it.
