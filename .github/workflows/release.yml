@@ -323,7 +323,10 @@ jobs:
       - name: Prepare release sources and PKGBUILD
         env:
           TAG: ${{ github.event.release.tag_name }}
-        run: bash FastTIFF/packaging/arch/prepare-release.sh "$TAG" arch-release
+        run: |
+          # The runner owns the mounted checkout; Git runs as the container user.
+          git config --global --add safe.directory "$(pwd -P)"
+          bash FastTIFF/packaging/arch/prepare-release.sh "$TAG" arch-release
 
       - name: Build package and generate AUR metadata
         shell: bash
