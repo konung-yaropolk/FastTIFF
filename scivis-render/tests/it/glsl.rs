@@ -2,9 +2,8 @@
 //! compiled and linked by glslang, Khronos' reference GLSL compiler — with no
 //! GPU, no driver and no window, so on every machine CI runs on.
 //!
-//! The glow backend is the Linux release renderer, and its GLSL was checked by
-//! nothing before a driver compiled it at startup: a typo was a panic, or with
-//! a forgiving driver a blank canvas, on someone else's machine. A driver is
+//! A GLSL error can cause glow to panic at startup or leave the canvas
+//! blank on a driver that accepts the shader. A driver is
 //! also a poor judge of GLSL 1.40. NVIDIA's accepts much that the version
 //! forbids and Mesa's does not, so a shader that works here can fail there.
 //! glslang holds the source to the version it declares, as written in the

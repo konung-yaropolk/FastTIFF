@@ -10,9 +10,8 @@ pkgdesc="A lightning-fast multi-frame TIFF viewer with ImageJ-compatible renderi
 arch=('x86_64')
 url="https://github.com/konung-yaropolk/FastTIFF"
 license=('GPL-3.0-only')
-# Runtime libs the glow GUI links (winit X11/Wayland + rfd GTK3 + OpenGL).
-# Trim with `namcap` against the built package if you want a minimal set.
-depends=('gcc-libs' 'glibc' 'gtk3' 'libglvnd' 'libxkbcommon'
+# vulkan-driver accepts the user's installed Vulkan driver.
+depends=('gcc-libs' 'glibc' 'gtk3' 'vulkan-icd-loader' 'vulkan-driver' 'libxkbcommon'
          'libx11' 'libxcursor' 'libxi' 'libxrandr' 'wayland' 'fontconfig' 'zstd')
 makedepends=('rust' 'git')
 # Strip the binary but don't split symbols into a separate fasttiff-debug
@@ -40,10 +39,7 @@ build() {
     cd "$pkgname"
     export CARGO_TARGET_DIR=target
     export ZSTD_SYS_USE_PKG_CONFIG=1
-    # Linux ships the glow (OpenGL) backend, not the crate default (wgpu):
-    # OpenGL is near-universal, whereas wgpu would pull a Vulkan runtime dep.
-    # The `depends` above (libglvnd etc.) are glow's link libs to match.
-    cargo build --frozen --release -p FastTIFF --no-default-features --features renderer-glow,builtin-plugins
+    cargo build --frozen --release -p FastTIFF --no-default-features --features renderer-wgpu,builtin-plugins
 }
 
 package() {

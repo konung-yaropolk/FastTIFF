@@ -17,7 +17,7 @@ Needs a current browser with WebGPU or WebGL2 (Chrome/Edge 113+, Firefox 141+).
 > building runs inline and **freezes the page** while "Building the volume…" is
 > up; read-ahead decoding and parallel decode don't run either. Ray-marching is
 > GPU work and stays fast once built. ZSTD-compressed stacks can't be opened.
-> The [root README](../README.md#browser-limitations) has the full picture.
+> See the [browser limitations](../TECHNICAL.md#browser-limitations) for details.
 
 ```text
   fast-tiff-lib      TIFF parsing + decode          ┐

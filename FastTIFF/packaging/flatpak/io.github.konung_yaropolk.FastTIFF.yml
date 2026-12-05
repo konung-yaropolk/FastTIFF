@@ -1,4 +1,4 @@
-# Flatpak manifest for FastTIFF (Linux / glow OpenGL backend).
+# Flatpak manifest for FastTIFF (Linux / wgpu Vulkan backend).
 #
 # Built by the build-flatpak job in .github/workflows/release.yml. Because the
 # flatpak-builder sandbox has no network during the build, the job first runs
@@ -24,7 +24,7 @@ finish-args:
   # wayland is offered too for compositors that prefer it.
   - --socket=fallback-x11
   - --socket=wayland
-  # GPU access for the OpenGL (glow) renderer.
+  # GPU access for Vulkan.
   - --device=dri
   # A viewer only reads files; grant read-only access to the host so files
   # opened via drag-drop or the command line resolve (the file dialog itself
@@ -44,7 +44,7 @@ modules:
     # entry and its icon are picked up. The committed .desktop uses
     # `Icon=fasttiff`; rewrite it to the app ID the exported icon is named by.
     build-commands:
-      - cargo --offline build --release -p FastTIFF --no-default-features --features renderer-glow,builtin-plugins
+      - cargo --offline build --release -p FastTIFF --no-default-features --features renderer-wgpu,builtin-plugins
       - install -Dm755 target/release/FastTIFF /app/bin/FastTIFF
       - install -Dm644 FastTIFF/packaging/fasttiff.desktop /app/share/applications/io.github.konung_yaropolk.FastTIFF.desktop
       - sed -i 's/^Icon=.*/Icon=io.github.konung_yaropolk.FastTIFF/' /app/share/applications/io.github.konung_yaropolk.FastTIFF.desktop

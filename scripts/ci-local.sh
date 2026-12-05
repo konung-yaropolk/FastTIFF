@@ -254,6 +254,7 @@ step example-test        -- cargo test --manifest-path plugins/example/Cargo.tom
 step example-lint        -- example_lint
 step workspace-tests     -- "${workspace_tests[@]}"
 step capi-tests          -- cargo test -p fast-tiff-lib -p oir-reader -p suite2p-registration -p turboreg-registration --features fast-tiff-lib/capi,oir-reader/capi,suite2p-registration/capi,suite2p-registration/gpu,turboreg-registration/capi,turboreg-registration/gpu
+step wgpu-build          -- cargo build -p FastTIFF --no-default-features --features renderer-wgpu,builtin-plugins
 step glow-build          -- cargo build -p FastTIFF --no-default-features --features renderer-glow,builtin-plugins
 step glow-tests          -- cargo test --workspace --no-default-features --features FastTIFF/renderer-glow,FastTIFF/builtin-plugins
 step lib-no-default      -- cargo test -p fast-tiff-lib --no-default-features --features capi
