@@ -135,7 +135,7 @@ was removed, and this is the one web build.
 ```bash
 rustup target add wasm32-unknown-unknown
 cargo install wasm-pack
-wasm-pack build --target web --out-dir pkg --release
+wasm-pack build --target web --out-dir pkg --release -- --locked
 ```
 
 Then serve the folder — `index.html` loads `./pkg/` relatively, so any static
@@ -183,7 +183,7 @@ desktop adapter's `tune_native_options`.
 This crate is a workspace member, so it builds from the root `Cargo.lock` and
 into the root `target/`. Everything it depends on, and all of its source, is
 behind `cfg(target_arch = "wasm32")`: on the host it is an empty crate, which is
-what lets `cargo test --workspace` include it. The desktop-only features
+what lets `cargo test --locked --workspace` include it. The desktop-only features
 (`threads`, `mmap`, `codec-zstd`) do not leak into the wasm build, because the
 desktop crate asks for them under `cfg(not(target_arch = "wasm32"))` and
 resolver 2 does not add features from a target that is not being built.
@@ -191,5 +191,5 @@ resolver 2 does not add features from a target that is not being built.
 To check or lint it without building the bundle:
 
 ```bash
-cargo clippy -p fasttiff-web-egui --target wasm32-unknown-unknown -- -D warnings
+cargo clippy --locked -p fasttiff-web-egui --target wasm32-unknown-unknown -- -D warnings
 ```

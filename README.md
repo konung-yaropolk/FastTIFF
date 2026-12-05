@@ -85,7 +85,7 @@ From the repository root, use the Rust toolchain pinned in
 [`rust-toolchain.toml`](rust-toolchain.toml) to build and launch the desktop app.
 
 ```sh
-cargo run --release
+cargo run --locked --release
 ```
 
 ### Renderer (wgpu vs glow)
@@ -96,7 +96,7 @@ built-in plugins. This option also avoids the wgpu idle-CPU spin seen on some
 Windows 10 machines.
 
 ```sh
-cargo run --release -p FastTIFF --no-default-features --features renderer-glow,builtin-plugins
+cargo run --locked --release -p FastTIFF --no-default-features --features renderer-glow,builtin-plugins
 ```
 
 ### Choosing built-in plugins
@@ -105,7 +105,7 @@ To build with a subset of plugins, name the renderer and the plugins you want.
 This example includes image tools and Z projection.
 
 ```sh
-cargo build --release -p FastTIFF --no-default-features --features renderer-wgpu,plugin-image-tools,plugin-zproject
+cargo build --locked --release -p FastTIFF --no-default-features --features renderer-wgpu,plugin-image-tools,plugin-zproject
 ```
 
 For a build with no built-in plugins, select a renderer and `plugins-none`.
@@ -119,13 +119,13 @@ on Windows with the MSVC toolchain, or [download the Windows 7 executable](https
 ```sh
 rustup toolchain install nightly-2026-09-08
 rustup component add rust-src --toolchain nightly-2026-09-08
-cargo +nightly-2026-09-08 build --target x86_64-win7-windows-msvc -Z build-std=std,panic_abort --release -p FastTIFF --no-default-features --features renderer-glow,builtin-plugins
+cargo +nightly-2026-09-08 build --locked --target x86_64-win7-windows-msvc -Z build-std=std,panic_abort --release -p FastTIFF --no-default-features --features renderer-glow,builtin-plugins
 ```
 
 Check the executable's Windows 7 imports from Git Bash at the workspace root.
 
 ```sh
-FASTTIFF_EXE=../target/x86_64-win7-windows-msvc/release/FastTIFF.exe cargo test -p FastTIFF --bin FastTIFF --no-default-features --features renderer-glow,builtin-plugins -- --ignored no_combase
+FASTTIFF_EXE=../target/x86_64-win7-windows-msvc/release/FastTIFF.exe cargo test --locked -p FastTIFF --bin FastTIFF --no-default-features --features renderer-glow,builtin-plugins -- --ignored no_combase
 ```
 
 See the [Windows 7 toolchain notes](TECHNICAL.md#windows-7-toolchain), [test and lint commands](TECHNICAL.md#test-and-lint), or [browser build instructions](FastTIFF-web/README.md#build).
@@ -183,7 +183,7 @@ which a single `cfg` points at the desktop or the browser implementation.
   either a memory-mapped path (`TiffStack::open`) or a plain byte buffer
   (`TiffStack::from_bytes`), so it also builds for
   `wasm32-unknown-unknown` with `--no-default-features`. Has a
-  real test suite (`cargo test -p fast-tiff-lib`) that builds synthetic
+  real test suite (`cargo test --locked -p fast-tiff-lib`) that builds synthetic
   multi-frame TIFFs in memory and round-trips them through the whole
   pipeline - this is the part most worth trusting blind, since it's
   actually verified. **Published on crates.io** — see [the TIFF engine](TECHNICAL.md#the-tiff-engine-is-a-standalone-crate).

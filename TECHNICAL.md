@@ -85,7 +85,7 @@ jobs (nightly and `cargo-fuzz` needed).
 
 Unit Test:
 ```sh
-cargo test --workspace
+cargo test --locked --workspace
 ```
 
 That builds the OIR reader with its default features, where parts are
@@ -94,7 +94,7 @@ or a no-`mmap` desktop build gets — every part goes through the buffered
 reader, and that takes a line of its own:
 
 ```sh
-cargo test -p oir-reader --no-default-features
+cargo test --locked -p oir-reader --no-default-features
 ```
 
 One thing sits outside the workspace on purpose and so is missed by the line
@@ -102,18 +102,18 @@ above: the example plugin, a worked example rather than part of the app. CI
 builds and tests it so it cannot quietly rot:
 
 ```sh
-cargo test --manifest-path plugins/example/Cargo.toml
+cargo test --locked --manifest-path plugins/example/Cargo.toml
 ```
 
 Lint:
 ```sh
-cargo clippy --workspace --all-targets
+cargo clippy --locked --workspace --all-targets
 ```
 
 The web build is a different target and has its own `#[cfg]` paths, so lint it
 separately:
 ```sh
-cargo clippy -p fasttiff-web-egui --target wasm32-unknown-unknown -- -D warnings
+cargo clippy --locked -p fasttiff-web-egui --target wasm32-unknown-unknown -- -D warnings
 ```
 
 
@@ -183,7 +183,7 @@ which a single `cfg` points at the desktop or the browser implementation.
   either a memory-mapped path (`TiffStack::open`) or a plain byte buffer
   (`TiffStack::from_bytes`), so it also builds for
   `wasm32-unknown-unknown` with `--no-default-features`. Has a
-  real test suite (`cargo test -p fast-tiff-lib`) that builds synthetic
+  real test suite (`cargo test --locked -p fast-tiff-lib`) that builds synthetic
   multi-frame TIFFs in memory and round-trips them through the whole
   pipeline - this is the part most worth trusting blind, since it's
   actually verified. **Published on crates.io** — see [the TIFF engine](TECHNICAL.md#the-tiff-engine-is-a-standalone-crate).
@@ -612,7 +612,7 @@ exporter. That crate is
 not in the workspace, so build and test it on its own:
 
 ```sh
-cargo test --manifest-path plugins/example/Cargo.toml
+cargo test --locked --manifest-path plugins/example/Cargo.toml
 ```
 
 ### Built-in plugins, and choosing which get compiled in
@@ -639,7 +639,7 @@ Each one is a Cargo feature named `plugin-<name>`, and `builtin-plugins` is all
 of them. Every one is on by default. To leave some out, name the ones you want:
 
 ```sh
-cargo build --release -p FastTIFF --no-default-features \
+cargo build --locked --release -p FastTIFF --no-default-features \
     --features renderer-wgpu,plugin-image-tools,plugin-zproject
 ```
 

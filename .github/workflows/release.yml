@@ -32,17 +32,17 @@ jobs:
       - name: Install Rust toolchain
         run: rustup toolchain install
 
-      - name: Cache cargo build
+      - name: Cache cargo build --locked
         uses: Swatinem/rust-cache@v2
 
       # Release-mode tests so the optimized build below reuses these artifacts.
       # build.rs embeds the committed icon/icon.ico into the .exe via winres.
       - name: Run tests
-        run: cargo test --workspace --release
+        run: cargo test --locked --workspace --release
 
       # The standard Windows build uses the default wgpu (DX12) renderer.
       - name: Build release exe
-        run: cargo build --release -p FastTIFF
+        run: cargo build --locked --release -p FastTIFF
 
       # Give the asset a versioned name
       - name: Stage artifact
@@ -64,7 +64,7 @@ jobs:
       - name: Build Windows installer
         shell: pwsh
         run: |
-          $ver = (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages `
+          $ver = (cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json).packages `
             | Where-Object { $_.name -eq 'FastTIFF' } | Select-Object -ExpandProperty version
           $iscc = (Get-Command iscc -ErrorAction SilentlyContinue).Source
           if (-not $iscc) {
@@ -122,7 +122,7 @@ jobs:
 
       # Its own cache key: a from-source std for a different target shares
       # nothing with the Windows 10/11 job's artifacts.
-      - name: Cache cargo build
+      - name: Cache cargo build --locked
         uses: Swatinem/rust-cache@v2
         with:
           key: win7
@@ -138,7 +138,7 @@ jobs:
       # straight back into the std regression the pin exists to avoid.
       - name: Build release exe (glow, Tier 3 win7 target)
         run: >
-          cargo +nightly-2026-09-08 build --release --target x86_64-win7-windows-msvc
+          cargo +nightly-2026-09-08 build --locked --release --target x86_64-win7-windows-msvc
           -Z build-std=std,panic_abort
           -p FastTIFF --no-default-features --features renderer-glow,builtin-plugins
 
@@ -162,7 +162,7 @@ jobs:
           FASTTIFF_EXE: ${{ github.workspace }}/target/x86_64-win7-windows-msvc/release/FastTIFF.exe
         run: |
           set -euo pipefail
-          cargo test -p FastTIFF --bin FastTIFF --no-default-features \
+          cargo test --locked -p FastTIFF --bin FastTIFF --no-default-features \
             --features renderer-glow,builtin-plugins -- --ignored no_combase | tee result.txt
           # A filter matching nothing exits 0, so renaming the test would
           # quietly turn the step above into a no-op. Insist that it ran.
@@ -204,7 +204,7 @@ jobs:
       - name: Install Rust toolchain
         run: rustup toolchain install
 
-      - name: Cache cargo build
+      - name: Cache cargo build --locked
         uses: Swatinem/rust-cache@v2
 
       # GTK3 provides the file dialog. winit uses the X11 and Wayland libraries.
@@ -228,7 +228,9 @@ jobs:
       # committed hicolor PNGs (icon/icon{16,32,48,64,128,256}.png) as assets.
       # Output: target/debian/fasttiff_<version>-1_<amd64|arm64>.deb (per arch).
       - name: Build .deb
-        run: cargo deb -p FastTIFF --no-default-features --features renderer-wgpu,builtin-plugins
+        run: |
+          cargo build --locked --release -p FastTIFF --no-default-features --features renderer-wgpu,builtin-plugins
+          cargo deb --no-build -p FastTIFF --no-default-features --features renderer-wgpu,builtin-plugins
 
       # Copy to a stable, version-less name (cargo-deb bakes the version into its
       # filename) so the README can link via releases/latest/download/. The
@@ -266,7 +268,7 @@ jobs:
       - name: Install Rust toolchain
         run: rustup toolchain install
 
-      - name: Cache cargo build
+      - name: Cache cargo build --locked
         uses: Swatinem/rust-cache@v2
 
       - name: Install system dependencies
@@ -283,7 +285,7 @@ jobs:
       # The release profile already strips the binary, which cargo-generate-rpm
       # packages as-is; auto-req still reads the ELF's NEEDED sonames.
       - name: Build release binary (wgpu)
-        run: cargo build --release -p FastTIFF --no-default-features --features renderer-wgpu,builtin-plugins
+        run: cargo build --locked --release -p FastTIFF --no-default-features --features renderer-wgpu,builtin-plugins
 
       # Run from the workspace root so the metadata's root-relative asset paths
       # resolve. Output: target/generate-rpm/fasttiff-<version>-1.<arch>.rpm
@@ -301,55 +303,48 @@ jobs:
         with:
           files: FastTIFF-*.rpm
 
-  # Builds a pacman package (.pkg.tar.zst) from FastTIFF/packaging/arch/PKGBUILD when a
-  # GitHub Release is published, and attaches it to that release — the Arch
-  # counterpart to the .deb / .exe jobs in release.yml.
-  #
-  # Runs inside an Arch container. makepkg refuses to run as root, so it's driven
-  # as an unprivileged user; every dependency is pre-installed, so makepkg needs
-  # no sudo/pacman access of its own. The PKGBUILD installs the committed hicolor
-  # PNGs (icon/icon<size>.png) — no SVG rasterization.
+  # The release and the AUR use the same recipe and source archive.
   build-arch:
     runs-on: ubuntu-24.04
     container:
       image: archlinux:latest
     steps:
-      # base-devel = makepkg + fakeroot etc.; curl for the source download;
-      # rust for the build; the rest are the GUI runtime libs (also the
-      # PKGBUILD's depends, so makepkg's dep check passes without -s).
-      - name: Install build tooling + runtime libs
+      - name: Install build tools and package dependencies
         run: |
           pacman -Syu --noconfirm --needed \
-            base-devel curl git rust \
-            gtk3 vulkan-icd-loader vulkan-swrast libxkbcommon libx11 libxcursor libxi libxrandr wayland fontconfig
+            base-devel git rust vulkan-icd-loader vulkan-swrast \
+            libxkbcommon libx11 libxcursor libxi libxrandr wayland fontconfig \
+            zstd hicolor-icon-theme xdg-desktop-portal
 
-      - name: Checkout
-        uses: actions/checkout@v6
+      - uses: actions/checkout@v6
+        with:
+          ref: refs/tags/${{ github.event.release.tag_name }}
 
-      # Build exactly the released commit: pin the git source to the tag.
-      # pkgver() in the PKGBUILD derives the version number from Cargo.toml.
-      - name: Pin source to released tag
+      - name: Prepare release sources and PKGBUILD
         env:
           TAG: ${{ github.event.release.tag_name }}
-        run: sed -i "s|\.git\")|.git#tag=${TAG}\")|" FastTIFF/packaging/arch/PKGBUILD
+        run: bash FastTIFF/packaging/arch/prepare-release.sh "$TAG" arch-release
 
-      # makepkg clones the tagged source, builds it, and packages.
-      - name: Build package
+      - name: Build package and generate AUR metadata
+        shell: bash
         run: |
+          set -euo pipefail
           useradd -m builder
-          cp FastTIFF/packaging/arch/PKGBUILD /home/builder/PKGBUILD
-          chown -R builder:builder /home/builder
-          sudo -u builder bash -lc 'cd ~ && makepkg --noconfirm'
+          cp arch-release/{PKGBUILD,FastTIFF-*.tar.gz} /home/builder/
+          runuser -u builder -- bash -c 'cd "$HOME" && makepkg --cleanbuild --noconfirm && makepkg --printsrcinfo > .SRCINFO'
+          cp /home/builder/.SRCINFO arch-release/SRCINFO
+          cp /home/builder/fasttiff-*.pkg.tar.zst arch-release/FastTIFF-x86_64.pkg.tar.zst
 
-      # Stable, version-less name for the README's latest/download/ link (Arch is
-      # x86_64-only here; the package metadata still carries the version).
-      - name: Stage stable-named package
-        run: cp /home/builder/*.pkg.tar.zst FastTIFF-x86_64.pkg.tar.zst
-
-      - name: Attach package to release
+      - name: Attach Arch package, sources and AUR files
         uses: softprops/action-gh-release@v3
         with:
-          files: FastTIFF-x86_64.pkg.tar.zst
+          fail_on_unmatched_files: true
+          files: |
+            arch-release/FastTIFF-x86_64.pkg.tar.zst
+            arch-release/FastTIFF-*.tar.gz
+            arch-release/PKGBUILD
+            arch-release/SRCINFO
+            arch-release/PKGBUILD-LICENSE
 
   # Builds a distributable Flatpak bundle (.flatpak) for both architectures on
   # native runners (ubuntu-24.04 -> x86_64, ubuntu-24.04-arm -> arm64) and
@@ -451,7 +446,7 @@ jobs:
       - name: Install Rust toolchain
         run: rustup toolchain install
 
-      - name: Cache cargo build
+      - name: Cache cargo build --locked
         uses: Swatinem/rust-cache@v2
 
       - name: Install system dependencies
@@ -463,7 +458,7 @@ jobs:
             libxkbcommon-dev libwayland-dev
 
       - name: Build release binary (wgpu)
-        run: cargo build --release -p FastTIFF --no-default-features --features renderer-wgpu,builtin-plugins
+        run: cargo build --locked --release -p FastTIFF --no-default-features --features renderer-wgpu,builtin-plugins
 
       # linuxdeploy assembles the AppDir (binary + its ldd-resolved libs +
       # AppRun) from the committed .desktop and icon, then its appimage plugin
@@ -569,13 +564,13 @@ jobs:
       - name: Add the Apple targets
         run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
 
-      - name: Cache cargo build
+      - name: Cache cargo build --locked
         uses: Swatinem/rust-cache@v2
 
       # Release-mode tests so the arm64 build below reuses these artifacts.
       # This runner's own architecture only — see the note on the job.
       - name: Run tests
-        run: cargo test --workspace --release --target aarch64-apple-darwin
+        run: cargo test --locked --workspace --release --target aarch64-apple-darwin
 
       # Both macOS slices use wgpu (Metal).
       - name: Build release binaries (both architectures)
@@ -583,7 +578,7 @@ jobs:
           set -euo pipefail
           for target in aarch64-apple-darwin x86_64-apple-darwin; do
             echo "::group::$target"
-            cargo build --release --target "$target" \
+            cargo build --locked --release --target "$target" \
               -p FastTIFF --no-default-features --features renderer-wgpu,builtin-plugins
             echo "::endgroup::"
           done
@@ -630,7 +625,7 @@ jobs:
           DESCRIPTION: "Fast TIFF Viewer"
         run: |
           set -euo pipefail
-          VERSION="$(cargo metadata --no-deps --format-version 1 \
+          VERSION="$(cargo metadata --locked --no-deps --format-version 1 \
             | python3 -c 'import sys,json; print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"]=="FastTIFF"))')"
           echo "Building universal FastTIFF.app version $VERSION"
 

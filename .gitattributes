@@ -1,3 +1,4 @@
 # Shell scripts run under bash on every OS, Git Bash on Windows included,
 # and bash stops at a carriage return: keep them LF whatever core.autocrlf says.
 *.sh text eol=lf
+PKGBUILD.in text eol=lf
