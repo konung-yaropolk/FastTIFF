@@ -18,7 +18,7 @@ importers for Olympus OIR, HDF5, NIfTI, and DICOM images.
 
 [![FastTIFF](https://github.com/user-attachments/assets/b935b2fa-86cc-4edf-ab5a-255a1aa73e4d)](https://github.com/konung-yaropolk/FastTIFF/releases)
 
-<table>
+<table width="500" align="center" style="border: none;">
   <tr>
     <td width="50%" valign="top">
       <img width="100%" alt="FastTIFF stabilization menu" src="https://github.com/user-attachments/assets/6fb3f2ef-fa5e-4c2c-b08a-38429c905613" /><br>
