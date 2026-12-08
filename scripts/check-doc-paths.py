@@ -33,6 +33,8 @@ EXTS = ('rs', 'toml', 'md', 'yml', 'yaml', 'sh', 'py', 'wgsl', 'h', 'json',
 ALLOWED = {
     # Not files at all: the documentation host.
     'docs.rs',
+    # The install tree inside a Linux package (FastTIFF/packaging/arch).
+    'usr',
     # Generated: by the Flatpak build, and by the example code that names them.
     'generated-sources.json', 'flatpak-cargo-generator.py', 'recording.txt',
     # C headers: the system's, libtiff's (built from source by the bench), and
