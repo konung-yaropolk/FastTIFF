@@ -1,7 +1,8 @@
 //! Geometry in image-edge coordinates. Pixel-centred line and point selections
 //! have a half-pixel offset. Area boundaries already use edge coordinates.
 use anyhow::{bail, ensure, Context, Result};
-use fast_tiff_lib::{point_rois_from_imagej, PointRoi};
+use fast_tiff_lib::units::{File, Stored};
+use fast_tiff_lib::{point_rois_from_imagej, ByteOrder, DecodeScratch, PointRoi};
 use lyon_tessellation::{math::point, path::Path, FillOptions, FillTessellator, VertexBuffers};
 
 pub type XY = [f32; 2];
@@ -178,6 +179,8 @@ impl Region {
                 .context("truncated ROI image")?;
             let tiff = fast_tiff_lib::TiffStack::from_bytes(encoded.to_vec())?;
             let frame = tiff.frames.first().context("empty ROI image")?;
+            let image = tiff.frame(0)?;
+            let mut scratch = DecodeScratch::new();
             let size = [frame.width as usize, frame.height as usize];
             let pixels = size[0]
                 .checked_mul(size[1])
@@ -190,7 +193,12 @@ impl Region {
                 "unsupported image ROI samples"
             );
             if frame.bits_per_sample == 8 {
-                let data = fast_tiff_lib::read_planes_u8(&tiff.data, frame, tiff.byte_order)?;
+                // The stored bytes, one plane per sample: what an 8-bit image is.
+                let units = Stored(ByteOrder::host());
+                let len = image.plane_len(units)?;
+                let mut data = vec![vec![0u8; len]; image.planes(units)];
+                let mut planes: Vec<&mut [u8]> = data.iter_mut().map(|p| &mut p[..]).collect();
+                image.read_into(units, 0, &mut planes, &mut scratch)?;
                 for i in 0..pixels {
                     let value = data[0][i];
                     let rgb = if data.len() >= 3 {
@@ -213,7 +221,8 @@ impl Region {
                     frame.samples_per_pixel == 1,
                     "unsupported multi-sample image ROI"
                 );
-                let data = fast_tiff_lib::read_frame_f32(&tiff.data, frame, tiff.byte_order)?;
+                let mut data = vec![0f32; image.plane_len(File)?];
+                image.read_into(File, 0, &mut [&mut data[..]], &mut scratch)?;
                 let (lo, hi) = tiff
                     .meta
                     .channel_display
