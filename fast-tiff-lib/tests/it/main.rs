@@ -12,6 +12,7 @@ mod cmyk;
 mod common;
 mod display_map;
 mod errors;
+mod exact_reads;
 mod frame;
 mod from_bytes;
 mod fused_predictor;

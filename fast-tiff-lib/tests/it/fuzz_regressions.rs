@@ -23,8 +23,8 @@
 //! ```
 
 use crate::common::reads;
-use fast_tiff_lib::units::{CmykRgb16, CmykRgb8, Display, File, Stored, Units};
-use fast_tiff_lib::{ByteOrder, Crop, DecodeScratch, Frame, FrameInfo, TiffStack};
+use fast_tiff_lib::units::{CmykRgb16, CmykRgb8, Display, File, FileF64, Native, Stored, Units};
+use fast_tiff_lib::{ByteOrder, Crop, DecodeScratch, Frame, FrameInfo, SampleType, TiffStack};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
 /// The `tiff_decode` fuzz target's call sequence, verbatim from here down to
@@ -50,17 +50,18 @@ const MAX_SAMPLES: usize = 4 << 20;
 ///
 /// So every kind of read has its share ([`Budget::share`]), and a read that
 /// would take its kind past it is not made. A frame is read in full while every
-/// kind's reads of it fit its share, up to about 950 KB at one sample per pixel
-/// and 480 KB at three; a larger one in fewer reads of each kind, but at least
+/// kind's reads of it fit its share, up to about 745 KB at one sample per pixel
+/// and 370 KB at three; a larger one in fewer reads of each kind, but at least
 /// once in every kind up to the whole budget; and a frame larger than the
 /// budget is decoded by no read of it.
 const FRAME_BUDGET: u64 = 32 << 20;
 const CROP_BUDGET: u64 = 4 << 20;
 
 /// The kinds of read [`every_unit`] makes of a frame that is not CMYK, which
-/// share a budget between them: the five units, `value_range` and
-/// `stored_frame`. The two CMYK conversions make nine of a CMYK frame.
-const KINDS: u64 = 7;
+/// share a budget between them: the seven units (`Native` in the frame's own
+/// type, [`native`]), `value_range` and `stored_frame`. The two CMYK
+/// conversions make eleven of a CMYK frame.
+const KINDS: u64 = 9;
 
 /// What one kind of read of a frame may still decode, in bytes; and what it
 /// has: the bytes charged, and the reads that could decode.
@@ -256,6 +257,26 @@ fn kind<U: Units>(
     (name, b)
 }
 
+/// [`kind`] in [`Native`] of the frame's own sample type, the one `Native`
+/// read that is not refused. A half float has no Rust type, and a frame of no
+/// sample type (an 8-bit float, an odd depth) none at all: they are read as
+/// `u8`, which must refuse them before decoding anything.
+fn native(f: &Frame<'_>, s: &mut DecodeScratch, b: Budget) -> (&'static str, Budget) {
+    let name = "Native";
+    match f.info().sample_type() {
+        Ok(SampleType::U8 | SampleType::F16) | Err(_) => kind(name, f, Native::<u8>::new(), s, b),
+        Ok(SampleType::I8) => kind(name, f, Native::<i8>::new(), s, b),
+        Ok(SampleType::U16) => kind(name, f, Native::<u16>::new(), s, b),
+        Ok(SampleType::I16) => kind(name, f, Native::<i16>::new(), s, b),
+        Ok(SampleType::U32) => kind(name, f, Native::<u32>::new(), s, b),
+        Ok(SampleType::I32) => kind(name, f, Native::<i32>::new(), s, b),
+        Ok(SampleType::F32) => kind(name, f, Native::<f32>::new(), s, b),
+        Ok(SampleType::U64) => kind(name, f, Native::<u64>::new(), s, b),
+        Ok(SampleType::I64) => kind(name, f, Native::<i64>::new(), s, b),
+        Ok(SampleType::F64) => kind(name, f, Native::<f64>::new(), s, b),
+    }
+}
+
 /// Every read of one frame, in every unit, through `s`, each kind of read
 /// within its share of `total`; and what each kind spent.
 fn every_unit(f: &Frame<'_>, s: &mut DecodeScratch, total: u64) -> Vec<(&'static str, Budget)> {
@@ -268,6 +289,8 @@ fn every_unit(f: &Frame<'_>, s: &mut DecodeScratch, total: u64) -> Vec<(&'static
         kind("Display", f, Display { range: None }, s, share()),
         kind("Display(range)", f, range, s, share()),
         kind("File", f, File, s, share()),
+        kind("FileF64", f, FileF64, s, share()),
+        native(f, s, share()),
         kind("Stored(LE)", f, Stored(ByteOrder::Little), s, share()),
         kind("Stored(BE)", f, Stored(ByteOrder::Big), s, share()),
     ];
@@ -486,9 +509,12 @@ fn the_targets_budget_holds_a_huge_frame_to_a_few_reads() {
         for &(kind, reads) in &tally.frame {
             assert!(reads <= 1, "{name}, {kind}: {reads} reads of frame 0");
         }
+        // Each kind reads the frame once, and its crops, whose tiles are the
+        // frame's, about once more: 14.7 frames with seven kinds, 18 with
+        // nine.
         let one = decodes(&stack.frame(0).unwrap());
         assert!(
-            tally.decoded <= 16 * one,
+            tally.decoded <= (2 * KINDS + 2) * one,
             "{name}: {} bytes decoded, {} reads of frame 0",
             tally.decoded,
             tally.decoded / one
@@ -512,7 +538,7 @@ fn lzw(width: u32, height: u32, rows: u32) -> TiffStack {
     TiffStack::from_bytes(file.into_inner()).unwrap()
 }
 
-/// A one-sample frame of 768 KB is read in full: every read of it, in every
+/// A one-sample frame of 704 KB is read in full: every read of it, in every
 /// kind. Its planes past the first are refused before anything is decoded,
 /// and cost it nothing; charged the whole frame each, as they were, they took
 /// nine of a unit's fourteen charges, and spent in one pot in order the budget
@@ -520,13 +546,15 @@ fn lzw(width: u32, height: u32, rows: u32) -> TiffStack {
 /// `value_range` and `stored_frame` none.
 #[test]
 fn the_targets_budget_charges_only_reads_that_decode() {
-    let tally = frame_reads(&lzw(1024, 768, 768));
+    let tally = frame_reads(&lzw(1024, 704, 704));
     assert_eq!(
         tally.frame,
         [
             ("Display", 5),
             ("Display(range)", 5),
             ("File", 5),
+            ("FileF64", 5),
+            ("Native", 5),
             ("Stored(LE)", 5),
             ("Stored(BE)", 5),
             ("value_range", 1),
@@ -548,6 +576,8 @@ fn a_frame_too_large_for_a_kinds_share_is_read_once_in_every_kind() {
             ("Display", 1),
             ("Display(range)", 1),
             ("File", 1),
+            ("FileF64", 1),
+            ("Native", 1),
             ("Stored(LE)", 1),
             ("Stored(BE)", 1),
             ("value_range", 1),

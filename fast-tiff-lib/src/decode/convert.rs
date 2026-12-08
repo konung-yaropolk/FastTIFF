@@ -117,6 +117,31 @@ pub(super) fn u8_fused_pred2(src: &[u8], plane: usize, spp: usize, width: usize,
     }
 }
 
+/// An IEEE 754 half float, given as its bits, as the `f32` it exactly is.
+///
+/// Integer work on the bits, no table and no dependency: the exponent is
+/// rebiased (15 to 127) and the ten fraction bits moved to the top of `f32`'s
+/// 23. Infinities and NaNs keep their sign and payload. A subnormal half
+/// (`m * 2^-24`) is a normal `f32`: it is made one by giving it the smallest
+/// normal half's exponent and subtracting that power of two, an exact
+/// subtraction (both operands share an exponent), which also gives both zeros.
+#[inline(always)]
+pub(super) fn f16_to_f32(h: u16) -> f32 {
+    const EXP: u32 = 0x7c00 << 13; // the half's exponent field, moved into place
+    const REBIAS: u32 = (127 - 15) << 23;
+    let magic = f32::from_bits(113 << 23); // 2^-14, the smallest normal half
+    let sign = u32::from(h & 0x8000) << 16;
+    let moved = u32::from(h & 0x7fff) << 13;
+    let bits = match moved & EXP {
+        // Infinity or NaN: the top exponent, the payload as it is.
+        EXP => moved + REBIAS + ((128 - 16) << 23),
+        // Zero or subnormal.
+        0 => (f32::from_bits(moved + REBIAS + (1 << 23)) - magic).to_bits(),
+        _ => moved + REBIAS,
+    };
+    f32::from_bits(bits | sign)
+}
+
 /// Reads one 32-bit sample as `f32`, interpreting the 4 bytes per the frame's
 /// sample format (IEEE float, signed, or unsigned integer) and byte order.
 pub(super) fn sample_f32(chunk: &[u8], file_order: ByteOrder, format: SampleFormat) -> f32 {
@@ -247,13 +272,14 @@ pub(super) fn minmax_f32(values: &[f32]) -> (f32, f32) {
     m.range()
 }
 
-/// A conversion over wide samples, run with a reader of one sample that
-/// [`with_wide`] has specialised for the width, format and byte order: the
-/// choice made once per piece rather than once per sample, as
-/// [`contiguous_to_f32`] makes it.
-pub(super) trait WideKernel {
+/// A conversion over samples, run with a reader of one sample, as a `V`, that
+/// [`with_wide`] or [`with_sample`] (`f32`), [`with_wide64`] or
+/// [`with_sample64`] (`f64`) has
+/// specialised for the width, format and byte order: the choice made once per
+/// piece rather than once per sample, as [`contiguous_to_f32`] makes it.
+pub(super) trait WideKernel<V = f32> {
     type Out;
-    fn run<const N: usize>(self, read: impl Fn(&[u8; N]) -> f32 + Copy) -> Self::Out;
+    fn run<const N: usize>(self, read: impl Fn(&[u8; N]) -> V + Copy) -> Self::Out;
 }
 
 /// Run `kernel` with the reader for `sample_bytes`-wide samples of `format` in
@@ -280,6 +306,84 @@ pub(super) fn with_wide<K: WideKernel>(
         (_, SignedInt, Big) => kernel.run::<4>(|c| i32::from_be_bytes(*c) as f32),
         (_, UnsignedInt, Little) => kernel.run::<4>(|c| u32::from_le_bytes(*c) as f32),
         (_, UnsignedInt, Big) => kernel.run::<4>(|c| u32::from_be_bytes(*c) as f32),
+    }
+}
+
+/// [`with_wide`] for every depth a [`File`](crate::units::File) read takes:
+/// 8- and 16-bit integers and half floats here, 32 and 64 bits there. 8-bit
+/// floats were refused before this is reached.
+#[inline(always)]
+pub(super) fn with_sample<K: WideKernel>(
+    bits: u16,
+    format: SampleFormat,
+    order: ByteOrder,
+    kernel: K,
+) -> K::Out {
+    use ByteOrder::{Big, Little};
+    use SampleFormat::{Float, SignedInt, UnsignedInt};
+    match (bits, format, order) {
+        (8, SignedInt, _) => kernel.run::<1>(|&[b]| b as i8 as f32),
+        (8, _, _) => kernel.run::<1>(|&[b]| b as f32),
+        (16, Float, Little) => kernel.run::<2>(|c| f16_to_f32(u16::from_le_bytes(*c))),
+        (16, Float, Big) => kernel.run::<2>(|c| f16_to_f32(u16::from_be_bytes(*c))),
+        (16, SignedInt, Little) => kernel.run::<2>(|c| i16::from_le_bytes(*c) as f32),
+        (16, SignedInt, Big) => kernel.run::<2>(|c| i16::from_be_bytes(*c) as f32),
+        (16, UnsignedInt, Little) => kernel.run::<2>(|c| u16::from_le_bytes(*c) as f32),
+        (16, UnsignedInt, Big) => kernel.run::<2>(|c| u16::from_be_bytes(*c) as f32),
+        _ => with_wide(bits as usize / 8, format, order, kernel),
+    }
+}
+
+/// [`with_wide`] reading `f64`: exact for every 32-bit type and for `f64`;
+/// a 64-bit integer past 2^53 rounds to the nearest double.
+#[inline(always)]
+pub(super) fn with_wide64<K: WideKernel<f64>>(
+    sample_bytes: usize,
+    format: SampleFormat,
+    order: ByteOrder,
+    kernel: K,
+) -> K::Out {
+    use ByteOrder::{Big, Little};
+    use SampleFormat::{Float, SignedInt, UnsignedInt};
+    match (sample_bytes, format, order) {
+        (8, Float, Little) => kernel.run::<8>(|c| f64::from_le_bytes(*c)),
+        (8, Float, Big) => kernel.run::<8>(|c| f64::from_be_bytes(*c)),
+        (8, SignedInt, Little) => kernel.run::<8>(|c| i64::from_le_bytes(*c) as f64),
+        (8, SignedInt, Big) => kernel.run::<8>(|c| i64::from_be_bytes(*c) as f64),
+        (8, UnsignedInt, Little) => kernel.run::<8>(|c| u64::from_le_bytes(*c) as f64),
+        (8, UnsignedInt, Big) => kernel.run::<8>(|c| u64::from_be_bytes(*c) as f64),
+        (_, Float, Little) => kernel.run::<4>(|c| f32::from_le_bytes(*c) as f64),
+        (_, Float, Big) => kernel.run::<4>(|c| f32::from_be_bytes(*c) as f64),
+        (_, SignedInt, Little) => kernel.run::<4>(|c| i32::from_le_bytes(*c) as f64),
+        (_, SignedInt, Big) => kernel.run::<4>(|c| i32::from_be_bytes(*c) as f64),
+        (_, UnsignedInt, Little) => kernel.run::<4>(|c| u32::from_le_bytes(*c) as f64),
+        (_, UnsignedInt, Big) => kernel.run::<4>(|c| u32::from_be_bytes(*c) as f64),
+    }
+}
+
+/// [`with_sample`] reading `f64`, for every depth a
+/// [`FileF64`](crate::units::FileF64) read takes.
+/// Exact for all but 64-bit integers past 2^53. 8-bit floats were refused
+/// before this is reached.
+#[inline(always)]
+pub(super) fn with_sample64<K: WideKernel<f64>>(
+    bits: u16,
+    format: SampleFormat,
+    order: ByteOrder,
+    kernel: K,
+) -> K::Out {
+    use ByteOrder::{Big, Little};
+    use SampleFormat::{Float, SignedInt, UnsignedInt};
+    match (bits, format, order) {
+        (8, SignedInt, _) => kernel.run::<1>(|&[b]| b as i8 as f64),
+        (8, _, _) => kernel.run::<1>(|&[b]| b as f64),
+        (16, Float, Little) => kernel.run::<2>(|c| f16_to_f32(u16::from_le_bytes(*c)) as f64),
+        (16, Float, Big) => kernel.run::<2>(|c| f16_to_f32(u16::from_be_bytes(*c)) as f64),
+        (16, SignedInt, Little) => kernel.run::<2>(|c| i16::from_le_bytes(*c) as f64),
+        (16, SignedInt, Big) => kernel.run::<2>(|c| i16::from_be_bytes(*c) as f64),
+        (16, UnsignedInt, Little) => kernel.run::<2>(|c| u16::from_le_bytes(*c) as f64),
+        (16, UnsignedInt, Big) => kernel.run::<2>(|c| u16::from_be_bytes(*c) as f64),
+        _ => with_wide64(bits as usize / 8, format, order, kernel),
     }
 }
 
@@ -371,7 +475,7 @@ pub(super) fn display_wide(
 
 /// Convert a run of contiguous native samples to `f32` file units. `src`
 /// holds `out.len()` samples of `bits` bits; the depth and format were
-/// checked by `require_f32_samples`.
+/// checked by `require_file_samples`. A half float is exact in `f32`.
 ///
 /// One loop per depth, sign and byte order, each a plain map from a fixed-size
 /// chunk, so the conversion vectorizes rather than branching per sample.
@@ -388,16 +492,36 @@ pub(super) fn contiguous_to_f32(
             *o = f(*c);
         }
     }
-    let signed = format == SampleFormat::SignedInt;
-    match (bits, signed, order) {
-        (8, true, _) => run::<1>(src, out, |[b]| b as i8 as f32),
-        (8, false, _) => run::<1>(src, out, |[b]| b as f32),
-        (16, true, ByteOrder::Little) => run::<2>(src, out, |c| i16::from_le_bytes(c) as f32),
-        (16, true, ByteOrder::Big) => run::<2>(src, out, |c| i16::from_be_bytes(c) as f32),
-        (16, false, ByteOrder::Little) => run::<2>(src, out, |c| u16::from_le_bytes(c) as f32),
-        (16, false, ByteOrder::Big) => run::<2>(src, out, |c| u16::from_be_bytes(c) as f32),
+    use SampleFormat::{Float, SignedInt};
+    match (bits, format, order) {
+        (8, SignedInt, _) => run::<1>(src, out, |[b]| b as i8 as f32),
+        (8, _, _) => run::<1>(src, out, |[b]| b as f32),
+        (16, SignedInt, ByteOrder::Little) => run::<2>(src, out, |c| i16::from_le_bytes(c) as f32),
+        (16, SignedInt, ByteOrder::Big) => run::<2>(src, out, |c| i16::from_be_bytes(c) as f32),
+        (16, Float, _) => halves_to_f32(src, order, out),
+        (16, _, ByteOrder::Little) => run::<2>(src, out, |c| u16::from_le_bytes(c) as f32),
+        (16, _, ByteOrder::Big) => run::<2>(src, out, |c| u16::from_be_bytes(c) as f32),
         (64, _, _) => run::<8>(src, out, |c| sample_f32_64(&c, order, format)),
         _ => run::<4>(src, out, |c| sample_f32(&c, order, format)),
+    }
+}
+
+/// [`contiguous_to_f32`] of half floats. Kept out of line so the loops the
+/// other depths run are inlined as they were before half floats were read.
+#[inline(never)]
+fn halves_to_f32(src: &[u8], order: ByteOrder, out: &mut [f32]) {
+    let halves = src.as_chunks::<2>().0;
+    match order {
+        ByteOrder::Little => {
+            for (o, c) in out.iter_mut().zip(halves) {
+                *o = f16_to_f32(u16::from_le_bytes(*c));
+            }
+        }
+        ByteOrder::Big => {
+            for (o, c) in out.iter_mut().zip(halves) {
+                *o = f16_to_f32(u16::from_be_bytes(*c));
+            }
+        }
     }
 }
 
@@ -411,22 +535,99 @@ pub(super) fn file_f32(
     order: ByteOrder,
     dst: &mut [f32],
 ) {
-    let sb = bits as usize / 8;
-    let n = dst.len();
     if stride == 1 {
         // Contiguous: every single-sample frame, and every planar plane.
+        let sb = bits as usize / 8;
+        let n = dst.len();
         contiguous_to_f32(&src[base * sb..(base + n) * sb], bits, format, order, dst);
     } else {
-        // A strided gather out of chunky multi-sample data.
-        for (i, o) in dst.iter_mut().enumerate() {
-            let off = (base + i * stride) * sb;
-            contiguous_to_f32(
-                &src[off..off + sb],
-                bits,
-                format,
-                order,
-                std::slice::from_mut(o),
-            );
+        // A strided gather out of chunky multi-sample data, its reader
+        // chosen once for the run.
+        with_sample(
+            bits,
+            format,
+            order,
+            Gather {
+                src,
+                base,
+                stride,
+                dst,
+            },
+        );
+    }
+}
+
+/// [`FileF64`](crate::units::FileF64) units: plane `base` of `stride`
+/// samples per pixel, as `f64`, through one reader chosen per piece
+/// ([`with_sample64`]) and a loop over the run, contiguous or strided.
+pub(super) fn file_f64(
+    src: &[u8],
+    base: usize,
+    stride: usize,
+    bits: u16,
+    format: SampleFormat,
+    order: ByteOrder,
+    dst: &mut [f64],
+) {
+    with_sample64(
+        bits,
+        format,
+        order,
+        Gather {
+            src,
+            base,
+            stride,
+            dst,
+        },
+    )
+}
+
+/// The samples of plane `base` of `stride` samples per pixel, from `src`
+/// into `dst` through the reader [`with_sample`] or [`with_sample64`] chose.
+/// [`File`](crate::units::File) comes here only for a strided gather (its
+/// contiguous runs take [`contiguous_to_f32`]); `FileF64` for both. The
+/// strided loop steps over fixed-size chunks of a slice bounded once,
+/// rather than indexing `src` per sample: that leaves no bounds check in the
+/// loop for the optimiser to keep or drop as inlining elsewhere happens to go
+/// (see [`gather_u8`]).
+struct Gather<'s, 'd, V> {
+    src: &'s [u8],
+    base: usize,
+    stride: usize,
+    dst: &'d mut [V],
+}
+
+impl<V> WideKernel<V> for Gather<'_, '_, V> {
+    type Out = ();
+    #[inline(always)]
+    fn run<const N: usize>(self, read: impl Fn(&[u8; N]) -> V + Copy) {
+        let Gather {
+            src,
+            base,
+            stride,
+            dst,
+        } = self;
+        let n = dst.len();
+        if n == 0 {
+            return;
+        }
+        if stride == 1 {
+            // Contiguous: a plain map over the chunks, which vectorizes where
+            // a step of one through `step_by` need not.
+            for (o, c) in dst
+                .iter_mut()
+                .zip(src[base * N..(base + n) * N].as_chunks::<N>().0)
+            {
+                *o = read(c);
+            }
+            return;
+        }
+        let run = &src[base * N..(base + (n - 1) * stride + 1) * N];
+        for (o, c) in dst
+            .iter_mut()
+            .zip(run.as_chunks::<N>().0.iter().step_by(stride))
+        {
+            *o = read(c);
         }
     }
 }

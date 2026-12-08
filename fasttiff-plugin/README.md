@@ -132,7 +132,8 @@ with nothing written.
 
 `read_plane_f32` gives the file's own values, untouched — that is the one to
 process with. `read_plane_u16` gives what the viewer displays: 8-bit widened,
-signed offset into unsigned, float rescaled through the contrast window.
+signed offset into unsigned, and an `F32` plane (32- or 64-bit, and half
+floats) rescaled through the contrast window.
 
 A plugin that keeps samples as they are rather than computing with them — a
 crop, a subset of the slices, a split into channels — reads the plane in the
@@ -151,7 +152,8 @@ width, where reading float and narrowing back moves it three times. Signed
 them. FastTIFF reports a stack as one of four types: 4- and 8-bit unsigned as
 `U8` (4-bit palette indices one to a byte), signed 8-bit as `I16`, which holds
 every such value, 16-bit integers as `U16` or `I16`, and 32- and 64-bit
-samples, integer or float, as `F32`.
+samples, integer or float, as `F32`. 16-bit (half) floats are `F32` too, which
+holds every one exactly.
 
 Plane coordinates are **file** coordinates. `info.channels` is what the file
 has, not what the viewer is compositing — the renderer only has six texture

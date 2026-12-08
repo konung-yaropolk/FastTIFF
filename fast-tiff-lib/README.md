@@ -430,8 +430,10 @@ What each of the units gives:
 
 | units | sample | each element |
 |---|---|---|
-| `Display { range }` | `u16` | the display scale: 8-bit widened (`v -> (v << 8) \| v`), signed integers offset into ImageJ's unsigned space, 32- and 64-bit (integer or float) rescaled linearly from `range`, or from the plane's own min/max when `None`. `DisplayMap::of(frame, range)` names that mapping, with exact `to_display` / `to_file` conversions, and the read reports the maps it applied. 4-bit palette indices have no display scale and are refused. |
-| `File` | `f32` | the file's own value, for every depth: an 8-bit 200 is 200.0, a signed 16-bit -1 is -1.0, 4-bit indices are 0.0..=15.0, 64-bit is narrowed to `f32`. For measuring pixels, and for window/level done elsewhere (on the GPU, say). 16-bit floats are refused. |
+| `Display { range }` | `u16` | the display scale: 8-bit widened (`v -> (v << 8) \| v`), signed integers offset into ImageJ's unsigned space, 32- and 64-bit (integer or float) rescaled linearly from `range`, or from the plane's own min/max when `None`. `DisplayMap::of(frame, range)` names that mapping, with exact `to_display` / `to_file` conversions, and the read reports the maps it applied. 4-bit palette indices have no display scale and are refused. A 16-bit (half) float frame comes back as its stored bits, as unsigned 16-bit would, under `DisplayMap::Identity`, which then maps the bits and not the values: read those as `File` or `FileF64`. |
+| `File` | `f32` | the file's own value, for every depth: an 8-bit 200 is 200.0, a signed 16-bit -1 is -1.0, 4-bit indices are 0.0..=15.0, a 16-bit (half) float its exact value; integers past 2^24 and 64-bit values round to the nearest `f32`. For window/level done elsewhere (on the GPU, say), and for measuring where `f32` holds the values. |
+| `FileF64` | `f64` | the file's own value as `File` gives it, but exact for every depth but 64-bit integers past 2^53: a 32-bit integer or a double is its value to the bit. |
+| `Native::<T>::new()` | `T` | the samples in their own type, exact, host byte order: `Native::<i32>::new()` reads a signed 32-bit frame as `i32`. `T` must be the frame's own type (`frame.info().sample_type()`), or the read is `InvalidInput`; a run already in host order and aligned for `T` is borrowed from the file. 4-bit indices come as `u8`, one per byte. |
 | `Stored(order)` | `u8` | the plane's samples as the file stores them, decompressed with the predictor undone, each sample's bytes in `order` — read as `&[i16]`, `&[u32]`, ... through bytemuck with `ByteOrder::host()`. 4-bit indices one per byte. |
 | `CmykRgb8`, `CmykRgb16` | `u8`, `u16` | a CMYK frame (`frame.info().is_cmyk()`; anything else is an error, never a silent misread) converted to **three** planes, red, green and blue, whatever its sample count. 8-bit inks only for `CmykRgb8`; `CmykRgb16` widens 8-bit inks as `Display` does. |
 
@@ -454,7 +456,8 @@ but cost real time on Windows).
 // Every frame's plane 0 at once, in parallel across frames, into buffers of
 // its own: for consumers that need the whole stack resident in RAM rather than
 // scrubbing it lazily (see "Design & prior art"). Any units; a Stored preload
-// is for 4- and 8-bit stacks, the half-memory raw-byte loader. Like every
+// is for 4- and 8-bit stacks, the half-memory raw-byte loader, and a wider
+// stack's exact samples are Native::<T> of its sample_type(). Like every
 // preload it gives plane 0, so of an 8-bit RGB stack the red plane: the frame
 // interleaved as stored is Frame::stored_frame's. If several frames fail, the
 // error is one of theirs, not necessarily the first frame's.
@@ -508,8 +511,10 @@ writer.finish()?; // writes the IFD chain; the file isn't valid without it
 
 ### What it writes
 
-- **Samples:** `SampleType::{U8, I8, U16, I16, U32, I32, F32, U64, I64, F64}` —
-  TIFF unsigned/signed/float at 8/16/32/64 bits.
+- **Samples:** `SampleType::{U8, I8, U16, I16, F16, U32, I32, F32, U64, I64, F64}` —
+  TIFF unsigned/signed integers at 8/16/32/64 bits, IEEE floats at 16/32/64
+  (`F16` is written from its bits: hand it two bytes a sample). The same enum
+  names a frame's samples when reading: `FrameInfo::sample_type()`.
 - **Layout:** grayscale planes (`samples_per_pixel(1)`, default), RGB
   (`samples_per_pixel(3)`, tagged photometric=RGB), or CMYK
   (`samples_per_pixel(4).cmyk(true)`, tagged photometric=Separated with
@@ -524,8 +529,8 @@ writer.finish()?; // writes the IFD chain; the file isn't valid without it
 - **Compression:** `None` (default), `Lzw`, `PackBits`, `Deflate`, `Zstd`
   (tag 50000) — plus optional `predictor(true)`, which usually shrinks
   LZW/Deflate/ZSTD output on continuous-tone data: integers get TIFF
-  Predictor 2 (any width, 8–64-bit), `F32`/`F64` get Predictor 3 (the TechNote 3
-  floating-point predictor libtiff uses). `compression_level(n)` sets the
+  Predictor 2 (any width, 8–64-bit), `F16`/`F32`/`F64` get Predictor 3 (the
+  TechNote 3 floating-point predictor libtiff uses). `compression_level(n)` sets the
   effort for the codecs that have one (Deflate 0–9, ZSTD 1–22); when left unset
   the lib applies its own defaults — `DEFAULT_DEFLATE_LEVEL` (6) and
   `DEFAULT_ZSTD_LEVEL` (3) — so a codec choice alone always compresses sensibly.
@@ -544,7 +549,9 @@ writer.finish()?; // writes the IFD chain; the file isn't valid without it
   plus `extra(key, value)` —
   then pick the dialect with `metadata_format(MetadataFormat::ImageJ | Ome)`
   (ImageJ by default). The same input serializes to either an ImageJ
-  `key=value` block or an OME-XML document. Or `description(text)` for a fully
+  `key=value` block or an OME-XML document, but not for `F16` samples: OME-XML
+  has no half-float type (its `float` is 32 bits), so `Ome` metadata of them is
+  `InvalidInput`, as tifffile refuses it too. Or `description(text)` for a fully
   verbatim `ImageDescription`. Either way the reader hands the whole tag 270
   text back via `TiffStack::description`, with the parsed view in `meta`.
 

@@ -2,7 +2,8 @@
 //! counterpart of `decode`. The API shape follows TinyTIFF's proven stack-writer
 //! model (open with a fixed frame layout, append frames one at a time, finish),
 //! the format coverage follows libtiff (None/LZW/PackBits/Deflate compression,
-//! horizontal predictor, unsigned/signed/float samples at 8/16/32 bits, chunky
+//! horizontal predictor, unsigned/signed integers at 8/16/32/64 bits and IEEE
+//! floats at 16/32/64, chunky
 //! or planar RGB, multi-strip), and the Rust idioms follow the `tiff` crate (a writer
 //! generic over `Write + Seek`, so files and in-memory `Cursor`s both work).
 //!
@@ -62,14 +63,25 @@ const TAG_IJ_METADATA: u16 = 50839;
 /// instead (see `finish`).
 const MAX_CLASSIC_TIFF: u64 = u32::MAX as u64;
 
-/// The pixel sample layout of every frame in the stack, mapping onto TIFF's
-/// (BitsPerSample, SampleFormat) tag pair.
+/// The type of one sample, mapping onto TIFF's (BitsPerSample, SampleFormat)
+/// tag pair: what a [`TiffWriter`] writes every frame as, and what
+/// [`FrameInfo::sample_type`](crate::FrameInfo::sample_type) says a frame of a
+/// file stores.
+///
+/// [`F16`](Self::F16) is an IEEE 754 half float. Rust has no type for one, so
+/// it is written from its bits ([`TiffWriter::write_frame_bytes`]) and read
+/// as `f32` ([`File`](crate::units::File)) or `f64`
+/// ([`FileF64`](crate::units::FileF64)), both of which hold every half
+/// exactly, or as its stored bits ([`Stored`](crate::units::Stored)). OME-XML
+/// has no half float, so the writer refuses OME metadata for one
+/// ([`WriterOptions::metadata_format`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SampleType {
     U8,
     I8,
     U16,
     I16,
+    F16,
     U32,
     I32,
     F32,
@@ -83,7 +95,7 @@ impl SampleType {
     pub fn bits(self) -> u16 {
         match self {
             SampleType::U8 | SampleType::I8 => 8,
-            SampleType::U16 | SampleType::I16 => 16,
+            SampleType::U16 | SampleType::I16 | SampleType::F16 => 16,
             SampleType::U32 | SampleType::I32 | SampleType::F32 => 32,
             SampleType::U64 | SampleType::I64 | SampleType::F64 => 64,
         }
@@ -99,25 +111,37 @@ impl SampleType {
         match self {
             SampleType::U8 | SampleType::U16 | SampleType::U32 | SampleType::U64 => 1,
             SampleType::I8 | SampleType::I16 | SampleType::I32 | SampleType::I64 => 2,
-            SampleType::F32 | SampleType::F64 => 3,
+            SampleType::F16 | SampleType::F32 | SampleType::F64 => 3,
         }
+    }
+
+    /// Whether this is an IEEE float, which takes the floating-point
+    /// predictor (3) rather than horizontal differencing (2).
+    fn is_float(self) -> bool {
+        self.format_code() == 3
     }
 
     /// The OME `Pixels/@Type` name for this sample type (`uint16`, `float`, …) —
     /// for the OME-XML writer. 64-bit integers have no OME name, so they fall
     /// back to `double` (the widest OME numeric type), matching how this crate
-    /// already treats 64-bit data as `f32`/`f64` for display.
-    fn ome_pixel_type(self) -> &'static str {
-        match self {
+    /// already treats 64-bit data as `f32`/`f64` for display; `double` is of
+    /// their size. A half float has no name of its size: OME's `float` is 32
+    /// bits, and XML calling 16-bit planes that is a file at odds with its own
+    /// tags, which a reader sizing planes from the XML misreads. So it has
+    /// none, and the writer refuses OME metadata for it ([`TiffWriter::new`]
+    /// and [`TiffWriter::set_metadata`]), as tifffile does.
+    fn ome_pixel_type(self) -> Option<&'static str> {
+        Some(match self {
             SampleType::U8 => "uint8",
             SampleType::I8 => "int8",
             SampleType::U16 => "uint16",
             SampleType::I16 => "int16",
             SampleType::U32 => "uint32",
             SampleType::I32 => "int32",
+            SampleType::F16 => return None,
             SampleType::F32 => "float",
             SampleType::U64 | SampleType::I64 | SampleType::F64 => "double",
-        }
+        })
     }
 }
 
@@ -246,8 +270,10 @@ impl WriterOptions {
 
     /// Predictor pass before compression — usually shrinks LZW/Deflate output
     /// on continuous-tone data. Integer samples get TIFF Predictor 2
-    /// (horizontal differencing, 8/16/32-bit); `F32` gets Predictor 3 (the
-    /// TechNote 3 floating-point predictor, as libtiff writes for float data).
+    /// (horizontal differencing, every width); floats (`F16`, `F32`, `F64`)
+    /// get Predictor 3 (the TechNote 3 floating-point predictor, as libtiff
+    /// and tifffile write for float data — tifffile refuses Predictor 2 on
+    /// floats).
     pub fn predictor(mut self, on: bool) -> Self {
         self.predictor = on;
         self
@@ -281,7 +307,8 @@ impl WriterOptions {
     }
 
     /// The dialect [`metadata`](Self::metadata) is serialized in — `ImageJ`
-    /// (default) or `Ome`. Has no effect without `metadata(..)`.
+    /// (default) or `Ome`. Has no effect without `metadata(..)`. `Ome` of
+    /// [`SampleType::F16`] samples is refused: OME-XML has no half float.
     pub fn metadata_format(mut self, format: MetadataFormat) -> Self {
         self.metadata_format = format;
         self
@@ -397,6 +424,25 @@ fn pixel_size_of(meta: Option<&StackMetaWrite>) -> Option<(f64, f64)> {
         .filter(|(w, h)| w.is_finite() && *w > 0.0 && h.is_finite() && *h > 0.0)
 }
 
+/// What [`WriterOptions::metadata`] and [`TiffWriter::set_metadata`] are both
+/// checked for: text the dialect can carry, and, in OME-XML, a pixel type it
+/// has a name for (it has none for a half float).
+fn check_metadata(
+    meta: &StackMetaWrite,
+    format: MetadataFormat,
+    sample_type: SampleType,
+) -> Result<()> {
+    meta.validate_text(format == MetadataFormat::ImageJ)?;
+    if format == MetadataFormat::Ome && sample_type.ome_pixel_type().is_none() {
+        bail!(
+            InvalidInput,
+            "OME-XML has no {sample_type:?} pixel type (its `float` is 32 bits): write \
+             these samples with ImageJ metadata or none, or as F32"
+        );
+    }
+    Ok(())
+}
+
 impl TiffWriter<BufWriter<File>> {
     /// Create `path` (truncating any existing file) and write a stack to it
     /// through a buffered writer.
@@ -472,10 +518,10 @@ impl<W: Write + Seek> TiffWriter<W> {
         }
         // Predictor 2 for integers (any width), Predictor 3 for floats —
         // matching what libtiff chooses for the same data.
-        let predictor_tag: u16 = match (predictor, sample_type) {
+        let predictor_tag: u16 = match (predictor, sample_type.is_float()) {
             (false, _) => 1,
-            (true, SampleType::F32 | SampleType::F64) => 3,
-            (true, _) => 2,
+            (true, true) => 3,
+            (true, false) => 2,
         };
         if metadata.is_some() && description.is_some() {
             bail!(
@@ -493,7 +539,7 @@ impl<W: Write + Seek> TiffWriter<W> {
             );
         }
         if let Some(meta) = &metadata {
-            meta.validate_text(metadata_format == MetadataFormat::ImageJ)?;
+            check_metadata(meta, metadata_format, sample_type)?;
         }
         let pixel_size = pixel_size_of(metadata.as_ref());
 
@@ -588,7 +634,7 @@ impl<W: Write + Seek> TiffWriter<W> {
     /// verbatim [`WriterOptions::description`] too, the two writing the same
     /// tag.
     pub fn set_metadata(&mut self, meta: StackMetaWrite) -> Result<()> {
-        meta.validate_text(self.metadata_format == MetadataFormat::ImageJ)?;
+        check_metadata(&meta, self.metadata_format, self.sample_type)?;
         self.pixel_size = pixel_size_of(Some(&meta));
         self.metadata = Some(meta);
         self.description = None;
@@ -814,7 +860,9 @@ impl<W: Write + Seek> TiffWriter<W> {
                     width: self.width,
                     height: self.height,
                     samples_per_pixel: self.spp,
-                    ome_pixel_type: self.sample_type.ome_pixel_type(),
+                    // None only for a half float, whose OME metadata `new`
+                    // and `set_metadata` refuse; no other dialect reads it.
+                    ome_pixel_type: self.sample_type.ome_pixel_type().unwrap_or_default(),
                 };
                 Some(metadata::serialize_description(
                     self.metadata_format,
@@ -1335,7 +1383,8 @@ fn apply_predictor(data: &mut [u8], row_bytes: usize, stride: usize, sample_byte
 /// `sample_bytes` byte-significance planes (MSB plane
 /// first, as the spec requires regardless of file byte order), then difference
 /// the plane bytes horizontally with stride = samples per pixel, mirroring
-/// libtiff's `fpDiff`. Handles f32 (`sample_bytes == 4`) and f64 (`== 8`).
+/// libtiff's `fpDiff`. Handles f16 (`sample_bytes == 2`), f32 (`== 4`) and
+/// f64 (`== 8`).
 fn apply_float_predictor(data: &mut [u8], row_bytes: usize, stride: usize, sample_bytes: usize) {
     let wc = row_bytes / sample_bytes; // float values per row
     let mut scratch = vec![0u8; row_bytes];

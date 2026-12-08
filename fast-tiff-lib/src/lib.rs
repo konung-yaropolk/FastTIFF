@@ -24,7 +24,8 @@
 //!     // is that, decoded into `shown` otherwise.
 //!     let (pixels, maps) = frame.read(Display { range: None }, 0, &mut shown, &mut scratch)?;
 //!     println!("frame {i}: {} pixels, shown as {:?}", pixels.len(), maps.plane(0));
-//!     // In the file's own units, for measuring.
+//!     // In the file's own units, as f32; `units::FileF64` and
+//!     // `units::Native` are the exact reads, for measuring wide data.
 //!     let (samples, ()) = frame.read(File, 0, &mut values, &mut scratch)?;
 //!     println!("first value {}", samples[0]);
 //! }

@@ -14,7 +14,8 @@ use crate::common::reads;
 use fast_tiff_lib::units::{Display, File};
 use fast_tiff_lib::Frame;
 use fast_tiff_lib::{
-    Compression, DisplayMap, FrameInfo, SampleType, TiffStack, TiffWriter, WriterOptions,
+    Compression, DisplayMap, FrameInfo, SampleFormat, SampleType, TiffStack, TiffWriter,
+    WriterOptions,
 };
 use std::path::Path;
 
@@ -27,6 +28,12 @@ fn check_stack(stack: &TiffStack, what: &str) {
     let (data, order) = (&stack.data[..], stack.byte_order);
     for (i, f) in stack.frames.iter().enumerate() {
         if !matches!(f.bits_per_sample, 8 | 16 | 32 | 64) {
+            continue;
+        }
+        // A half float's Display read is its stored bits, as an unsigned
+        // 16-bit frame's would be, while File reads its value: no map joins
+        // the two, and none is claimed (see `units::Display`).
+        if f.bits_per_sample == 16 && f.sample_format == SampleFormat::Float {
             continue;
         }
         let what = format!(
@@ -159,6 +166,7 @@ fn samples(ty: SampleType, n: usize) -> Vec<u8> {
             .for_each(|v| out.extend((v as i64).to_le_bytes())),
         SampleType::F32 => floats.for_each(|v| out.extend((v as f32).to_le_bytes())),
         SampleType::F64 => floats.for_each(|v| out.extend(v.to_le_bytes())),
+        SampleType::F16 => unreachable!("a half float has no display map: see check_stack"),
     }
     out
 }

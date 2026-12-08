@@ -76,10 +76,13 @@ pub trait HostContext {
     /// `image().plane_len()` long.
     ///
     /// 8-bit data is widened (`v << 8 | v`, matching how the viewer treats it),
-    /// signed data is offset into unsigned, and 32- or 64-bit data — float or
-    /// integer — is rescaled through the channel's contrast window
-    /// ([`ChannelView`](crate::ChannelView), in the file's units). A plugin
-    /// that needs the untouched values should use
+    /// signed data is offset into unsigned, and the data of an
+    /// [`F32`](crate::PixelType::F32) plane — 32- or 64-bit, float or integer,
+    /// and 16-bit floats — is rescaled through the channel's contrast window
+    /// ([`ChannelView`](crate::ChannelView)) onto `0..=65535`, the window's low
+    /// end to 0 and its high end to 65535, clamped outside it: the plane as it
+    /// is drawn. A channel with no window is rescaled through its plane's own
+    /// range. A plugin that needs the untouched values should use
     /// [`read_plane_f32_into`](Self::read_plane_f32_into).
     ///
     /// `Ok` means every sample of `out` was written. A slice of the wrong

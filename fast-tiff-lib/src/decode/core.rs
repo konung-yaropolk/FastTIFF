@@ -11,7 +11,8 @@
 //!    its predictor undone and the swap or flip applied while it is still in
 //!    cache. A planar plane decodes only its own strips.
 //! 3. **Convert per piece.** Anything that changes representation — 8-bit
-//!    widening, integers to `f32`, chunky gathers, wide samples to `u16`
+//!    widening, integers and half floats to `f32` or `f64`, chunky gathers,
+//!    wide samples to `u16`
 //!    with a range, 4-bit unpacking, CMYK. Each strip or tile is decompressed
 //!    into a piece-sized buffer (or read in place, uncompressed) and converted
 //!    into the destination rows straight away, while it is still in L2.
@@ -32,6 +33,7 @@ use super::pieces::{
 use super::should_parallelize;
 use super::tiles::for_tiles;
 use crate::display::DisplayMap;
+use crate::encode::SampleType;
 use crate::error::{bail, ErrorKind, OptionContext, Result};
 use crate::frame::{cast_run, DisplayMaps, FrameBytes};
 use crate::ifd::ByteOrder;
@@ -400,14 +402,39 @@ pub(crate) fn display_plane_len(info: &FrameInfo) -> Result<usize> {
     info.pixel_count()
 }
 
-/// Elements a [`File`](crate::units::File) plane holds, once the depth is one
-/// it reads.
-pub(crate) fn file_plane_len(info: &FrameInfo) -> Result<usize> {
+/// Elements a [`File`](crate::units::File) or
+/// [`FileF64`](crate::units::FileF64) plane holds, once the depth is one it
+/// reads; `method` names the read in the refusal.
+pub(crate) fn file_plane_len(info: &FrameInfo, method: &str) -> Result<usize> {
     if info.bits_per_sample == 4 {
         return guard_4bit(info).map(|(_, n)| n);
     }
-    require_f32_samples(info, "a File read")?;
+    require_file_samples(info, method)?;
     info.pixel_count()
+}
+
+/// Elements a [`Native`](crate::units::Native) plane of `want` holds: the
+/// frame's samples must be of that type ([`FrameInfo::sample_type`]), which
+/// is [`ErrorKind::InvalidInput`] otherwise — a read of the wrong type, not a
+/// file this library cannot read.
+pub(crate) fn native_plane_len(info: &FrameInfo, want: SampleType) -> Result<usize> {
+    require_native(info, want)?;
+    if info.bits_per_sample == 4 {
+        return guard_4bit(info).map(|(_, n)| n);
+    }
+    info.pixel_count()
+}
+
+/// That `info`'s samples are `want`s.
+pub(crate) fn require_native(info: &FrameInfo, want: SampleType) -> Result<()> {
+    let have = info.sample_type()?;
+    if have != want {
+        bail!(
+            InvalidInput,
+            "a Native read of {want:?} cannot read this frame, whose samples are {have:?}"
+        );
+    }
+    Ok(())
 }
 
 /// Elements a CMYK conversion's plane holds, once the frame is CMYK.
@@ -671,14 +698,15 @@ fn assemble_into(
     }
 }
 
-/// Guard the f32 readers' precondition: a depth and format they convert. The
-/// bit depth comes from an untrusted file and these are public entry points, so
-/// anything else must be an error, never a panic or a misread. 16-bit floats
-/// are refused rather than read as integers, which is what the display readers
-/// do with them.
-pub(crate) fn require_f32_samples(frame: &FrameInfo, method: &str) -> Result<()> {
+/// Guard the file-unit readers' precondition: a depth and format they
+/// convert. The bit depth comes from an untrusted file and these are public
+/// entry points, so anything else must be an error, never a panic or a
+/// misread. A 16-bit float is an IEEE half, converted exactly; an 8-bit float
+/// has no one meaning (several minifloats go by the name) and is refused
+/// rather than guessed at.
+pub(crate) fn require_file_samples(frame: &FrameInfo, method: &str) -> Result<()> {
     match (frame.bits_per_sample, frame.sample_format) {
-        (8 | 16, SampleFormat::Float) => bail!(
+        (8, SampleFormat::Float) => bail!(
             Unsupported,
             "{method} takes no {}-bit floating-point samples",
             frame.bits_per_sample
@@ -701,7 +729,7 @@ pub(crate) fn file(
         // plane only (multi-sample 4-bit is refused there).
         return four_bit(src, outs, scratch, |i| i as f32);
     }
-    require_f32_samples(info, "a File read")?;
+    require_file_samples(info, "a File read")?;
     let sb = bytes_for_bits(info.bits_per_sample)?;
     let grid = guard(info, sb)?;
     let lay = Layout::of(info, sb)?;
@@ -717,6 +745,60 @@ pub(crate) fn file(
         for (i, part) in parts.iter_mut().enumerate() {
             let (base, stride) = lay.locate(first + i);
             convert::file_f32(
+                native,
+                base,
+                stride,
+                bits,
+                format,
+                order,
+                &mut part[at..at + n],
+            );
+        }
+    };
+    convert_planes(
+        &src,
+        &lay,
+        grid.as_ref(),
+        first,
+        outs,
+        1,
+        true,
+        true,
+        &pool,
+        &conv,
+    )
+}
+
+/// [`FileF64`](crate::units::FileF64) planes `first..`: [`file`](fn@file) in
+/// `f64`, the same routes. A plane of doubles is the stored plane up to a
+/// byte swap, so it decodes straight into its destination; anything else
+/// converts a piece at a time.
+pub(crate) fn file_f64(
+    src: Src<'_, '_>,
+    first: usize,
+    outs: &mut [&mut [f64]],
+    scratch: &mut DecodeScratch,
+) -> Result<()> {
+    let info = src.info;
+    if info.bits_per_sample == 4 {
+        return four_bit(src, outs, scratch, f64::from);
+    }
+    require_file_samples(info, "a FileF64 read")?;
+    let sb = bytes_for_bits(info.bits_per_sample)?;
+    let grid = guard(info, sb)?;
+    let lay = Layout::of(info, sb)?;
+    let pool = Pool::new(&mut scratch.pieces);
+    let order = src.order;
+    let (bits, format) = (info.bits_per_sample, info.sample_format);
+    if lay.per_px == 1 && bits == 64 && format == SampleFormat::Float {
+        let swap = |d: &mut [u8]| convert::swap_samples(d, 8);
+        let post: Post<'_> = (order != ByteOrder::host()).then_some(&swap);
+        return direct_planes(&src, &lay, grid.as_ref(), first, outs, &pool, post);
+    }
+    let conv = |native: &[u8], parts: &mut [&mut [f64]], first: usize, at: usize, n: usize| {
+        for (i, part) in parts.iter_mut().enumerate() {
+            let (base, stride) = lay.locate(first + i);
+            convert::file_f64(
                 native,
                 base,
                 stride,
@@ -1159,6 +1241,36 @@ pub(crate) fn borrow_file<'a>(src: Src<'a, '_>, plane: usize) -> Option<&'a [f32
         || info.sample_format != SampleFormat::Float
         || src.order != ByteOrder::host()
     {
+        return None;
+    }
+    borrow_run(&src, plane)
+}
+
+/// A [`FileF64`](crate::units::FileF64) plane borrowed: 64-bit float in the
+/// host's byte order.
+pub(crate) fn borrow_file_f64<'a>(src: Src<'a, '_>, plane: usize) -> Option<&'a [f64]> {
+    let info = src.info;
+    if info.bits_per_sample != 64
+        || info.sample_format != SampleFormat::Float
+        || src.order != ByteOrder::host()
+    {
+        return None;
+    }
+    borrow_run(&src, plane)
+}
+
+/// A [`Native`](crate::units::Native) plane of `want` borrowed: the frame's
+/// samples are `want`s, stored in the host's byte order (any order, for a
+/// byte), in a run aligned for `T`.
+pub(crate) fn borrow_native<'a, T: bytemuck::Pod>(
+    src: Src<'a, '_>,
+    want: SampleType,
+    plane: usize,
+) -> Option<&'a [T]> {
+    if src.info.sample_type().ok()? != want || src.info.bits_per_sample == 4 {
+        return None;
+    }
+    if want.bytes() > 1 && src.order != ByteOrder::host() {
         return None;
     }
     borrow_run(&src, plane)

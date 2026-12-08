@@ -434,14 +434,14 @@ pub(crate) fn undo_predictor_rows(
                 }
             }
         }
-        (3, 4) | (3, 8) => undo_float_predictor(data, row_bytes, stride, sample_bytes, file_order),
+        (3, 2 | 4 | 8) => undo_float_predictor(data, row_bytes, stride, sample_bytes, file_order),
         (2, other) => bail!(
             Unsupported,
             "predictor 2 undo not implemented for {other}-byte samples"
         ),
         (3, other) => bail!(
             Unsupported,
-            "floating-point predictor requires 32- or 64-bit samples, got {other}-byte"
+            "floating-point predictor requires 16-, 32- or 64-bit samples, got {other}-byte"
         ),
         (other, _) => bail!(Unsupported, "unsupported TIFF predictor: {other}"),
     }
@@ -454,8 +454,9 @@ pub(crate) fn undo_predictor_rows(
 /// `fpAcc`), then gather each float's bytes back from the row's `sample_bytes`
 /// byte-significance planes — the spec stores them MSB-plane-first
 /// regardless of the file's byte order — and store
-/// the value in `file_order` for the normal downstream reads. Handles both f32
-/// (`sample_bytes == 4`) and f64 (`sample_bytes == 8`).
+/// the value in `file_order` for the normal downstream reads. Handles f16
+/// (`sample_bytes == 2`, as libtiff and tifffile write it), f32 (`== 4`) and
+/// f64 (`== 8`).
 fn undo_float_predictor(
     data: &mut [u8],
     row_bytes: usize,

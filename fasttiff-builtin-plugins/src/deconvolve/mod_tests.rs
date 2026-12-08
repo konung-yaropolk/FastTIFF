@@ -547,7 +547,8 @@ fn psf_digest(got: &Result<Psf, PluginError>) -> u64 {
 
 /// Printed by `FASTTIFF_PRINT_DIGESTS=1 cargo test -p fasttiff-builtin-plugins
 /// --lib psf_reader_reads -- --nocapture`, from the reader before it decoded
-/// straight into the volume.
+/// straight into the volume. The `tff_f16_*` and `tff_f64_*` rows came at
+/// B1, from B1's tree: half floats were refused before.
 const PSF_DIGESTS: &[(&str, u64)] = &[
     ("tests/fixtures/ij_u16_spp1_p6_hyperstack.tif", 0x12fc2dc074be8617),
     ("tests/fixtures/pil_u16_spp1_p1_lzw.tif", 0xa3cdb1fdd1a002b8),
@@ -555,11 +556,16 @@ const PSF_DIGESTS: &[(&str, u64)] = &[
     ("tests/fixtures/pil_u8_spp1_p1_pb.tif", 0xffd1996e00c2ef42),
     ("tests/fixtures/pil_u8_spp3_p1_zip.tif", 0x552d874222a8d359),
     ("tests/fixtures/pil_u8_spp4_p1_cmyk-lzw.tif", 0xd83f0ed01ce2cb10),
+    ("tests/fixtures/tff_f16_spp1_p2_none-be.tif", 0x2ba6328498827493),
+    ("tests/fixtures/tff_f16_spp1_p2_none-le.tif", 0x2ba6328498827493),
+    ("tests/fixtures/tff_f16_spp1_p2_zip-pred3.tif", 0x2ba6328498827493),
     ("tests/fixtures/tff_f32_spp1_p1_tiled-zip-pred3.tif", 0x689792952411694b),
     ("tests/fixtures/tff_f32_spp1_p2_lzw-pred3.tif", 0xa655f9e237a77625),
     ("tests/fixtures/tff_f32_spp1_p2_none-le.tif", 0xa655f9e237a77625),
     ("tests/fixtures/tff_f32_spp1_p2_zip-pred3-be.tif", 0xa655f9e237a77625),
     ("tests/fixtures/tff_f32_spp1_p2_zip-pred3.tif", 0xa655f9e237a77625),
+    ("tests/fixtures/tff_f64_spp1_p2_none-le.tif", 0x4d885b99fafa5ff7),
+    ("tests/fixtures/tff_f64_spp1_p2_zip-pred3-be.tif", 0x4d885b99fafa5ff7),
     ("tests/fixtures/tff_i16_spp1_p2_lzw-pred2.tif", 0xaa2b276fac163801),
     ("tests/fixtures/tff_i16_spp1_p2_none-be.tif", 0xaa2b276fac163801),
     ("tests/fixtures/tff_i16_spp1_p2_none-le.tif", 0xaa2b276fac163801),

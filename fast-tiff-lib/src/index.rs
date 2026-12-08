@@ -5,6 +5,7 @@
 //! TIFF walker, not an ImageJ-specific format — it doesn't assume anything
 //! about how many IFDs there are or what writer produced them.
 
+use crate::encode::SampleType;
 use crate::error::{bail, err, Error, ErrorKind, OptionContext, Result};
 use crate::ifd::{self, ByteOrder, RawIfdEntry, TiffFlavor};
 use crate::metadata::{self, StackMeta};
@@ -763,6 +764,41 @@ impl FrameInfo {
             64 => Ok(8),
             other => bail!(Unsupported, "unsupported bits_per_sample: {other}"),
         }
+    }
+
+    /// The type of this frame's samples, from its BitsPerSample and
+    /// SampleFormat tags: the one [`Native`](crate::units::Native) reads them
+    /// as, and the one a [`TiffWriter`](crate::TiffWriter) writing them back
+    /// would take.
+    ///
+    /// 4-bit samples (palette indices) are [`SampleType::U8`], one to a byte,
+    /// as every read gives them. A 16-bit float is [`SampleType::F16`]. An
+    /// 8-bit float, which has no one meaning, and every other depth are
+    /// [`ErrorKind::Unsupported`].
+    pub fn sample_type(&self) -> Result<SampleType> {
+        use SampleFormat::{Float, SignedInt, UnsignedInt};
+        Ok(match (self.bits_per_sample, self.sample_format) {
+            (4, _) | (8, UnsignedInt) => SampleType::U8,
+            (8, SignedInt) => SampleType::I8,
+            (16, UnsignedInt) => SampleType::U16,
+            (16, SignedInt) => SampleType::I16,
+            (16, Float) => SampleType::F16,
+            (32, UnsignedInt) => SampleType::U32,
+            (32, SignedInt) => SampleType::I32,
+            (32, Float) => SampleType::F32,
+            (64, UnsignedInt) => SampleType::U64,
+            (64, SignedInt) => SampleType::I64,
+            (64, Float) => SampleType::F64,
+            (bits, format) => bail!(
+                Unsupported,
+                "no sample type is {bits}-bit {}",
+                match format {
+                    UnsignedInt => "unsigned",
+                    SignedInt => "signed",
+                    Float => "floating point",
+                }
+            ),
+        })
     }
 
     /// Pixels in this frame — `width * height` — with **checked** arithmetic.

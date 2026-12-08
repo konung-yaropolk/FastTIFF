@@ -669,7 +669,9 @@ fn the_c_readers_equal_what_they_gave_before() {
 
 /// Printed by `FASTTIFF_PRINT_DIGESTS=1 cargo test -p fast-tiff-lib
 /// --features capi --lib capi::oracle_tests -- --nocapture`, at 25c's tree,
-/// before the C readers moved.
+/// before the C readers moved. The `tff_f16_*` and `tff_f64_*` fixtures
+/// came at B1, with what B1's tree gave: the half floats were refused
+/// before.
 const DIGESTS: &[(&str, u64)] = &[
     ("fixtures/ij_u16_spp1_p6_hyperstack.tif", 0x6d42d7a990e1d737),
     ("fixtures/pil_u16_spp1_p1_lzw.tif", 0x675d1e852eb550ea),
@@ -677,6 +679,9 @@ const DIGESTS: &[(&str, u64)] = &[
     ("fixtures/pil_u8_spp1_p1_pb.tif", 0x74c21da736ef5382),
     ("fixtures/pil_u8_spp3_p1_zip.tif", 0x492cdadb9ab57042),
     ("fixtures/pil_u8_spp4_p1_cmyk-lzw.tif", 0x5f9c0fa544a44edd),
+    ("fixtures/tff_f16_spp1_p2_none-be.tif", 0xb3938faf82afaf6b),
+    ("fixtures/tff_f16_spp1_p2_none-le.tif", 0xb3938faf82afaf6b),
+    ("fixtures/tff_f16_spp1_p2_zip-pred3.tif", 0xb3938faf82afaf6b),
     (
         "fixtures/tff_f32_spp1_p1_tiled-zip-pred3.tif",
         0xeeaad186a4871ef0,
@@ -688,6 +693,11 @@ const DIGESTS: &[(&str, u64)] = &[
         0x6e77402d38f27c7c,
     ),
     ("fixtures/tff_f32_spp1_p2_zip-pred3.tif", 0x6e77402d38f27c7c),
+    ("fixtures/tff_f64_spp1_p2_none-le.tif", 0xf6c180242dacfd2b),
+    (
+        "fixtures/tff_f64_spp1_p2_zip-pred3-be.tif",
+        0xf6c180242dacfd2b,
+    ),
     ("fixtures/tff_i16_spp1_p2_lzw-pred2.tif", 0x9e3c2e06177cc649),
     ("fixtures/tff_i16_spp1_p2_none-be.tif", 0x9e3c2e06177cc649),
     ("fixtures/tff_i16_spp1_p2_none-le.tif", 0x9e3c2e06177cc649),

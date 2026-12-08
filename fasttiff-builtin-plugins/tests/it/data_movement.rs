@@ -485,7 +485,10 @@ fn check_file(reg: &mut Registry, name: &str, bytes: &[u8], found: &mut Found) -
 
 /// Printed by `FASTTIFF_PRINT_DIGESTS=1 cargo test -p
 /// fasttiff-builtin-plugins --test it data_movement -- --nocapture`, at
-/// 25g's tree (df3ab01), where these tools read `f32` and narrowed.
+/// 25g's tree (df3ab01), where these tools read `f32` and narrowed. The
+/// `tff_f16_*` and `tff_f64_*` rows came at B1, from B1's tree: half floats
+/// were refused before, and are `F32` stacks now, whose values the tools
+/// move unrounded.
 const DIGESTS: &[(&str, u64)] = &[
     ("fixtures/ij_u16_spp1_p6_hyperstack.tif", 0x6009dbf7bd224fa9),
     ("fixtures/pil_u16_spp1_p1_lzw.tif", 0x1cb02c84c8a6787a),
@@ -493,6 +496,9 @@ const DIGESTS: &[(&str, u64)] = &[
     ("fixtures/pil_u8_spp1_p1_pb.tif", 0x2263fe52ec7489a9),
     ("fixtures/pil_u8_spp3_p1_zip.tif", 0xe9efbee1f692dc85),
     ("fixtures/pil_u8_spp4_p1_cmyk-lzw.tif", 0x39cbbdf940d41052),
+    ("fixtures/tff_f16_spp1_p2_none-be.tif", 0x4300b8157b8c43b8),
+    ("fixtures/tff_f16_spp1_p2_none-le.tif", 0xbe1964acd5580363),
+    ("fixtures/tff_f16_spp1_p2_zip-pred3.tif", 0x3a666d119bc9d395),
     (
         "fixtures/tff_f32_spp1_p1_tiled-zip-pred3.tif",
         0xc1b7f5495363554b,
@@ -504,6 +510,11 @@ const DIGESTS: &[(&str, u64)] = &[
         0xf83f995db73e770d,
     ),
     ("fixtures/tff_f32_spp1_p2_zip-pred3.tif", 0xbe14850c4dacbeee),
+    ("fixtures/tff_f64_spp1_p2_none-le.tif", 0xd3e11934d46efad8),
+    (
+        "fixtures/tff_f64_spp1_p2_zip-pred3-be.tif",
+        0xaef3e6ee81f47067,
+    ),
     ("fixtures/tff_i16_spp1_p2_lzw-pred2.tif", 0x85a1b39a8be08ec3),
     ("fixtures/tff_i16_spp1_p2_none-be.tif", 0xf7f27b75fc414253),
     ("fixtures/tff_i16_spp1_p2_none-le.tif", 0x02eb03956c8cd440),

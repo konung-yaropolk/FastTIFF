@@ -186,8 +186,15 @@ fn a_channel_that_is_switched_off_is_not_composited() {
     let _ = std::fs::remove_file(&path);
 }
 
-/// A one-channel stack of `T` samples `0, 1, 2, …` (one per pixel) with
-/// `window` set on it, exported and read back: the grey of each pixel.
+/// The half floats [`export_ramp_of`] writes for `F16`, as their bits: 0.0,
+/// 1.0, then 2.0 to 4.0 in steps of 0.5, then 8.0.
+const HALVES: [u16; 8] = [
+    0x0000, 0x3c00, 0x4000, 0x4100, 0x4200, 0x4300, 0x4400, 0x4800,
+];
+
+/// A one-channel stack of `T` samples `0, 1, 2, …` (one per pixel; for `F16`,
+/// [`HALVES`]) with `window` set on it, exported and read back: the grey of
+/// each pixel.
 fn export_ramp_of(sample: SampleType, window: Window) -> Vec<u8> {
     let opts = WriterOptions::new(W, H, sample).metadata(StackMetaWrite::new(1, 1));
     let mut w = TiffWriter::new(Cursor::new(Vec::new()), opts).expect("writer");
@@ -197,6 +204,12 @@ fn export_ramp_of(sample: SampleType, window: Window) -> Vec<u8> {
         SampleType::I16 => w.write_frame_bytes(
             &(0..n as i16)
                 .flat_map(|v| (v - 4).to_le_bytes())
+                .collect::<Vec<_>>(),
+        ),
+        SampleType::F16 => w.write_frame_bytes(
+            &HALVES
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
                 .collect::<Vec<_>>(),
         ),
         _ => unreachable!(),
@@ -229,6 +242,25 @@ fn an_8_bit_window_is_applied_in_8_bit_units() {
 fn a_signed_16_bit_window_is_applied_in_signed_units() {
     let grey = export_ramp_of(SampleType::I16, Window::new(-4.0, 0.0));
     assert_eq!(grey, [0, 64, 128, 191, 255, 255, 255, 255]);
+}
+
+/// A half-float stack is `F32` to a plugin, so the export takes its planes
+/// from `read_plane_u16`, already windowed, and the window has to have been
+/// applied there: a window over 2.0..=4.0 puts 3.0 at mid-grey and 8.0 at
+/// white. Handed the stored bits instead, as the host once did, every window
+/// gave one picture, `[0, 60, 64, 65, 66, 67, 68, 72]`: the bits over the
+/// whole 16-bit scale.
+///
+/// The window is over the stored bits (`0x4000..=0x4400`), which is what the
+/// viewer holds a half-float channel's window over, and draws, until it shows
+/// such a channel as float (B7). Then the window is `2.0..=4.0` in the values,
+/// and the greys stay these: 2.0..4.0 is one binade, whose halves are evenly
+/// spaced in their values as in their bits.
+#[test]
+fn a_half_float_window_is_applied_as_the_channel_is_drawn() {
+    let window = Window::new(f32::from(HALVES[2]), f32::from(HALVES[6]));
+    let grey = export_ramp_of(SampleType::F16, window);
+    assert_eq!(grey, [0, 0, 0, 64, 128, 191, 255, 255]);
 }
 
 /// The format it offers is what the Save-as dialog will show.

@@ -1369,8 +1369,9 @@ pub unsafe extern "C" fn ftl_read_u16(
 /// Frame `index` as floats in the file's own units, every sample plane one
 /// after another ([`File`](crate::units::File)): any depth, integer or
 /// float, with no widening, offset or rescale (an 8-bit 200 is 200.0, a
-/// signed 16-bit -1 is -1.0); 16-bit floating point is `FTL_FORMAT`. `out`
-/// holds `len` values, at least [`ftl_sample_count`], and is aligned for them
+/// signed 16-bit -1 is -1.0, a half float its exact value); integers past
+/// 2^24 and 64-bit floats round to the nearest float. `out` holds `len`
+/// values, at least [`ftl_sample_count`], and is aligned for them
 /// (`FTL_INVALID_ARGUMENT` if not).
 ///
 /// # Safety

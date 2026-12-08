@@ -295,8 +295,8 @@ int ftl_sample_count(const FtlStack *s, size_t index, size_t *count);
  *               `range` is NULL (ftl_float_minmax gives one range for the whole frame).
  *               4-bit is FTL_INVALID_ARGUMENT: ftl_read_u8 and ftl_read_f32 read it.
  * ftl_read_f32: any depth as float in the file's own units (8-bit 200 is 200.0, signed 16-bit
- *               -1 is -1.0): no widening, offset or rescale. 16-bit floating point is FTL_FORMAT,
- *               having no reader here.
+ *               -1 is -1.0, a half float its exact value): no widening, offset or rescale.
+ *               Integers past 2^24 and 64-bit floats round to the nearest float.
  */
 int ftl_read_u8(const FtlStack *s, size_t index, uint8_t *out, size_t len);
 int ftl_read_u16(const FtlStack *s, size_t index, const float *range, uint16_t *out, size_t len);

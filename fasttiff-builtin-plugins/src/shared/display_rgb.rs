@@ -4,15 +4,17 @@
 //!
 //! The contrast window the view describes is in the channel's own sample units
 //! — the file's values, what `read_plane_f32` returns — so applying it is a
-//! matter of reading the plane in those units too. Both exporters do this for
+//! matter of reading the plane in those units too. The exporters do this for
 //! integer data: `read_plane_f32`, and the window over that.
 //!
-//! A 32- or 64-bit plane ([`PixelType::F32`], which the host reports for wide
-//! integers as well as floats) is read through `read_plane_u16` instead, which
-//! rescales it through the channel's window onto the 16-bit scale: the window
-//! is then already applied and the value is the display value, exactly as the
-//! renderer's own float path quantizes it. Which case applies is read from
-//! [`ImageInfo::pixel_type`].
+//! An [`F32`](PixelType::F32) plane, which the host reports for 32- and 64-bit
+//! integers and floats and for 16-bit floats, is read through `read_plane_u16`
+//! instead, which rescales it through the channel's window onto the 16-bit
+//! scale: the window is then already applied and the value is the display
+//! value, exactly as the renderer's own float path quantizes it. A half-float
+//! plane comes back the same way, through the window as the viewer draws the
+//! channel (over the samples' stored bits, until it shows half floats as
+//! floats). Which case applies is read from [`ImageInfo::pixel_type`].
 
 use fasttiff_plugin_api::{HostContext, HostContextExt, ImageInfo, PixelType, Plane, PluginError};
 
@@ -48,6 +50,9 @@ pub(crate) fn render_frame_rgb(
         return Err(PluginError::unsupported("this stack has no pixels"));
     }
     let view = host.view().clone();
+    // Already applied by the host's u16 read for F32 planes (wide samples and
+    // half floats); still to be applied here for the narrower integer ones.
+    // See the module docs.
     let windowed_on_read = info.pixel_type == PixelType::F32;
     let len = w
         .checked_mul(h)

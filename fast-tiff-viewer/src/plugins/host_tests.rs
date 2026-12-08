@@ -205,6 +205,101 @@ fn a_4_bit_palette_stack_is_u8_indices() {
     );
 }
 
+/// A half-float stack is reported as `F32`, which holds every half exactly,
+/// so a plane read in the stack's own type is its values, fractions and
+/// negatives intact. As `U16`, the catch-all arm's type, a tool keeping the
+/// type would round each value into 0..=65535, 0.25 to 0 and -1000 to 0.
+#[test]
+fn a_half_float_stack_is_f32_and_keeps_its_values() {
+    for name in [
+        "tff_f16_spp1_p2_none-le.tif",
+        "tff_f16_spp1_p2_none-be.tif",
+        "tff_f16_spp1_p2_zip-pred3.tif",
+    ] {
+        let doc = fixture("tests/fixtures", name);
+        let mut host = host_of(&doc);
+        let image = host.image();
+        assert_eq!(image.pixel_type, PixelType::F32, "{name}");
+        assert_eq!(image.slices * image.frames, 2, "{name}");
+        for p in [
+            Plane::new(0, 0, 0),
+            Plane::new(0, image.slices - 1, image.frames - 1),
+        ] {
+            let mut buf = NativeBuf::new();
+            let got = match host.read_plane_native_buf(p, &mut buf).expect("read") {
+                PlaneRef::F32(s) => s.to_vec(),
+                other => panic!("{name}: {other:?}"),
+            };
+            let mut values = Vec::new();
+            host.read_plane_f32(p, &mut values).unwrap();
+            let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+            assert_eq!(bits(&got), bits(&values), "{name} {p:?}");
+            assert!(
+                got.iter().any(|&v| v < 0.0) && got.iter().any(|&v| v.fract() != 0.0),
+                "{name} {p:?}: nothing a U16 lane would lose"
+            );
+        }
+    }
+}
+
+/// And as an `F32` plane its `u16` read is rescaled through the channel's
+/// window, as a 32-bit plane's is. The decoder takes no range for a 16-bit
+/// frame, so the host applies it, over the stored bits: the viewer holds a
+/// half-float channel's window over those, and draws them, until B7 shows
+/// the channel as float. Without a window the plane is rescaled through its
+/// own range, as a wide plane is. Before, the read was the bits themselves,
+/// whatever the window, and the PNG export drew them over the whole 16-bit
+/// scale.
+#[test]
+fn a_half_float_planes_u16_read_is_windowed_as_it_is_drawn() {
+    let doc = fixture("tests/fixtures", "tff_f16_spp1_p2_none-le.tif");
+    let p = Plane::new(0, 0, 0);
+    let mut owned = Vec::new();
+    let frame = doc.tiff.frame(0).unwrap();
+    let (bits, _) = frame
+        .read(
+            Display { range: None },
+            0,
+            &mut owned,
+            &mut DecodeScratch::new(),
+        )
+        .unwrap();
+    let bits = bits.to_vec();
+    let (min, max) = (*bits.iter().min().unwrap(), *bits.iter().max().unwrap());
+    let rescaled = |lo: f32, hi: f32| -> Vec<u16> {
+        bits.iter()
+            .map(|&b| {
+                let t = ((f32::from(b) - lo) / (hi - lo)).clamp(0.0, 1.0);
+                (t * 65535.0).round() as u16
+            })
+            .collect()
+    };
+    let read = |view: ViewParams| {
+        let mut host = StackHost::new(&doc, view);
+        assert_eq!(host.image().pixel_type, PixelType::F32);
+        let mut got = Vec::new();
+        host.read_plane_u16(p, &mut got).unwrap();
+        got
+    };
+
+    // The middle half of the data's range: some pixels below it, some above.
+    let quarter = (f32::from(max) - f32::from(min)) / 4.0;
+    let (lo, hi) = (f32::from(min) + quarter, f32::from(max) - quarter);
+    let mut view = describe_view(&doc, 0, false, VIEW);
+    view.channels[0].min = lo;
+    view.channels[0].max = hi;
+    let got = read(view);
+    assert_eq!(got, rescaled(lo, hi));
+    assert!(got.contains(&0) && got.contains(&u16::MAX));
+    assert!(got.iter().any(|&v| v != 0 && v != u16::MAX));
+    assert_ne!(got, bits, "the window was not applied");
+
+    let mut view = describe_view(&doc, 0, false, VIEW);
+    view.channels.clear();
+    let got = read(view);
+    assert_eq!(got, rescaled(f32::from(min), f32::from(max)));
+}
+
 /// The index of pixel `(x, y)` in a [`four_bit`] file.
 fn four_bit_index(x: u32, y: u32) -> u8 {
     ((x + 3 * y) % 16) as u8

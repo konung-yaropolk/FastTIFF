@@ -7,7 +7,7 @@
 //! `source()`, so that this crate needs no dev-dependency on anyhow.
 
 use crate::common::reads;
-use fast_tiff_lib::units::{CmykRgb8, Display, File, Stored};
+use fast_tiff_lib::units::{CmykRgb8, Display, File, FileF64, Stored};
 use fast_tiff_lib::Frame;
 use fast_tiff_lib::{
     Compression, Error, ErrorKind, FrameInfo, SampleFormat, SampleType, StackMetaWrite, TiffStack,
@@ -117,7 +117,7 @@ fn a_sample_format_this_library_does_not_read_is_unsupported() {
     let frame = FrameInfo {
         width: 2,
         height: 2,
-        bits_per_sample: 16,
+        bits_per_sample: 8,
         samples_per_pixel: 1,
         sample_format: SampleFormat::Float,
         compression: Compression::None,
@@ -131,6 +131,8 @@ fn a_sample_format_this_library_does_not_read_is_unsupported() {
         rows_per_strip: 2,
     };
     let data = [0u8; 8];
+    // An 8-bit float has no one meaning (several minifloats go by the name),
+    // so the reads that give a value refuse it rather than guess.
     let e = reads::plane(
         &Frame::new(&data, &frame, fast_tiff_lib::ByteOrder::Little),
         File,
@@ -140,7 +142,38 @@ fn a_sample_format_this_library_does_not_read_is_unsupported() {
     assert_eq!(e.kind(), ErrorKind::Unsupported);
     assert_eq!(
         e.to_string(),
-        "a File read takes no 16-bit floating-point samples"
+        "a File read takes no 8-bit floating-point samples"
+    );
+    let e = reads::plane(
+        &Frame::new(&data, &frame, fast_tiff_lib::ByteOrder::Little),
+        FileF64,
+        0,
+    )
+    .unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Unsupported);
+    assert_eq!(
+        e.to_string(),
+        "a FileF64 read takes no 8-bit floating-point samples"
+    );
+    assert_eq!(
+        frame.sample_type().unwrap_err().kind(),
+        ErrorKind::Unsupported
+    );
+    // A 16-bit float is an IEEE half, and is read.
+    let half = FrameInfo {
+        bits_per_sample: 16,
+        ..frame.clone()
+    };
+    let one = 0x3c00u16.to_le_bytes();
+    let halves = [one, one, one, one].concat();
+    assert_eq!(
+        reads::plane(
+            &Frame::new(&halves, &half, fast_tiff_lib::ByteOrder::Little),
+            File,
+            0,
+        )
+        .unwrap(),
+        [1.0; 4]
     );
     let twelve = FrameInfo {
         bits_per_sample: 12,

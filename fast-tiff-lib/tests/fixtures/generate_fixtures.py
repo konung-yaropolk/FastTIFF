@@ -21,6 +21,10 @@ without sidecar files. THE FORMULAS MUST MATCH tests/it/libtiff_fixtures.rs:
     u32: (g*97 + 5) % 100000          (< 2^24, so exact as f32)
     i32: that - 50000
     f32: (g % 2000) * 0.25 - 250.0    (exact in f32)
+    f16: ((g*8) % 2008 - 1000) * 2**((g % 7)*4 - 20)
+                                      (exact in f16: zero, both signs,
+                                      subnormals, up to 16000)
+    f64: (g % 2000) * 0.1 - 100.0     (in f64; not exact in f32)
 
 Filename grammar (the Rust test parses the first four tokens; the rest is
 informational): {gen}_{dtype}_spp{s}_p{pages}_{info}.tif
@@ -60,10 +64,15 @@ def flat(dtype: str, pages: int, spp: int = 1) -> np.ndarray:
         a = (g * 97 + 5) % 100000 - 50000
     elif dtype == "f32":
         a = (g % 2000) * 0.25 - 250.0
+    elif dtype == "f16":
+        a = ((g * 8) % 2008 - 1000) * 2.0 ** ((g % 7) * 4 - 20)
+    elif dtype == "f64":
+        a = (g % 2000) * 0.1 - 100.0
     else:
         raise ValueError(dtype)
     np_dtype = {"u8": np.uint8, "i8": np.int8, "u16": np.uint16, "i16": np.int16,
-                "u32": np.uint32, "i32": np.int32, "f32": np.float32}[dtype]
+                "u32": np.uint32, "i32": np.int32, "f32": np.float32,
+                "f16": np.float16, "f64": np.float64}[dtype]
     a = a.astype(np_dtype)
     shape = (pages, H, W, spp) if spp > 1 else (pages, H, W)
     return a.reshape(shape)
@@ -143,6 +152,16 @@ tff("tff_u16_spp1_p2_none-be.tif", "u16", 2, byteorder=">")
 tff("tff_i16_spp1_p2_none-be.tif", "i16", 2, byteorder=">")
 tff("tff_u16_spp1_p2_lzw-pred2-be.tif", "u16", 2, byteorder=">", compression="lzw", predictor=2)
 tff("tff_f32_spp1_p2_zip-pred3-be.tif", "f32", 2, byteorder=">", compression="zlib", predictor=3)
+
+# --- 5b. Half floats and doubles, for the exact reads (File and FileF64). ---
+# --- tifffile writes the floating-point predictor (3) for float16, as libtiff
+# --- does, and refuses predictor 2 for any float.
+tff("tff_f16_spp1_p2_none-le.tif", "f16", 2)
+tff("tff_f16_spp1_p2_none-be.tif", "f16", 2, byteorder=">")
+tff("tff_f16_spp1_p2_zip-pred3.tif", "f16", 2, compression="zlib", predictor=3)
+tff("tff_f64_spp1_p2_none-le.tif", "f64", 2)
+tff("tff_f64_spp1_p2_zip-pred3-be.tif", "f64", 2, byteorder=">", compression="zlib",
+    predictor=3)
 
 # --- 6. Chunky RGB ---
 tff("tff_u8_spp3_p2_none.tif", "u8", 2, spp=3)

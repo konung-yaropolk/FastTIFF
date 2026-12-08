@@ -46,7 +46,9 @@ impl DisplayMap {
     /// `float_range`; it is ignored for 8- and 16-bit frames. `None` for a
     /// wide frame without a range (the readers then range each plane on its
     /// own, and report the map they used), and for a depth the u16 readers do
-    /// not decode.
+    /// not decode. A 16-bit float frame gets [`Identity`](Self::Identity),
+    /// over its stored bits: its Display read is those, not its values, which
+    /// only a [`File`](crate::units::File) read gives.
     pub fn of(frame: &FrameInfo, range: Option<(f32, f32)>) -> Option<Self> {
         let signed = frame.sample_format == SampleFormat::SignedInt;
         match frame.bits_per_sample {

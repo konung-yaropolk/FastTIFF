@@ -40,6 +40,14 @@
 //!   writing. The old decoder zero-filled before decompressing, and ZSTD can
 //!   write past that length, so there it could show a stray byte. No frame
 //!   here decodes short that way.
+//! - A [`File`] read of 16-bit floats, which the old decoder refused, gives
+//!   their values: [`half_reference`] of the samples the old decoder stored.
+//!
+//! The exact units, which the old decoder did not have, are held to the
+//! ones it did, on every frame (`compare_exact`): [`Native`] is
+//! [`Stored`] in the host's byte order as its own type, [`FileF64`] is that
+//! as `f64` (half floats through [`half_reference`]), and [`File`] is
+//! [`FileF64`] narrowed wherever narrowing once is what [`File`] does.
 
 #[path = "oracle_old.rs"]
 mod old;
@@ -50,8 +58,8 @@ use crate::frame::FrameBytes;
 use crate::ifd::ByteOrder;
 use crate::index::{Compression, FrameInfo, SampleFormat, TiffStack};
 use crate::test_reads as reads;
-use crate::units::{CmykRgb16, CmykRgb8, Display, File, Stored};
-use crate::{Crop, DecodeScratch, DisplayMaps, ErrorKind, Frame, Pixels, Result};
+use crate::units::{CmykRgb16, CmykRgb8, Display, File, FileF64, Native, NativeSample, Stored};
+use crate::{Crop, DecodeScratch, DisplayMaps, ErrorKind, Frame, Pixels, Result, SampleType};
 use std::fmt::Debug;
 use std::path::Path;
 
@@ -147,6 +155,65 @@ fn stored_plane(frame: &[u8], f: &FrameInfo, p: usize) -> Option<Vec<u8>> {
         out.extend_from_slice(frame.get(at..at + sb)?);
     }
     Some(out)
+}
+
+/// Whether `info` holds IEEE half floats: the one depth whose [`File`] read
+/// is new, the old decoder having refused it.
+fn is_half(info: &FrameInfo) -> bool {
+    info.bits_per_sample == 16 && info.sample_format == SampleFormat::Float
+}
+
+/// A half float's value worked out from its fields in `f64`, independently
+/// of the reader's bit-level conversion. NaN is given as bits: its payload
+/// kept at the top of `f32`'s fraction.
+fn half_reference(h: u16) -> f32 {
+    let sign = if h & 0x8000 != 0 { -1.0 } else { 1.0 };
+    let exponent = i32::from((h >> 10) & 0x1f);
+    let fraction = f64::from(h & 0x3ff);
+    match exponent {
+        0 => (sign * fraction * 2f64.powi(-24)) as f32,
+        31 if fraction == 0.0 => (sign * f64::INFINITY) as f32,
+        31 => f32::from_bits(
+            (u32::from(h & 0x8000) << 16) | 0x7f80_0000 | (u32::from(h & 0x3ff) << 13),
+        ),
+        e => (sign * (1.0 + fraction / 1024.0) * 2f64.powi(e - 15)) as f32,
+    }
+}
+
+/// Plane `p` of a half-float frame as the old decoder stored it, through
+/// [`half_reference`]: what a [`File`] read of it must give, by its bits.
+fn old_half_plane(file: &[u8], info: &FrameInfo, order: ByteOrder, p: usize) -> Result<Vec<u32>> {
+    let frame = old::read_frame_u8(file, info, order)?.into_owned();
+    let plane = stored_plane(&frame, info, p)
+        .ok_or_else(|| crate::Error::new(ErrorKind::InvalidInput, "plane past the end"))?;
+    Ok(plane
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|c| half_reference(order.u16(c)).to_bits())
+        .collect())
+}
+
+/// What a [`File`] read of plane `p` must give, by its bits: the old
+/// reader's answer, or for half floats [`old_half_plane`].
+fn old_file(file: &[u8], info: &FrameInfo, order: ByteOrder, p: usize) -> Result<Vec<u32>> {
+    if is_half(info) {
+        old_half_plane(file, info, order, p)
+    } else {
+        bits_r(old::read_plane_f32(file, info, order, p))
+    }
+}
+
+/// [`old_file`] of every plane at once.
+fn old_file_all(file: &[u8], info: &FrameInfo, order: ByteOrder) -> Result<Vec<Vec<u32>>> {
+    if is_half(info) {
+        (0..spp_of(info))
+            .map(|p| old_half_plane(file, info, order, p))
+            .collect()
+    } else {
+        old::read_planes_f32(file, info, order)
+            .map(|v| v.iter().map(|p| bits(p)).collect::<Vec<_>>())
+    }
 }
 
 fn swap_all(mut v: Vec<u8>, sb: usize) -> Vec<u8> {
@@ -317,15 +384,14 @@ fn compare_frame_api(
 
     // File units.
     for p in 0..spp {
-        let old = bits_r(old::read_plane_f32(file, info, order, p));
+        let old = old_file(file, info, order, p);
         let mut out = dirty(f32::NAN, 2);
         let new = frame
             .read(File, p, &mut out, &mut warm)
             .map(|(px, ())| bits(&px));
         same(&format!("{label} File read {p}"), &old, &new);
     }
-    let old_all = old::read_planes_f32(file, info, order)
-        .map(|v| v.iter().map(|p| bits(p)).collect::<Vec<_>>());
+    let old_all = old_file_all(file, info, order);
     let new_all = frame.plane_len(File).and_then(|n| {
         let mut planes = vec![vec![-0.0f32; n]; spp];
         let mut slices: Vec<&mut [f32]> = planes.iter_mut().map(|v| &mut v[..]).collect();
@@ -445,6 +511,8 @@ fn compare_frame_api(
         &frame.value_range(&mut warm).map(range_bits),
     );
 
+    compare_exact(frame, info, label, &mut warm);
+
     // A destination of the wrong length is refused, with nothing decoded.
     if let Ok(n) = frame.plane_len(File) {
         let mut short = vec![0f32; n + 1];
@@ -454,6 +522,237 @@ fn compare_frame_api(
         assert_eq!(e.kind(), ErrorKind::InvalidInput, "{label} wrong length");
     }
 }
+
+/// Whether a read succeeded, or how it failed.
+fn kind_of<T>(r: &Result<T>) -> std::result::Result<(), ErrorKind> {
+    r.as_ref().map(drop).map_err(|e| e.kind())
+}
+
+/// `f64`s equal by their bits, or both NaN: an `f32` NaN widened by `as` may
+/// come back quieted, which is still the NaN it was.
+fn same_f64(a: f64, b: f64) -> bool {
+    a.to_bits() == b.to_bits() || (a.is_nan() && b.is_nan())
+}
+
+/// The exact units of every plane against the units the old decoder had (see
+/// the header): [`Native`] of the frame's type is [`Stored`] in the host's
+/// order, any other type is refused; [`FileF64`] is [`Native`] as `f64`, or
+/// fails as [`File`] fails; and [`File`] is [`FileF64`] narrowed, for every
+/// type but the 64-bit integers, which `File` narrows from the integer in one
+/// rounding where narrowing the `f64` would be two.
+fn compare_exact(frame: &Frame<'_>, info: &FrameInfo, label: &str, warm: &mut DecodeScratch) {
+    let spp = spp_of(info);
+    let host = ByteOrder::host();
+    let ty = info.sample_type();
+    let mut wide_planes = Vec::new();
+    for p in 0..spp {
+        let l = format!("{label} plane {p}");
+        let mut out = Vec::new();
+        let narrow = frame
+            .read(File, p, &mut out, warm)
+            .map(|(px, ())| px.to_vec());
+        let mut out = dirty(f64::NAN, 3);
+        let wide = frame.read(FileF64, p, &mut out, warm).map(|(px, ())| {
+            if px.is_source() {
+                assert_borrowed_from(frame_bytes(frame), &px, &l);
+            }
+            px.to_vec()
+        });
+        assert_eq!(
+            kind_of(&narrow),
+            kind_of(&wide),
+            "{l} FileF64 fails as File does"
+        );
+        assert_eq!(
+            frame.borrows(FileF64, p),
+            wide.as_ref().is_ok()
+                && info.bits_per_sample == 64
+                && info.sample_format == SampleFormat::Float
+                && frame.borrows(Stored(host), p)
+                && frame
+                    .borrowed(Stored(host), p)
+                    .is_some_and(|px| px.as_ptr().align_offset(8) == 0),
+            "{l} FileF64 borrows"
+        );
+        if let (Ok(narrow), Ok(wide)) = (&narrow, &wide) {
+            if !matches!(ty, Ok(SampleType::U64 | SampleType::I64)) {
+                for (k, (&n, &w)) in narrow.iter().zip(wide).enumerate() {
+                    assert!(
+                        n.to_bits() == (w as f32).to_bits() || (n.is_nan() && w.is_nan()),
+                        "{l} sample {k}: File {n} / FileF64 {w}"
+                    );
+                }
+            }
+        }
+        let mut out = Vec::new();
+        let stored = frame
+            .read(Stored(host), p, &mut out, warm)
+            .map(|(px, ())| px.to_vec());
+        match &ty {
+            &Ok(t) => {
+                let wide = wide.as_ref().map_err(|e| e.kind());
+                let stored = stored.as_ref().map_err(|e| e.kind());
+                match t {
+                    SampleType::U8 => native_is::<u8>(frame, p, &stored, wide, &l, warm),
+                    SampleType::I8 => native_is::<i8>(frame, p, &stored, wide, &l, warm),
+                    SampleType::U16 => native_is::<u16>(frame, p, &stored, wide, &l, warm),
+                    SampleType::I16 => native_is::<i16>(frame, p, &stored, wide, &l, warm),
+                    SampleType::U32 => native_is::<u32>(frame, p, &stored, wide, &l, warm),
+                    SampleType::I32 => native_is::<i32>(frame, p, &stored, wide, &l, warm),
+                    SampleType::U64 => native_is::<u64>(frame, p, &stored, wide, &l, warm),
+                    SampleType::I64 => native_is::<i64>(frame, p, &stored, wide, &l, warm),
+                    SampleType::F32 => native_is::<f32>(frame, p, &stored, wide, &l, warm),
+                    SampleType::F64 => native_is::<f64>(frame, p, &stored, wide, &l, warm),
+                    SampleType::F16 => {
+                        // No Rust type: FileF64 is the reference over the
+                        // stored bits, and Native of their width is refused.
+                        if let (Ok(stored), Ok(wide)) = (stored, wide) {
+                            let halves = stored.as_chunks::<2>().0;
+                            for (k, (&c, &w)) in halves.iter().zip(wide).enumerate() {
+                                let h = u16::from_ne_bytes(c);
+                                let want = half_reference(h) as f64;
+                                assert!(same_f64(w, want), "{l} sample {k}: {w} / {want}");
+                            }
+                        }
+                        assert_eq!(
+                            frame
+                                .plane_len(Native::<u16>::new())
+                                .map(drop)
+                                .unwrap_err()
+                                .kind(),
+                            ErrorKind::InvalidInput,
+                            "{l} Native<u16> of half floats"
+                        );
+                    }
+                }
+                // A type other than the frame's is refused, before anything
+                // is decoded.
+                let other = if t == SampleType::U8 {
+                    frame.plane_len(Native::<i8>::new())
+                } else {
+                    frame.plane_len(Native::<u8>::new())
+                };
+                assert_eq!(
+                    other.map(drop).unwrap_err().kind(),
+                    ErrorKind::InvalidInput,
+                    "{l} Native of another type"
+                );
+            }
+            Err(e) => {
+                // No sample type, no Native read: refused as the depth is.
+                let native = frame.plane_len(Native::<u8>::new()).map(drop);
+                assert_eq!(
+                    native.unwrap_err().kind(),
+                    e.kind(),
+                    "{l} Native of no type"
+                );
+            }
+        }
+        wide_planes.push(wide);
+    }
+    // Every plane at once, into exact dirty slices, is every plane alone.
+    let all = frame.plane_len(FileF64).and_then(|n| {
+        let mut planes = vec![vec![f64::NAN; n]; spp];
+        let mut slices: Vec<&mut [f64]> = planes.iter_mut().map(|v| &mut v[..]).collect();
+        frame.read_into(FileF64, 0, &mut slices, warm)?;
+        Ok(planes)
+    });
+    if let Ok(all) = &all {
+        for (p, (plane, alone)) in all.iter().zip(&wide_planes).enumerate() {
+            let alone = alone
+                .as_ref()
+                .expect("a plane read alone where all were read");
+            assert!(
+                plane.len() == alone.len()
+                    && plane.iter().zip(alone).all(|(&a, &b)| same_f64(a, b)),
+                "{label} FileF64 read_into all, plane {p}"
+            );
+        }
+    } else if spp == 1 {
+        assert_eq!(
+            kind_of(&all),
+            kind_of(&wide_planes[0]),
+            "{label} FileF64 read_into all fails as the plane does"
+        );
+    }
+}
+
+/// The bytes `frame` reads from, for checking a borrow points into them.
+fn frame_bytes<'a>(frame: &Frame<'a>) -> &'a [u8] {
+    let FrameBytes::Slice { bytes, .. } = frame.src().bytes;
+    bytes
+}
+
+/// [`compare_exact`] for a frame of `T`s: [`Native`] gives the bytes
+/// [`Stored`] gives in the host's order, borrowed exactly when those are and
+/// are aligned for `T`, and [`FileF64`] gives `T as f64`.
+fn native_is<T: NativeSample + Into<NativeF64>>(
+    frame: &Frame<'_>,
+    p: usize,
+    stored: &std::result::Result<&Vec<u8>, ErrorKind>,
+    wide: std::result::Result<&Vec<f64>, ErrorKind>,
+    l: &str,
+    warm: &mut DecodeScratch,
+) {
+    let host = ByteOrder::host();
+    let mut out = vec![T::default(); 3];
+    let native = frame
+        .read(Native::<T>::new(), p, &mut out, warm)
+        .map(|(px, ())| {
+            if px.is_source() {
+                assert_borrowed_from(frame_bytes(frame), &px, l);
+            }
+            px.to_vec()
+        })
+        .map_err(|e| e.kind());
+    match (&native, stored) {
+        (Ok(native), Ok(stored)) => {
+            assert_eq!(
+                bytemuck::cast_slice::<T, u8>(native),
+                &stored[..],
+                "{l} Native"
+            );
+        }
+        _ => assert_eq!(
+            native.as_ref().map(drop).map_err(|e| *e),
+            stored.as_ref().map(drop).map_err(|e| *e),
+            "{l} Native fails as Stored does"
+        ),
+    }
+    let aligned_borrow = frame
+        .borrowed(Stored(host), p)
+        .is_some_and(|px| px.as_ptr().align_offset(std::mem::align_of::<T>()) == 0);
+    assert_eq!(
+        frame.borrows(Native::<T>::new(), p),
+        aligned_borrow && frame.info().bits_per_sample != 4,
+        "{l} Native borrows"
+    );
+    if let (Ok(native), Ok(wide)) = (&native, wide) {
+        assert_eq!(native.len(), wide.len(), "{l}");
+        for (k, (&v, &w)) in native.iter().zip(wide).enumerate() {
+            let want = v.into().0;
+            assert!(
+                same_f64(w, want),
+                "{l} sample {k}: FileF64 {w} / Native {want}"
+            );
+        }
+    }
+}
+
+/// A sample's value as `f64`, the way [`FileF64`] is defined to give it: `as`
+/// from each native type (exact but for 64-bit integers past 2^53).
+struct NativeF64(f64);
+
+macro_rules! native_f64 {
+    ($($t:ty),*) => {$(
+        impl From<$t> for NativeF64 {
+            fn from(v: $t) -> Self {
+                NativeF64(v as f64)
+            }
+        }
+    )*};
+}
+native_f64!(u8, i8, u16, i16, u32, i32, u64, i64, f32, f64);
 
 fn assert_borrowed_from<T>(file: &[u8], px: &Pixels<'_, T>, label: &str) {
     let range = file.as_ptr_range();
@@ -591,19 +890,47 @@ fn compare_preloads(stack: &TiffStack, name: &str) {
         );
     }
     let f = |r: Result<Vec<Vec<f32>>>| r.map(|v| v.iter().map(|p| bits(p)).collect::<Vec<_>>());
-    same_or_fixed(
-        &format!("{name} preload File"),
-        &f(old::preload_frames_f32(stack)),
-        &f(stack
-            .frames
-            .iter()
-            .map(|i| old::read_plane_f32(b, i, o, 0))
-            .collect()),
-        &f(stack.preload(File)),
-    );
     let Some(info) = stack.frames.first() else {
         return;
     };
+    if is_half(info) {
+        let want: Result<Vec<Vec<u32>>> = stack
+            .frames
+            .iter()
+            .map(|i| old_half_plane(b, i, o, 0))
+            .collect();
+        same(
+            &format!("{name} preload File"),
+            &want,
+            &f(stack.preload(File)),
+        );
+    } else {
+        same_or_fixed(
+            &format!("{name} preload File"),
+            &f(old::preload_frames_f32(stack)),
+            &f(stack
+                .frames
+                .iter()
+                .map(|i| old::read_plane_f32(b, i, o, 0))
+                .collect()),
+            &f(stack.preload(File)),
+        );
+    }
+    // The whole-stack exact reads are the frame-at-a-time ones.
+    let wide: Result<Vec<Vec<u64>>> = stack
+        .frames
+        .iter()
+        .map(|i| {
+            let frame = Frame::new(b, i, o);
+            reads::plane(&frame, FileF64, 0).map(|v| v.iter().map(|x| x.to_bits()).collect())
+        })
+        .collect();
+    let preloaded = stack.preload(FileF64).map(|v| {
+        v.iter()
+            .map(|p| p.iter().map(|x| x.to_bits()).collect())
+            .collect()
+    });
+    same(&format!("{name} preload FileF64"), &wide, &preloaded);
     let planes0: Result<Vec<Vec<u8>>> = stack
         .frames
         .iter()
@@ -650,6 +977,64 @@ fn tifs_in(dir: &Path) -> Vec<std::path::PathBuf> {
 /// un-predicted in full for every read.
 const SLOW_FOR_THE_OLD_DECODER: &[&str] = &["slow-tall-tile.tif"];
 
+/// Files the old decoder could not read at all — the floating-point
+/// predictor at 16 bits, which it refused — each held instead to a twin of
+/// the same samples it could read.
+const NEW_TO_THE_NEW_DECODER: &[(&str, &str)] = &[(
+    "tff_f16_spp1_p2_zip-pred3.tif",
+    "tff_f16_spp1_p2_none-le.tif",
+)];
+
+/// Every read of `name`'s first frame equal to the same read of `twin`'s, and
+/// its whole stack preloaded as `twin`'s; its exact reads held to its own
+/// stored bits, as every file's are ([`compare_exact`], which needs no old
+/// decoder); and the old decoder refusing `name` as unsupported.
+fn compare_with_twin(root: &Path, dir: &str, name: &str, twin: &str, stack: &TiffStack) {
+    let other = TiffStack::from_bytes(std::fs::read(root.join(dir).join(twin)).unwrap()).unwrap();
+    let (b, f, o) = (&stack.data[..], &stack.frames[0], stack.byte_order);
+    assert_eq!(
+        old::read_planes_u8(b, f, o).map_err(|e| e.kind()).err(),
+        Some(ErrorKind::Unsupported),
+        "{name}: the old decoder read it"
+    );
+    let (frame, theirs) = (stack.frame(0).unwrap(), other.frame(0).unwrap());
+    for order in [ByteOrder::Little, ByteOrder::Big] {
+        same(
+            &format!("{name} Stored {order:?} as {twin}"),
+            &reads::all(&theirs, Stored(order)),
+            &reads::all(&frame, Stored(order)),
+        );
+    }
+    same(
+        &format!("{name} File as {twin}"),
+        &reads::all(&theirs, File).map(|v| v.iter().map(|p| bits(p)).collect::<Vec<_>>()),
+        &reads::all(&frame, File).map(|v| v.iter().map(|p| bits(p)).collect::<Vec<_>>()),
+    );
+    let wide = |planes: Vec<Vec<f64>>| -> Vec<Vec<u64>> {
+        let bits = |p: &Vec<f64>| p.iter().map(|x| x.to_bits()).collect();
+        planes.iter().map(bits).collect()
+    };
+    same(
+        &format!("{name} FileF64 as {twin}"),
+        &reads::all(&theirs, FileF64).map(wide),
+        &reads::all(&frame, FileF64).map(wide),
+    );
+    let label = format!("{name} frame 0");
+    compare_exact(&frame, f, &label, &mut DecodeScratch::new());
+    let narrow =
+        |planes: Vec<Vec<f32>>| -> Vec<Vec<u32>> { planes.iter().map(|p| bits(p)).collect() };
+    same(
+        &format!("{name} preload File as {twin}"),
+        &other.preload(File).map(narrow),
+        &stack.preload(File).map(narrow),
+    );
+    same(
+        &format!("{name} preload FileF64 as {twin}"),
+        &other.preload(FileF64).map(wide),
+        &stack.preload(FileF64).map(wide),
+    );
+}
+
 /// Every checked-in TIFF in `dir`: each frame (the first two) read every way
 /// and through every crop, and the whole-stack readers. Parallel decoding is
 /// tried both ways on a frame big enough for it to matter.
@@ -677,6 +1062,11 @@ fn compare_fixtures(dir: &str) -> usize {
                 &old::read_planes_u16(b, f, o, None),
                 &reads::all(&frame, Display::default()),
             );
+            seen += 1;
+            continue;
+        }
+        if let Some((_, twin)) = NEW_TO_THE_NEW_DECODER.iter().find(|(n, _)| *n == name) {
+            compare_with_twin(root, dir, &name, twin, &stack);
             seen += 1;
             continue;
         }

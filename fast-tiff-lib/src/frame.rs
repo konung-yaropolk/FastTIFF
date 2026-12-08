@@ -154,9 +154,12 @@ impl TiffStack {
     /// and 8-bit stacks, the bytes being their samples (4-bit indices one per
     /// byte): the bytes of wider samples in a `Vec<u8>` are not aligned for
     /// their type, so reading them back would mean copying them again, and
-    /// such a stack is [`ErrorKind::InvalidInput`] here — read it in
-    /// [`File`](crate::units::File) units, or a frame at a time with
-    /// [`Frame::read`]. Of a stack of several samples per pixel it is plane 0 in
+    /// such a stack is [`ErrorKind::InvalidInput`] here — preload it as
+    /// [`Native`](crate::units::Native) of its
+    /// [`sample_type`](FrameInfo::sample_type), exact and aligned for the
+    /// type, or as [`FileF64`](crate::units::FileF64) (half floats);
+    /// [`File`](crate::units::File) rounds integers past 2^24 and narrows
+    /// doubles. Of a stack of several samples per pixel it is plane 0 in
     /// every unit, [`Stored`] too: the whole frame as the file interleaves it is
     /// [`Frame::stored_frame`]'s.
     ///

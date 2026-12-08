@@ -418,6 +418,13 @@ fn check_file(name: &str, bytes: &[u8]) -> (u64, usize) {
 /// Printed by `FASTTIFF_PRINT_DIGESTS=1 cargo test -p fast-tiff-viewer
 /// --lib batch_oracle -- --nocapture`, at 25b's tree, before the batch
 /// readers moved.
+///
+/// The `tff_f16_*` and `tff_f64_*` rows came later, at B1, from B1's tree.
+/// The doubles' rows are what the tree before B1 gave too. The half floats'
+/// differ from it where that tree's library refused them — a read of their
+/// values, and any read of the 16-bit floating-point-predictor file — and in
+/// a plugin's `u16` read, which was the stored bits and is now those bits
+/// through the channel's window, as for every `F32` stack.
 const DIGESTS: &[(&str, u64)] = &[
     ("fixtures/ij_u16_spp1_p6_hyperstack.tif", 0x17d46802343cbf42),
     ("fixtures/pil_u16_spp1_p1_lzw.tif", 0x2f5aa36c504d994a),
@@ -425,6 +432,9 @@ const DIGESTS: &[(&str, u64)] = &[
     ("fixtures/pil_u8_spp1_p1_pb.tif", 0x29417b4dc85c819e),
     ("fixtures/pil_u8_spp3_p1_zip.tif", 0x8fa88e834b642a0d),
     ("fixtures/pil_u8_spp4_p1_cmyk-lzw.tif", 0x39385107a126111a),
+    ("fixtures/tff_f16_spp1_p2_none-be.tif", 0x6bab467f7611aa99),
+    ("fixtures/tff_f16_spp1_p2_none-le.tif", 0x6bab467f7611aa99),
+    ("fixtures/tff_f16_spp1_p2_zip-pred3.tif", 0x6bab467f7611aa99),
     (
         "fixtures/tff_f32_spp1_p1_tiled-zip-pred3.tif",
         0xb5cf0792a82bc30a,
@@ -436,6 +446,11 @@ const DIGESTS: &[(&str, u64)] = &[
         0x55a1cbfeb3ff068b,
     ),
     ("fixtures/tff_f32_spp1_p2_zip-pred3.tif", 0x55a1cbfeb3ff068b),
+    ("fixtures/tff_f64_spp1_p2_none-le.tif", 0xfc821a54eb1a1d9e),
+    (
+        "fixtures/tff_f64_spp1_p2_zip-pred3-be.tif",
+        0xfc821a54eb1a1d9e,
+    ),
     ("fixtures/tff_i16_spp1_p2_lzw-pred2.tif", 0x0677201a289845e9),
     ("fixtures/tff_i16_spp1_p2_none-be.tif", 0x0677201a289845e9),
     ("fixtures/tff_i16_spp1_p2_none-le.tif", 0x0677201a289845e9),

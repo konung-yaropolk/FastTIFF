@@ -16,7 +16,12 @@
 //!     u32: (g*97 + 5) % 100000
 //!     i32: that - 50000
 //!     f32: (g % 2000) * 0.25 - 250.0
+//!     f16: ((g*8) % 2008 - 1000) * 2**((g % 7)*4 - 20)
+//!     f64: (g % 2000) * 0.1 - 100.0
 //!
+//! Every frame's `sample_type()` is also held to the dtype token, and every
+//! frame's exact reads ([`FileF64`], and [`Native`] of that type) to its
+//! [`File`] read and to each other.
 //! Filename grammar: `{gen}_{dtype}_spp{s}_p{pages}_{info}.tif`; prefix
 //! `err_` = the file must fail to open, `ij_` = ImageJ metadata checks.
 //! Runs in both feature configurations: each case writes a temp file (or reads
@@ -29,9 +34,9 @@ use crate::common;
 use common::open_tiff;
 
 use crate::common::reads;
-use fast_tiff_lib::units::{CmykRgb16, CmykRgb8, Display, File, Stored};
+use fast_tiff_lib::units::{CmykRgb16, CmykRgb8, Display, File, FileF64, Native, Stored};
 use fast_tiff_lib::Frame;
-use fast_tiff_lib::{DisplayMode, TiffStack};
+use fast_tiff_lib::{DisplayMode, SampleType, TiffStack};
 use std::path::{Path, PathBuf};
 
 const W: usize = 23;
@@ -64,6 +69,18 @@ fn expect_i32_as_f32(g: u64) -> f32 {
 
 fn expect_f32(g: u64) -> f32 {
     ((g % 2000) as f32) * 0.25 - 250.0
+}
+
+/// The f16 formula, worked in `f64`, where it is exact (as it is in `f16`,
+/// and so in `f32`): a multiple of 8 up to 1000, scaled by a power of two
+/// from 2^-20 (subnormal in `f16` below 64) to 2^4.
+fn expect_f16(g: u64) -> f64 {
+    (((g * 8) % 2008) as f64 - 1000.0) * 2f64.powi((g % 7) as i32 * 4 - 20)
+}
+
+/// The f64 formula, the same operations in the same order as numpy's.
+fn expect_f64(g: u64) -> f64 {
+    (g % 2000) as f64 * 0.1 - 100.0
 }
 
 fn fixtures_dir() -> PathBuf {
@@ -159,9 +176,78 @@ fn check_pixels(stack: &TiffStack, dtype: &str, spp: usize, pages: usize, name: 
                     let want: Vec<f32> = (0..n_pixels).map(|i| f(g_of(i))).collect();
                     assert_eq!(got, want, "{name}: page {p} plane {pl}");
                 }
+                "f16" | "f64" => {
+                    let frame = Frame::new(&stack.data, frame, stack.byte_order);
+                    let f = if dtype == "f16" {
+                        expect_f16
+                    } else {
+                        expect_f64
+                    };
+                    let want: Vec<f64> = (0..n_pixels).map(|i| f(g_of(i))).collect();
+                    // A half float is exact in `f32`; a double is narrowed.
+                    let got = reads::plane(&frame, File, pl).unwrap();
+                    let narrowed: Vec<f32> = want.iter().map(|&v| v as f32).collect();
+                    assert_eq!(got, narrowed, "{name}: page {p} plane {pl} File");
+                    let exact = reads::plane(&frame, FileF64, pl).unwrap();
+                    assert_eq!(exact, want, "{name}: page {p} plane {pl} FileF64");
+                }
                 other => panic!("{name}: unknown dtype token {other:?}"),
             }
         }
+        check_exact(
+            &Frame::new(&stack.data, frame, stack.byte_order),
+            dtype,
+            name,
+        );
+    }
+}
+
+/// `frame`'s sample type is the one `dtype` names, and its exact reads agree:
+/// [`Native`] of that type, as `f64`, is [`FileF64`] (a half float, having no
+/// Rust type, is held to [`File`] instead, which is exact for it), and
+/// [`FileF64`] narrowed is [`File`].
+fn check_exact(frame: &Frame<'_>, dtype: &str, name: &str) {
+    let want = match dtype {
+        "u8" => SampleType::U8,
+        "i8" => SampleType::I8,
+        "u16" => SampleType::U16,
+        "i16" => SampleType::I16,
+        "f16" => SampleType::F16,
+        "u32" => SampleType::U32,
+        "i32" => SampleType::I32,
+        "f32" => SampleType::F32,
+        "f64" => SampleType::F64,
+        other => panic!("{name}: unknown dtype token {other:?}"),
+    };
+    let ty = frame.info().sample_type().unwrap();
+    assert_eq!(ty, want, "{name}: sample type");
+    fn wide<T: fast_tiff_lib::units::NativeSample + Into<f64>>(
+        frame: &Frame<'_>,
+        p: usize,
+    ) -> Vec<f64> {
+        let native = reads::plane(frame, Native::<T>::new(), p).unwrap();
+        native.into_iter().map(Into::into).collect()
+    }
+    for p in 0..frame.info().samples_per_pixel as usize {
+        let exact = reads::plane(frame, FileF64, p).unwrap();
+        let file = reads::plane(frame, File, p).unwrap();
+        let narrowed: Vec<u32> = exact.iter().map(|&v| (v as f32).to_bits()).collect();
+        let file_bits: Vec<u32> = file.iter().map(|v| v.to_bits()).collect();
+        assert_eq!(narrowed, file_bits, "{name}: plane {p} FileF64 narrowed");
+        let native = match ty {
+            SampleType::U8 => wide::<u8>(frame, p),
+            SampleType::I8 => wide::<i8>(frame, p),
+            SampleType::U16 => wide::<u16>(frame, p),
+            SampleType::I16 => wide::<i16>(frame, p),
+            SampleType::U32 => wide::<u32>(frame, p),
+            SampleType::I32 => wide::<i32>(frame, p),
+            SampleType::F32 => wide::<f32>(frame, p),
+            SampleType::F64 => wide::<f64>(frame, p),
+            SampleType::F16 => file.iter().map(|&v| f64::from(v)).collect(),
+            other => panic!("{name}: no fixture holds {other:?}"),
+        };
+        let bits = |v: &[f64]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        assert_eq!(bits(&native), bits(&exact), "{name}: plane {p} Native");
     }
 }
 

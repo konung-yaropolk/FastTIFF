@@ -423,6 +423,12 @@ fn dirty(bufs: &mut ChannelBufs, seed: usize) {
 /// Per file, what the old decode gave for every case: see the module docs.
 /// Printed by `FASTTIFF_PRINT_DIGESTS=1 cargo test -p fast-tiff-viewer
 /// decode_oracle -- --nocapture`.
+///
+/// The `tff_f16_*` and `tff_f64_*` rows came later, at B1, from B1's tree.
+/// The doubles' rows are what the tree before B1 gave too; the half floats'
+/// differ from it only where that tree's library refused them — the float
+/// texture of each, which reads the file's values, and any read of the
+/// 16-bit floating-point-predictor file.
 const DIGESTS: &[(&str, u64)] = &[
     ("fixtures/ij_u16_spp1_p6_hyperstack.tif", 0x68707d3deae8a86b),
     ("fixtures/pil_u16_spp1_p1_lzw.tif", 0x88bb5ae56148f9f1),
@@ -430,6 +436,9 @@ const DIGESTS: &[(&str, u64)] = &[
     ("fixtures/pil_u8_spp1_p1_pb.tif", 0x66cce5e5f2efb0f3),
     ("fixtures/pil_u8_spp3_p1_zip.tif", 0x5713995c2549ebf0),
     ("fixtures/pil_u8_spp4_p1_cmyk-lzw.tif", 0xe2e797c7e9029951),
+    ("fixtures/tff_f16_spp1_p2_none-be.tif", 0x2673a7d7fab9b7ed),
+    ("fixtures/tff_f16_spp1_p2_none-le.tif", 0xbc0dd69391f7026d),
+    ("fixtures/tff_f16_spp1_p2_zip-pred3.tif", 0xbc0dd69391f7026d),
     (
         "fixtures/tff_f32_spp1_p1_tiled-zip-pred3.tif",
         0xd1127bf582974e41,
@@ -441,6 +450,11 @@ const DIGESTS: &[(&str, u64)] = &[
         0xd2845ae284f099b8,
     ),
     ("fixtures/tff_f32_spp1_p2_zip-pred3.tif", 0x8f94881d8ffabb12),
+    ("fixtures/tff_f64_spp1_p2_none-le.tif", 0x7988e91d17e323a7),
+    (
+        "fixtures/tff_f64_spp1_p2_zip-pred3-be.tif",
+        0x2f4fb379cf93fdd1,
+    ),
     ("fixtures/tff_i16_spp1_p2_lzw-pred2.tif", 0x4ca328e94d7471d0),
     ("fixtures/tff_i16_spp1_p2_none-be.tif", 0xeece60d1c021e24c),
     ("fixtures/tff_i16_spp1_p2_none-le.tif", 0x4ca328e94d7471d0),
@@ -903,7 +917,8 @@ fn the_contrast_scans_equal_the_ones_they_replaced() {
 
 /// Per file, which of the new decode's answers were the file's own bytes,
 /// case by case, taken where every one the old decode borrowed was checked
-/// to be among them: see the module docs. Printed with [`DIGESTS`].
+/// to be among them: see the module docs. Printed with [`DIGESTS`]. The
+/// half-float and double rows came at B1, as [`DIGESTS`]' did.
 const BORROWS: &[(&str, u64)] = &[
     ("fixtures/ij_u16_spp1_p6_hyperstack.tif", 0x261ecce8630adfc1),
     ("fixtures/pil_u16_spp1_p1_lzw.tif", 0xe9b5d4f2946213d4),
@@ -911,6 +926,9 @@ const BORROWS: &[(&str, u64)] = &[
     ("fixtures/pil_u8_spp1_p1_pb.tif", 0xe27361bf4128104d),
     ("fixtures/pil_u8_spp3_p1_zip.tif", 0x90b3465fe730ab89),
     ("fixtures/pil_u8_spp4_p1_cmyk-lzw.tif", 0x10225efbdb233047),
+    ("fixtures/tff_f16_spp1_p2_none-be.tif", 0x0c7b9b02c751adc8),
+    ("fixtures/tff_f16_spp1_p2_none-le.tif", 0x261ecce8630adfc1),
+    ("fixtures/tff_f16_spp1_p2_zip-pred3.tif", 0xb85091f86426c5a7),
     (
         "fixtures/tff_f32_spp1_p1_tiled-zip-pred3.tif",
         0x5a14f6ddf52c9094,
@@ -922,6 +940,11 @@ const BORROWS: &[(&str, u64)] = &[
         0xb85091f86426c5a7,
     ),
     ("fixtures/tff_f32_spp1_p2_zip-pred3.tif", 0xb85091f86426c5a7),
+    ("fixtures/tff_f64_spp1_p2_none-le.tif", 0x0c7b9b02c751adc8),
+    (
+        "fixtures/tff_f64_spp1_p2_zip-pred3-be.tif",
+        0xb85091f86426c5a7,
+    ),
     ("fixtures/tff_i16_spp1_p2_lzw-pred2.tif", 0xb85091f86426c5a7),
     ("fixtures/tff_i16_spp1_p2_none-be.tif", 0x0c7b9b02c751adc8),
     ("fixtures/tff_i16_spp1_p2_none-le.tif", 0x0c7b9b02c751adc8),
@@ -1224,7 +1247,9 @@ const BORROWS: &[(&str, u64)] = &[
 
 /// Per file, what the auto-contrast scans found for every channel stride,
 /// taken where they were checked against the old scans. Printed with
-/// [`DIGESTS`].
+/// [`DIGESTS`]. The half-float and double rows came at B1, as [`DIGESTS`]'
+/// did; the tree before gave the same but for the predictor-3 file, which it
+/// could not decompress.
 const CONTRASTS: &[(&str, u64)] = &[
     ("fixtures/ij_u16_spp1_p6_hyperstack.tif", 0x478959ca932d30a5),
     ("fixtures/pil_u16_spp1_p1_lzw.tif", 0x1594fad510fc5c14),
@@ -1232,6 +1257,9 @@ const CONTRASTS: &[(&str, u64)] = &[
     ("fixtures/pil_u8_spp1_p1_pb.tif", 0x2e4eed762ddfec89),
     ("fixtures/pil_u8_spp3_p1_zip.tif", 0x2d769dde13649068),
     ("fixtures/pil_u8_spp4_p1_cmyk-lzw.tif", 0xea0af86ffb32de71),
+    ("fixtures/tff_f16_spp1_p2_none-be.tif", 0x58ffa54ebb7b8096),
+    ("fixtures/tff_f16_spp1_p2_none-le.tif", 0x58ffa54ebb7b8096),
+    ("fixtures/tff_f16_spp1_p2_zip-pred3.tif", 0x58ffa54ebb7b8096),
     (
         "fixtures/tff_f32_spp1_p1_tiled-zip-pred3.tif",
         0xff2f25d83542d166,
@@ -1243,6 +1271,11 @@ const CONTRASTS: &[(&str, u64)] = &[
         0x76529c1ec2874248,
     ),
     ("fixtures/tff_f32_spp1_p2_zip-pred3.tif", 0x76529c1ec2874248),
+    ("fixtures/tff_f64_spp1_p2_none-le.tif", 0x27d10004bc157203),
+    (
+        "fixtures/tff_f64_spp1_p2_zip-pred3-be.tif",
+        0x27d10004bc157203,
+    ),
     ("fixtures/tff_i16_spp1_p2_lzw-pred2.tif", 0x63652789b733ca9a),
     ("fixtures/tff_i16_spp1_p2_none-be.tif", 0x63652789b733ca9a),
     ("fixtures/tff_i16_spp1_p2_none-le.tif", 0x63652789b733ca9a),

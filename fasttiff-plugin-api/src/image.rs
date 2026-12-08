@@ -11,6 +11,10 @@
 /// value: FastTIFF reports 4- and 8-bit unsigned samples as `U8` (4-bit
 /// palette indices one to a byte), signed 8-bit as `I16`, 16-bit integers as
 /// `U16` or `I16`, and 32- and 64-bit samples, integer or float, as `F32`.
+/// 16-bit floats are `F32` too, which holds every half exactly, and are read
+/// as every `F32` plane is, by all three reads: their values from
+/// `read_plane_f32` and `read_plane_native`, rescaled through the window from
+/// [`read_plane_u16`](crate::HostContext::read_plane_u16_into).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum PixelType {
     U8,
@@ -101,6 +105,11 @@ pub struct ChannelView {
     /// negative, a float channel's is in the data's own values. Compare it with
     /// `read_plane_f32` samples, not with `read_plane_u16` ones, which are on a
     /// display scale of their own.
+    ///
+    /// One exception, until FastTIFF shows half floats as floats: it draws a
+    /// 16-bit float channel as the samples' stored bits, so that channel's
+    /// window is over those bits, not over its `read_plane_f32` values.
+    /// `read_plane_u16` applies it as it is drawn.
     pub min: f32,
     /// Contrast window high end — the value shown at full intensity — in the
     /// same units as [`min`](Self::min).
