@@ -464,6 +464,141 @@ fn z_project_tolerates_a_reversed_range() {
     assert!((planes_f32(&img)[0][0] - want).abs() < 1e-3);
 }
 
+/// Run Z Project with `method` and `axis` (the dialog's indices) over every
+/// plane of that axis, at the first timepoint, and hand back the result.
+fn z_project(s: &Document, method: usize, axis: usize) -> Box<ImageResult> {
+    let mut h = host(s, 0);
+    let mut p = builtin::ZProject;
+    let decls = p.params(&h);
+    let mut params = Params::defaults(&decls);
+    params.set("axis", ParamValue::Choice(axis));
+    params.set("method", ParamValue::Choice(method));
+    let Outcome::NewDocument(img) = p.run(&mut h, &params.clamp_to(&decls)).unwrap() else {
+        panic!("expected a document")
+    };
+    img.validate().unwrap();
+    img
+}
+
+/// A long Sum or Mean does not drift.
+///
+/// A thousand 16-bit planes, plane `t` filled with `40001 + t`: the sum is
+/// 40_500_500 and the mean 40_500.5, and both are exact in `f32`, so the
+/// result type is not what loses them. An `f32` running sum is: it passes
+/// 2^24 after about 410 planes, where its spacing becomes 2 and then 4, and
+/// every odd sample after that is rounded. Accumulating in `f64` keeps every
+/// partial sum exact (they stay far below 2^53).
+#[test]
+fn z_project_sums_a_long_stack_exactly() {
+    const DEPTH: u16 = 1000;
+    let opts = WriterOptions::new(W, H, SampleType::U16).metadata(StackMetaWrite::new(1, 1));
+    let mut w = TiffWriter::new(Cursor::new(Vec::new()), opts).unwrap();
+    for t in 0..DEPTH {
+        let v = 40001 + t;
+        let bytes: Vec<u8> = (0..W * H).flat_map(|_| v.to_le_bytes()).collect();
+        w.write_frame_bytes(&bytes).unwrap();
+    }
+    let bytes = w.finish().unwrap().into_inner();
+    let s = Document::from_bytes(bytes, "long.tif".into(), false).unwrap();
+    assert_eq!(s.display().dims().frames, DEPTH as usize);
+
+    // A timelapse offers T alone, so axis 0 is T.
+    let mean = z_project(&s, 1, 0);
+    assert!(
+        planes_f32(&mean)[0].iter().all(|&v| v == 40_500.5),
+        "the mean drifted: {:?}",
+        &planes_f32(&mean)[0][..4]
+    );
+    let sum = z_project(&s, 3, 0);
+    assert!(
+        planes_f32(&sum)[0].iter().all(|&v| v == 40_500_500.0),
+        "the sum drifted: {:?}",
+        &planes_f32(&sum)[0][..4]
+    );
+}
+
+/// Max and Min give the same bits they gave before Sum and Mean moved to
+/// `f64` accumulation and planes were added a group and a block at a time.
+///
+/// Over a 16-bit ramp and a float stack with fractions, negatives, NaN and
+/// both infinities, along both axes. The digests are 64-bit FNV-1a of every
+/// output's shape and samples, taken from the plugin as it was before; print
+/// them with `FASTTIFF_PRINT_DIGESTS=1`.
+#[test]
+fn z_project_max_and_min_are_unchanged() {
+    // A float stack whose samples are worth taking a maximum of: a hash of
+    // the position and plane, scaled into ±1000 with fractions, with a NaN,
+    // an infinity of each sign and a few exact ties dropped in.
+    let floats = {
+        let (c, z, t) = (2usize, 3usize, 4usize);
+        let opts = WriterOptions::new(W, H, SampleType::F32).metadata(StackMetaWrite::new(c, z));
+        let mut w = TiffWriter::new(Cursor::new(Vec::new()), opts).unwrap();
+        for plane in 0..(t * z * c) as u32 {
+            let px: Vec<f32> = (0..W * H)
+                .map(|i| {
+                    let mut x = (plane * 977 + i * 131 + 7).wrapping_mul(0x9e37_79b9);
+                    x ^= x >> 15;
+                    match (plane + i) % 29 {
+                        3 => f32::NAN,
+                        11 => f32::INFINITY,
+                        17 => f32::NEG_INFINITY,
+                        23 => 42.5,
+                        _ => (x % 2_000_000) as f32 / 1000.0 - 1000.0,
+                    }
+                })
+                .collect();
+            let bytes: Vec<u8> = px.iter().flat_map(|v| v.to_le_bytes()).collect();
+            w.write_frame_bytes(&bytes).unwrap();
+        }
+        let bytes = w.finish().unwrap().into_inner();
+        Document::from_bytes(bytes, "floats.tif".into(), false).unwrap()
+    };
+    let cases: [(&str, Document); 2] = [("u16", stack_u16(2, 3, 4)), ("f32", floats)];
+
+    let print = std::env::var_os("FASTTIFF_PRINT_DIGESTS").is_some();
+    let mut got = Vec::new();
+    for (name, s) in &cases {
+        for (axis, axis_name) in [(0usize, "z"), (1, "t")] {
+            for (method, method_name) in [(0usize, "max"), (2, "min")] {
+                let img = z_project(s, method, axis);
+                // 64-bit FNV-1a over the shape and every sample's bits.
+                let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+                let mut eat = |bs: &[u8]| {
+                    for &b in bs {
+                        h = (h ^ b as u64).wrapping_mul(0x0100_0000_01b3);
+                    }
+                };
+                for n in [img.channels, img.slices, img.frames] {
+                    eat(&(n as u64).to_le_bytes());
+                }
+                for plane in planes_f32(&img) {
+                    plane.iter().for_each(|v| eat(&v.to_bits().to_le_bytes()));
+                }
+                got.push((format!("{name}-{axis_name}{method_name}"), h));
+            }
+        }
+    }
+    if print {
+        for (case, h) in &got {
+            println!("    ({case:?}, {h:#018x}),");
+        }
+    }
+    const DIGESTS: &[(&str, u64)] = &[
+        ("u16-zmax", 0x3906d44856f458b7),
+        ("u16-zmin", 0x05559b6ab3fd6382),
+        ("u16-tmax", 0x4fb8ae55dfb8f1dc),
+        ("u16-tmin", 0xfc2712bbd871f23f),
+        ("f32-zmax", 0xf351b1950e12f835),
+        ("f32-zmin", 0xc88dbfe6aa168e53),
+        ("f32-tmax", 0x1d798a0b4bd38434),
+        ("f32-tmin", 0xc8bff472124198e0),
+    ];
+    for (case, h) in &got {
+        let want = DIGESTS.iter().find(|(n, _)| n == case).map(|&(_, d)| d);
+        assert_eq!(want, Some(*h), "{case}: not what Z Project gave before");
+    }
+}
+
 /// Cancelling stops the run and yields nothing to apply.
 #[test]
 fn a_cancelled_run_returns_cancelled() {
