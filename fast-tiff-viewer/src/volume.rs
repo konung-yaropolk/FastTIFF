@@ -28,6 +28,13 @@
 //! units, so a stack of thin optical sections — fine in x and y, coarse in z —
 //! gives up in-plane detail it has to spare before depth it has little of.
 //!
+//! The reduction is planned once a generation, by the sync, before the first
+//! build is asked for ([`choose_strides`], [`VolumeReduction`]), and every
+//! build of the generation takes its strides from the plan: every timepoint of
+//! a 4D stack comes out the same size, so a step through time refills the
+//! textures rather than replacing them, and what the 3D view will show, and
+//! why it is less than the stack, is known before a build lands.
+//!
 //! The builder is a `LatestWorker` ([`crate::worker`]) over the window's own
 //! stack, shared. A request for another `(generation, time)` replaces the one
 //! waiting and cancels the build under way at its next plane, so scrubbing a 4D
@@ -66,8 +73,97 @@ pub(crate) const MAX_VOLUME_BUDGET: usize = if usize::BITS >= 64 {
     1 << 30
 };
 
-/// A built volume, packed for upload.
-pub(crate) type BuiltVolume = PackedVolume;
+/// A built volume, packed for upload, and what building it took.
+pub struct BuiltVolume {
+    pub packed: PackedVolume,
+    pub stats: BuildStats,
+}
+
+/// What a volume build read, decoded and spent its time on: what tells
+/// whether entering 3D waits on the decoder or on the packing.
+///
+/// Whether it waits on the file is told only for the planes it decodes. A
+/// plane the file already holds as its texture wants it (uncompressed, in the
+/// host's byte order) is borrowed where it lies, in the file's mapping, and
+/// its pages are read off the file only as it is averaged and encoded: those
+/// reads are timed in [`Phases::reduce_encode`], not [`Phases::decode`], and
+/// [`bytes_borrowed`](Self::bytes_borrowed) says how much of a build they
+/// are.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BuildStats {
+    /// IFDs read, one per IFD per source plane: an RGB frame's channels are
+    /// planes of one IFD and read together, so they count once.
+    pub ifd_reads: u64,
+    /// Bytes of samples decoded into buffers. A plane the file already holds
+    /// as its texture wants it is borrowed instead and adds nothing, so an
+    /// uncompressed stack in the host's byte order decodes none.
+    pub bytes_decoded: u64,
+    /// Bytes of samples borrowed where they lie in the file, rather than
+    /// decoded: read off it lazily, as they are averaged and encoded.
+    pub bytes_borrowed: u64,
+    /// Where the time went; `None` in a browser, where there is no clock to
+    /// read (`std::time::Instant::now` panics on `wasm32-unknown-unknown`).
+    pub phases: Option<Phases>,
+}
+
+/// The time a volume build spent in each of its phases.
+///
+/// The first two are summed over the threads that did the work, so on a
+/// build across cores they add up to more than its wall time; their ratio is
+/// how that wall time divides between them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Phases {
+    /// Reading out of the file the source planes that are decoded, and
+    /// decoding them. A plane borrowed where it lies in the file's mapping
+    /// ([`BuildStats::bytes_borrowed`]) costs nothing here: the read hands
+    /// it over untouched.
+    pub decode: std::time::Duration,
+    /// Averaging the planes down (when reduced) and encoding them as texels;
+    /// and for a borrowed plane, reading it off the file too, its pages
+    /// being first touched here — from the OS's cache, or from the disk.
+    pub reduce_encode: std::time::Duration,
+    /// The mip chain and the brick maxima: a pass over the whole volume,
+    /// after the rest. Wall time.
+    pub finish: std::time::Duration,
+}
+
+/// How a volume is reduced to fit, planned once a generation and kept for
+/// every timepoint of it: what the 3D view shows of the stack, and why that
+/// is not all of it. [`Viewer::volume_reduction`](crate::Viewer::volume_reduction)
+/// gives it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VolumeReduction {
+    /// The volume's voxels along x, y and depth.
+    pub dims: (u32, u32, u32),
+    /// How many of the stack's voxels each of its voxels averages, along
+    /// each axis: `(1, 1, 1)` at full size.
+    pub strides: (u32, u32, u32),
+    /// What made it smaller than the stack, if anything did.
+    pub cause: ReductionCause,
+}
+
+/// Why a volume is smaller than the stack, the tightest reason first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReductionCause {
+    /// It is not: every voxel of the stack is in it.
+    None,
+    /// No axis keeps more voxels than twice the screen's longest side, or
+    /// 2048 where that is more. By design, and not worth a word: the detail
+    /// given up is detail the screen could not have shown.
+    Screen,
+    /// The GPU's 3D textures are smaller than the screen would have used.
+    TextureLimit,
+    /// The memory the volume may take on the GPU ran out first.
+    Budget,
+}
+
+impl ReductionCause {
+    /// Whether the user is shown less than the screen could have shown, which
+    /// is worth saying ([`VolumeNote::Subsampled`](crate::VolumeNote)).
+    pub fn worth_a_notice(self) -> bool {
+        matches!(self, ReductionCause::TextureLimit | ReductionCause::Budget)
+    }
+}
 
 /// The most voxels a volume keeps along any axis for `screen` (no cap when
 /// the frontend cannot tell its size): twice the screen's longest side, so a
@@ -94,28 +190,28 @@ pub(crate) struct VolumePlan {
     pub frames: usize,
     /// Timepoint to build in the 4D (`slices > 1`) case; ignored otherwise.
     pub time: usize,
-    /// The GPU's per-axis 3D-texture size limit.
-    pub max_dim: u32,
     /// How the renderer stores the volume's samples.
     pub format: TexelFormat,
-    /// Bytes the volume may take on the GPU, every level of every texture.
-    pub budget: usize,
-    /// The physical size of a voxel along each axis (any unit, only the ratios
-    /// matter), which decides the axis reduced first.
-    pub scale: [f32; 3],
-    /// The most voxels any axis keeps, however much budget is left: about
-    /// what the screen can show, with room to zoom.
-    pub detail_cap: u32,
+    /// How many source voxels each voxel of the volume averages along each
+    /// axis: [`VolumeReduction::strides`], planned once a generation so that
+    /// every timepoint of it is built the same size.
+    pub strides: (u32, u32, u32),
 }
 
-/// How many source voxels per output voxel along each axis, for a volume of
-/// `dims` voxels with `channels` channels stored as `format`.
+/// How to reduce a volume of `dims` voxels with `channels` channels stored as
+/// `format`, and why: how many source voxels per output voxel along each
+/// axis, the volume that leaves, and what made it smaller than the stack.
 ///
-/// Starts from the smallest strides the per-axis texture limit and the detail
-/// cap allow, then grows one stride at a time until the packed volume, its mip
-/// chain included, fits `budget`: always the stride of the axis whose output
-/// voxels are physically finest (`stride × scale`), the larger output winning a
-/// tie, and never one already down to a single voxel.
+/// Starts from the smallest strides the per-axis texture limit `max_dim` and
+/// the detail cap allow, then grows one stride at a time until the packed
+/// volume, its mip chain included, fits `budget`: always the stride of the
+/// axis whose output voxels are physically finest (`stride × scale`), the
+/// larger output winning a tie, and never one already down to a single voxel.
+///
+/// The cause is the tightest of the three: [`ReductionCause::Budget`] if a
+/// stride had to grow, else [`ReductionCause::TextureLimit`] if the texture
+/// limit asked more of some axis than the detail cap did, else
+/// [`ReductionCause::Screen`] if the detail cap reduced anything at all.
 pub(crate) fn choose_strides(
     dims: (u32, u32, u32),
     channels: usize,
@@ -124,14 +220,17 @@ pub(crate) fn choose_strides(
     scale: [f32; 3],
     max_dim: u32,
     detail_cap: u32,
-) -> (u32, u32, u32) {
-    let limit = max_dim.max(64).min(detail_cap.max(64));
+) -> VolumeReduction {
     let dims = [dims.0.max(1), dims.1.max(1), dims.2.max(1)];
-    let mut stride = dims.map(|d| d.div_ceil(limit).max(1));
+    let strides_for = |limit: u32| dims.map(|d| d.div_ceil(limit.max(64)).max(1));
+    let (by_texture, by_screen) = (strides_for(max_dim), strides_for(detail_cap));
+    let start: [u32; 3] = std::array::from_fn(|i| by_texture[i].max(by_screen[i]));
+    let mut stride = start;
     let per_voxel = pack::bytes_per_voxel(channels, format);
     let scale = scale.map(|s| if s.is_finite() && s > 0.0 { s } else { 1.0 });
+    let out = |stride: [u32; 3]| [0, 1, 2].map(|i| dims[i].div_ceil(stride[i]));
     loop {
-        let out = [0, 1, 2].map(|i| dims[i].div_ceil(stride[i]));
+        let out = out(stride);
         let bytes = out.iter().map(|&o| o as f64).product::<f64>() * per_voxel;
         if bytes <= budget as f64 {
             break;
@@ -146,14 +245,29 @@ pub(crate) fn choose_strides(
             None => break,
         }
     }
-    (stride[0], stride[1], stride[2])
+    let cause = if stride != start {
+        ReductionCause::Budget
+    } else if (0..3).any(|i| by_texture[i] > by_screen[i]) {
+        ReductionCause::TextureLimit
+    } else if start != [1; 3] {
+        ReductionCause::Screen
+    } else {
+        ReductionCause::None
+    };
+    let [w, h, d] = out(stride);
+    VolumeReduction {
+        dims: (w, h, d),
+        strides: (stride[0], stride[1], stride[2]),
+        cause,
+    }
 }
 
-/// Build the 3D volume for `plan`, packed for upload. The depth axis is the
-/// whole frame axis in the ordinary case, or (4D, `slices > 1`) the Z axis at
-/// timepoint `plan.time`. All channels share the same reduction, chosen by
-/// [`choose_strides`]. `Ok(None)` when there's no volume to build (or a decode
-/// failed).
+/// Build the 3D volume for `plan`, packed for upload, with what the build
+/// read and where its time went ([`BuildStats`]). The depth axis is the whole
+/// frame axis in the ordinary case, or (4D, `slices > 1`) the Z axis at
+/// timepoint `plan.time`. All channels share the same reduction, the plan's
+/// strides (see [`choose_strides`]). `Ok(None)` when there's no volume to
+/// build (or a decode failed).
 ///
 /// `cancel` is asked before each source plane is read — once per output slice,
 /// and per plane of the several a reduced slice averages — and before the mip
@@ -186,15 +300,8 @@ pub(crate) fn build_volume(
     let ckinds: Vec<ChannelKind> = plan.units[..n].iter().map(|u| u.kind()).collect();
     let affines: Vec<(f32, f32)> = plan.units[..n].iter().map(|u| u.volume_affine()).collect();
 
-    let (sx, sy, sz) = choose_strides(
-        (w, h, depth),
-        n,
-        plan.format,
-        plan.budget,
-        plan.scale,
-        plan.max_dim,
-        plan.detail_cap,
-    );
+    let (sx, sy, sz) = plan.strides;
+    let (sx, sy, sz) = (sx.max(1), sy.max(1), sz.max(1));
     let out = |n: u32, s: u32| n.div_ceil(s);
     let (ow, oh, od) = (out(w, sx), out(h, sy), out(depth, sz));
     let layout = VolumeLayout::new((ow, oh, od), n, plan.format);
@@ -229,6 +336,7 @@ pub(crate) fn build_volume(
         scratch: ReadScratch::default(),
         jobs: Vec::with_capacity(n),
         boxes: SliceBoxes::new(summed, (w, h), (sx, sy), (ow, oh)),
+        tally: Tally::default(),
     };
     let slice =
         |work: &mut SliceWork, (oz, mut slabs): (u32, Vec<&mut [u8]>)| -> anyhow::Result<()> {
@@ -240,8 +348,13 @@ pub(crate) fn build_volume(
                 scratch,
                 jobs,
                 boxes,
+                tally,
             } = work;
+            // Read once at each change of phase: before and after each
+            // plane's decode, and after the slice is written.
+            let mut lap = Lap::start();
             boxes.clear();
+            tally.reduce_encode += lap.lap();
             for k in z_from..z_to {
                 // The step a superseded build still costs: one plane's decode per
                 // task running. `try_for_each` stops handing out slices at the
@@ -281,8 +394,14 @@ pub(crate) fn build_volume(
                 // A plane the file already holds as its texture wants it is read
                 // where it lies — in the mapping, for a file on disk — and the
                 // rest are decoded into this worker's buffers, which the slices
-                // before left the right size.
+                // before left the right size. A borrowed plane is not touched
+                // until it is encoded or averaged below, so the file's pages
+                // behind it are read in that lap, not this one.
                 let planes = decode_jobs(tiff, jobs, None, bufs, scratch)?;
+                tally.decode += lap.lap();
+                tally.ifd_reads += ifds(jobs);
+                tally.bytes_decoded += planes.decoded_bytes(bufs) as u64;
+                tally.bytes_borrowed += planes.borrowed_bytes() as u64;
                 for (c, samples) in planes.views(bufs).enumerate() {
                     if direct {
                         encode_slice(&layout, &mut slabs, c, samples, affines[c]);
@@ -290,9 +409,11 @@ pub(crate) fn build_volume(
                         boxes.add(c, samples);
                     }
                 }
+                tally.reduce_encode += lap.lap();
             }
             if !direct {
                 boxes.write(&layout, &mut slabs, z_to - z_from, &affines);
+                tally.reduce_encode += lap.lap();
             }
             Ok(())
         };
@@ -303,19 +424,22 @@ pub(crate) fn build_volume(
     // split made its own. One in all without threads, where the same closure
     // runs sequentially: identical output, just one core.
     #[cfg(feature = "threads")]
-    let result = {
+    let (result, works) = {
         let idle = std::sync::Mutex::new(Vec::new());
-        tasks.into_par_iter().try_for_each_init(
+        let result = tasks.into_par_iter().try_for_each_init(
             || Lent::from(&idle, new_work),
             |work, task| slice(work, task),
-        )
+        );
+        // Every split has ended and given its `SliceWork` back.
+        (result, idle.into_inner().unwrap_or_else(|e| e.into_inner()))
     };
     #[cfg(not(feature = "threads"))]
-    let result = {
+    let (result, works) = {
         let mut work = new_work();
-        tasks
+        let result = tasks
             .into_iter()
-            .try_for_each(|task| slice(&mut work, task))
+            .try_for_each(|task| slice(&mut work, task));
+        (result, [work])
     };
     if let Err(e) = result {
         if e.is::<Cancelled>() {
@@ -324,10 +448,96 @@ pub(crate) fn build_volume(
         log::warn!("volume build failed: {e:#}");
         return Ok(None);
     }
+    let tally = works.iter().fold(Tally::default(), |sum, w| sum + w.tally);
+    drop(works);
     // The mip chain and brick maxima are a pass over the whole volume.
     cancel.check()?;
+    let mut lap = Lap::start();
     packed.finish();
-    Ok(Some(packed))
+    let finish = lap.lap();
+    Ok(Some(BuiltVolume {
+        packed,
+        stats: BuildStats {
+            ifd_reads: tally.ifd_reads,
+            bytes_decoded: tally.bytes_decoded,
+            bytes_borrowed: tally.bytes_borrowed,
+            phases: Lap::CLOCKED.then_some(Phases {
+                decode: tally.decode,
+                reduce_encode: tally.reduce_encode,
+                finish,
+            }),
+        },
+    }))
+}
+
+/// How many IFDs `jobs` read: one per distinct IFD, as [`decode_jobs`] reads
+/// the planes of one together.
+fn ifds(jobs: &[ChannelJob]) -> u64 {
+    jobs.iter()
+        .enumerate()
+        .filter(|&(i, job)| !jobs[..i].iter().any(|j| j.ifd_idx == job.ifd_idx))
+        .count() as u64
+}
+
+/// What one builder thread counted of the slices it built, added up across
+/// threads at the end of the build into its [`BuildStats`].
+#[derive(Clone, Copy, Default)]
+struct Tally {
+    ifd_reads: u64,
+    bytes_decoded: u64,
+    bytes_borrowed: u64,
+    decode: std::time::Duration,
+    reduce_encode: std::time::Duration,
+}
+
+impl std::ops::Add for Tally {
+    type Output = Tally;
+    fn add(self, other: Tally) -> Tally {
+        Tally {
+            ifd_reads: self.ifd_reads + other.ifd_reads,
+            bytes_decoded: self.bytes_decoded + other.bytes_decoded,
+            bytes_borrowed: self.bytes_borrowed + other.bytes_borrowed,
+            decode: self.decode + other.decode,
+            reduce_encode: self.reduce_encode + other.reduce_encode,
+        }
+    }
+}
+
+/// A stopwatch over one task's phases, read at each change of phase.
+///
+/// Natively it reads [`std::time::Instant`], some tens of nanoseconds a read,
+/// next to the milliseconds a plane's decode takes. In a browser it reads
+/// nothing and every lap is zero: `Instant::now` panics on
+/// `wasm32-unknown-unknown`, and the viewer has no clock of its own there
+/// (the only time it sees is the playback clock the frontend passes in).
+struct Lap {
+    #[cfg(not(target_arch = "wasm32"))]
+    at: std::time::Instant,
+}
+
+impl Lap {
+    /// Whether the laps are real times; false where there is no clock.
+    const CLOCKED: bool = cfg!(not(target_arch = "wasm32"));
+
+    fn start() -> Self {
+        Lap {
+            #[cfg(not(target_arch = "wasm32"))]
+            at: std::time::Instant::now(),
+        }
+    }
+
+    /// The time since the last lap (or the start), starting the next.
+    fn lap(&mut self) -> std::time::Duration {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let now = std::time::Instant::now();
+            let since = now - self.at;
+            self.at = now;
+            since
+        }
+        #[cfg(target_arch = "wasm32")]
+        std::time::Duration::ZERO
+    }
 }
 
 /// Store one source slice of channel `c`, at full size, into its slab of the
@@ -375,12 +585,14 @@ fn encode_slice(
 /// What one builder thread keeps from one output slice to the next, so that a
 /// build allocates per thread rather than per slice: the channels' decode
 /// buffers and scratch, the slice's job list, and — for a reduced volume —
-/// the sums its boxes average.
+/// the sums its boxes average. And what it counted of its slices, so the
+/// counting takes no lock.
 struct SliceWork {
     bufs: ChannelBufs,
     scratch: ReadScratch,
     jobs: Vec<ChannelJob>,
     boxes: SliceBoxes,
+    tally: Tally,
 }
 
 /// A [`SliceWork`] lent to one rayon split, out of the ones not lent now, and

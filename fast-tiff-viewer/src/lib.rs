@@ -170,6 +170,7 @@ pub use notice::{Notice, NoticeKind, ShapeNote, VolumeNote};
 pub use screen::PhysicalPx;
 pub use sync::SyncOutcome;
 pub use viewer::{DecodeMode, Playback, ViewMode, Viewer, VolumeSettings, DEFAULT_FPS};
+pub use volume::{ReductionCause, VolumeReduction};
 
 // Re-exported so a frontend needs only this crate in its imports for the common
 // path; reach for `fast_tiff_lib` / `scivis_render` directly when you need

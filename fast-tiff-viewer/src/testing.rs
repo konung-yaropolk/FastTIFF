@@ -43,23 +43,31 @@ pub fn set_luts(doc: &mut crate::Document, luts: Vec<crate::Lut>) {
     doc.display.set_luts(luts);
 }
 
-/// The 3D volume the view builds of `doc` on a renderer with `caps`, at
-/// `budget` bytes, built where this is called. The counting-allocator suite
-/// (`tests/alloc`) measures what a build allocates; through the view it
-/// would be built on a worker, at a time of the worker's choosing.
+/// A volume built, and what the build read and spent its time on.
+pub use crate::volume::{BuildStats, BuiltVolume, Phases};
+
+/// The 3D volume the view builds of `doc`'s timepoint `time` (of a 4D stack;
+/// `0` otherwise) on a renderer with `caps`, at `budget` bytes, for a screen
+/// of `screen` (its detail cap; [`PhysicalPx::UNKNOWN`](crate::PhysicalPx)
+/// for none), built where this is called, with what the build counted and
+/// timed. The counting-allocator suite (`tests/alloc`) measures what a build
+/// allocates, and the volume bench (`examples/volume_bench.rs`) how long it
+/// takes; through the view it would be built on a worker, at a time of the
+/// worker's choosing.
 pub fn build_volume(
     doc: &crate::Document,
     caps: scivis_render::VolumeCaps,
     budget: usize,
-) -> Option<scivis_render::pack::PackedVolume> {
-    let plan = crate::sync::plan_volume(
-        doc,
-        caps,
-        0,
-        budget,
-        &crate::VolumeSettings::default(),
-        &crate::VolumeInputs::default(),
-    );
+    time: usize,
+    screen: crate::PhysicalPx,
+) -> Option<BuiltVolume> {
+    let inputs = crate::VolumeInputs {
+        screen,
+        ..Default::default()
+    };
+    let view = crate::VolumeSettings::default();
+    let reduction = crate::sync::plan_reduction(doc, caps, budget, &view, &inputs);
+    let plan = crate::sync::plan_volume(doc, caps, time, reduction.strides);
     crate::volume::build_volume(&doc.tiff, &plan, &crate::worker::CancelToken::never()).ok()?
 }
 

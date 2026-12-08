@@ -452,6 +452,44 @@ fn the_2d_3d_switch_keeps_the_frame_and_the_view() {
     assert!(h.shows("Frame 2 / 3") && h.shows("100%"), "{:?}", h.texts());
 }
 
+/// A 3D view that shows less of the stack than the screen could, because the
+/// device's 3D textures are smaller, says so on the status line — how large
+/// the volume is and why — as soon as the switch is synced, and for as long
+/// as the volume is on show. Not over the 2D view, which it says nothing
+/// about.
+#[test]
+fn a_subsampled_volume_is_said_on_the_status_line() {
+    use fast_tiff_viewer::scivis_render::VolumeCaps;
+    let caps = VolumeCaps {
+        max_3d_size: 64,
+        unorm16: true,
+        float32: false,
+    };
+    // Maximized, so the window keeps its size, with room for the line.
+    let mut h = Headless::new(Target::Desktop)
+        .maximized(true)
+        .with_gpu(caps, None);
+    h.open_bytes(stack(200, 100, 3), "wide.tif");
+    h.settle();
+    let said = "3D: showing the stack at 50 × 50 × 3 voxels, each the average of 4 × 2 × 1, \
+                to fit the GPU's largest 3D texture";
+    assert!(!h.shows("3D: showing"), "{:?}", h.texts());
+
+    // The sync that ends the click's frame plans the volume; the frame after
+    // draws the line, under a bar laid out the height it was, and the one
+    // after that has the bar grown around it.
+    h.click_text("3D");
+    h.frames(2);
+    assert!(h.shows(said), "planned, and said: {:?}", h.texts());
+    h.run_until("the volume", |app| app.core.volume_built());
+    h.frame();
+    assert!(h.shows(said), "built, and still said: {:?}", h.texts());
+
+    h.click_text("2D");
+    h.frame();
+    assert!(!h.shows("3D: showing"), "{:?}", h.texts());
+}
+
 // ----------------------------------------------------- the commands' order
 
 /// A wheel notch over the picture is queued by the canvas and applied at

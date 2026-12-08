@@ -3,10 +3,11 @@
 //! Four things in the core are worth a line on a status bar: the document's
 //! shape (its metadata disagrees with its planes, its Z is frozen in 2D, it
 //! has more channels than can be shown), an open that failed, a frame that
-//! could not be decoded, and a 3D volume that could not be shown as built.
-//! They used to share one `Option<String>`, the last writer winning, so a
-//! decode failure wiped the note about mislabelled channels and a volume error
-//! could be hidden by the rule that hid the frozen-Z note in 3D.
+//! could not be decoded, and a 3D volume that could not be shown as built,
+//! or is shown at less than the screen could show of it. They used to share
+//! one `Option<String>`, the last writer winning, so a decode failure wiped
+//! the note about mislabelled channels and a volume error could be hidden by
+//! the rule that hid the frozen-Z note in 3D.
 //!
 //! Held by kind instead ([`NoticeKind`]): a notice is replaced only by
 //! another of its own kind, and cleared when it stops applying. When that is
@@ -16,6 +17,7 @@
 
 use crate::display::Dims;
 use crate::viewer::ViewMode;
+use crate::volume::{ReductionCause, VolumeReduction};
 use scivis_render::MAX_CHANNELS;
 use std::fmt;
 
@@ -57,9 +59,9 @@ pub enum Notice {
     /// The frame on screen could not be decoded, for the reason given. Until a
     /// frame is decoded for the screen, or another document is opened.
     DecodeFailed(String),
-    /// The 3D view could not show the volume as it was built. See
-    /// [`VolumeNote`] for how long each lasts; shown only over the 3D view,
-    /// which is all it is about.
+    /// The 3D view could not show the volume as it was built, or shows less
+    /// of the stack than the screen could. See [`VolumeNote`] for how long
+    /// each lasts; shown only over the 3D view, which is all it is about.
     Volume(VolumeNote),
     /// The document's shape. Set when a document is installed or its axes
     /// are reassigned, for as long as that interpretation stands; shown only
@@ -104,7 +106,8 @@ impl fmt::Display for Notice {
     }
 }
 
-/// Why the 3D view is not showing the volume as built.
+/// Why the 3D view is not showing the volume as built, or not all of the
+/// stack.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum VolumeNote {
     /// The volume did not fit in GPU memory and is being rebuilt at no more
@@ -117,6 +120,13 @@ pub enum VolumeNote {
     NoRoom(String),
     /// The upload failed another way, for the reason given. Likewise.
     Failed(String),
+    /// The volume is planned smaller than the screen could show, to fit the
+    /// GPU's memory or its 3D textures ([`ReductionCause::worth_a_notice`]):
+    /// each of its voxels is the average of several of the stack's. Said as
+    /// soon as it is planned, before the build lands, and until another
+    /// volume is to be built. A reduction to what the screen can show is by
+    /// design and not said.
+    Subsampled(VolumeReduction),
 }
 
 impl fmt::Display for VolumeNote {
@@ -132,6 +142,18 @@ impl fmt::Display for VolumeNote {
                 )
             }
             VolumeNote::Failed(why) => write!(f, "3D: {why}"),
+            VolumeNote::Subsampled(r) => {
+                let ((w, h, d), (sx, sy, sz)) = (r.dims, r.strides);
+                let why = match r.cause {
+                    ReductionCause::TextureLimit => "to fit the GPU's largest 3D texture",
+                    _ => "to fit the GPU memory set aside for it",
+                };
+                write!(
+                    f,
+                    "3D: showing the stack at {w} × {h} × {d} voxels, each the average of \
+                     {sx} × {sy} × {sz}, {why}"
+                )
+            }
         }
     }
 }
@@ -253,13 +275,31 @@ impl Notices {
     }
 
     /// A volume reached the GPU: a note that none is shown no longer applies.
-    /// A reduced one still does — what reached it is the reduced copy.
+    /// A reduced or subsampled one still does — what reached it is the
+    /// reduced copy.
     pub(crate) fn volume_uploaded(&mut self) {
         if !matches!(
             self.get(NoticeKind::Volume),
-            Some(Notice::Volume(VolumeNote::Reduced))
+            Some(Notice::Volume(
+                VolumeNote::Reduced | VolumeNote::Subsampled(_)
+            ))
         ) {
             self.clear(NoticeKind::Volume);
+        }
+    }
+
+    /// A volume generation was planned to `reduction`: said if it shows less
+    /// than the screen could ([`VolumeNote::Subsampled`]). Not over a note
+    /// that the last upload ran out of memory, which is what planned this
+    /// one smaller and says so already; and nothing in its place when there
+    /// is nothing to say, for the note of the last volume went when another
+    /// was to be built ([`volume_replaced`](Self::volume_replaced)).
+    pub(crate) fn volume_planned(&mut self, reduction: VolumeReduction) {
+        if !reduction.cause.worth_a_notice() {
+            return;
+        }
+        if self.get(NoticeKind::Volume).is_none() {
+            self.set(Notice::Volume(VolumeNote::Subsampled(reduction)));
         }
     }
 

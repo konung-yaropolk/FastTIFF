@@ -253,10 +253,12 @@ fn volume_cases(doc: &Document, h: &mut Fnv) -> usize {
     let mut cases = 0;
     for time in times {
         for (caps, reduce) in [(full, true), (halves, false)] {
-            let plan =
-                crate::sync::plan_volume(doc, caps, time, DEFAULT_VOLUME_BUDGET, &view, &inputs);
-            let built =
-                build_volume(&doc.tiff, &plan, &CancelToken::never()).expect("not cancelled");
+            let full =
+                crate::sync::plan_reduction(doc, caps, DEFAULT_VOLUME_BUDGET, &view, &inputs);
+            let plan = crate::sync::plan_volume(doc, caps, time, full.strides);
+            let built = build_volume(&doc.tiff, &plan, &CancelToken::never())
+                .expect("not cancelled")
+                .map(|b| b.packed);
             digest_volume(&built, h);
             cases += 1;
             if reduce {
@@ -271,16 +273,17 @@ fn volume_cases(doc: &Document, h: &mut Fnv) -> usize {
                         plan.units.len().min(scivis_render::MAX_CHANNELS),
                         p.layout.format,
                     );
-                let small = crate::sync::plan_volume(
+                let small = crate::sync::plan_reduction(
                     doc,
                     caps,
-                    time,
                     ((bytes / 5.0) as usize).max(1),
                     &view,
                     &inputs,
                 );
-                let reduced =
-                    build_volume(&doc.tiff, &small, &CancelToken::never()).expect("not cancelled");
+                let small = crate::sync::plan_volume(doc, caps, time, small.strides);
+                let reduced = build_volume(&doc.tiff, &small, &CancelToken::never())
+                    .expect("not cancelled")
+                    .map(|b| b.packed);
                 digest_volume(&reduced, h);
                 cases += 1;
             }

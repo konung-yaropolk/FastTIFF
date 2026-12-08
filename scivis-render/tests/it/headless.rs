@@ -242,6 +242,164 @@ pub fn wgpu() -> Option<&'static Wgpu> {
     device.as_ref()
 }
 
+/// How long a volume takes to reach the GPU and to be drawn, which the
+/// volume bench (fast-tiff-viewer's `examples/volume_bench.rs`, which builds
+/// volumes and has no GPU) cannot measure: a first upload, which makes the
+/// textures and fills them in 32 MiB slabs, each submitted; a refill of the
+/// same shape, which a 4D timepoint step costs; and the first frame drawn
+/// after it, a MIP at 1920 x 1080 within the frame's sample budget, as the
+/// app draws it. Each to the GPU's finish. A one-channel 16-bit volume of
+/// 256 MiB and of 768 MiB, its mip chain included; five rounds, the sizes
+/// alternating; medians.
+///
+/// A timing, not a check: run it release, with the output shown.
+///
+/// ```text
+/// cargo test --release -p scivis-render --test it volume_upload_timings -- --ignored --nocapture
+/// ```
+#[cfg(feature = "backend-wgpu")]
+#[test]
+#[ignore = "a timing, not a check: run it release with --ignored --nocapture"]
+fn volume_upload_timings() {
+    use scivis_render::pack::{PackedVolume, TexelFormat, VolumeLayout};
+    use scivis_render::{
+        wgpu_backend, ImageRenderer as _, VolumeInterp, VolumeRender, VolumeRenderer as _,
+    };
+    use std::time::{Duration, Instant};
+
+    const ROUNDS: usize = 5;
+    const SCREEN: (u32, u32) = (1920, 1080);
+    let _gpu = exclusive();
+    let Some(gpu) = wgpu() else { return };
+    let wait = || {
+        gpu.device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .expect("the GPU finished");
+    };
+    // 1024 x 1024 at 16 bits is 2 MiB a slice, and the mip chain adds a
+    // seventh: the depth that makes `mib` of it all.
+    let volume = |mib: usize| {
+        let depth = ((mib as f64 * 7.0 / 8.0) / 2.0).round() as u32;
+        let layout = VolumeLayout::new((1024, 1024, depth), 1, TexelFormat::Unorm16);
+        let mut volume = PackedVolume::new(layout);
+        // Written, as a build writes it, so no page reads as untouched.
+        for level in volume.level0_mut() {
+            for (i, b) in level.iter_mut().enumerate() {
+                *b = (i as u32).wrapping_mul(2_654_435_761).to_le_bytes()[3];
+            }
+        }
+        volume.finish();
+        volume
+    };
+    let volumes = [volume(256), volume(768)];
+    let format = wgpu::TextureFormat::Rgba8Unorm;
+    let mut r =
+        wgpu_backend::ImageRenderResources::new(gpu.device.clone(), gpu.queue.clone(), format);
+    r.upload_lut(0, &crate::scene::lut(|t| [t, t, t]));
+    r.set_volume_interp(VolumeInterp::Linear);
+    r.set_volume_target(SCREEN.0, SCREEN.1, 1);
+    let target = gpu.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("volume timing target"),
+        size: wgpu::Extent3d {
+            width: SCREEN.0,
+            height: SCREEN.1,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    });
+    let attachment = target.create_view(&Default::default());
+    let frame = |r: &mut wgpu_backend::ImageRenderResources| {
+        let started = Instant::now();
+        let mut encoder = gpu.device.create_command_encoder(&Default::default());
+        r.prepare_volume(&mut encoder);
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("volume timing"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &attachment,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                    depth_slice: None,
+                })],
+                depth_stencil_attachment: None,
+                occlusion_query_set: None,
+                timestamp_writes: None,
+                multiview_mask: None,
+            });
+            r.paint_volume(&mut pass);
+        }
+        gpu.queue.submit([encoder.finish()]);
+        wait();
+        started.elapsed()
+    };
+    // [size][first upload, refill, first frame, the frame after]
+    let mut times: [[Vec<Duration>; 4]; 2] = Default::default();
+    for _ in 0..ROUNDS {
+        for (v, volume) in volumes.iter().enumerate() {
+            r.release_volume();
+            wait();
+            let started = Instant::now();
+            r.upload_packed_volume(volume).expect("the volume fits");
+            wait();
+            times[v][0].push(started.elapsed());
+            let started = Instant::now();
+            r.upload_packed_volume(volume).expect("the volume fits");
+            wait();
+            times[v][1].push(started.elapsed());
+            let (w, h, d) = volume.layout.dims;
+            let longest = w.max(h).max(d) as f32;
+            r.set_volume_params(scivis_render::VolumeParams {
+                num_channels: 1,
+                aspect: SCREEN.0 as f32 / SCREEN.1 as f32,
+                box_he: [w, h, d].map(|n| 0.5 * n as f32 / longest),
+                max_steps: scivis_render::max_steps(
+                    (SCREEN.0 * SCREEN.1) as f64,
+                    1,
+                    VolumeInterp::Linear,
+                ),
+                ..crate::scene::volume_params(VolumeRender::Mip, 2.0, crate::scene::ALL)
+            });
+            times[v][2].push(frame(&mut r));
+            times[v][3].push(frame(&mut r));
+        }
+    }
+    r.release_volume();
+    wait();
+    let median = |v: &[Duration]| {
+        let mut v = v.to_vec();
+        v.sort();
+        v[v.len() / 2]
+    };
+    let ms = |d: Duration| d.as_secs_f64() * 1e3;
+    say(format_args!(
+        "volume upload timings, {ROUNDS} rounds, medians, to the GPU's finish:"
+    ));
+    for (v, volume) in volumes.iter().enumerate() {
+        let bytes = volume.layout.total_bytes();
+        let [first, refill, drawn, again] = times[v].each_ref().map(|t| median(t));
+        say(format_args!(
+            "  {:.0} MiB {:?}: first upload {:.0} ms ({:.0} MiB/s), refill {:.0} ms \
+             ({:.0} MiB/s), first frame {:.0} ms, the next {:.0} ms",
+            bytes as f64 / (1u64 << 20) as f64,
+            volume.layout.dims,
+            ms(first),
+            bytes as f64 / (1u64 << 20) as f64 / first.as_secs_f64(),
+            ms(refill),
+            bytes as f64 / (1u64 << 20) as f64 / refill.as_secs_f64(),
+            ms(drawn),
+            ms(again),
+        ));
+    }
+}
+
 #[cfg(all(feature = "backend-glow", windows))]
 mod platform {
     use std::ffi::{c_void, CStr};

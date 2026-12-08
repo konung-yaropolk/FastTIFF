@@ -322,7 +322,9 @@ fn building_a_volume_of_an_uncompressed_stack_copies_no_plane() {
         unorm16: true,
         float32: true,
     };
-    let built = fast_tiff_viewer::testing::build_volume(&doc, caps, usize::MAX).expect("built");
+    let screen = fast_tiff_viewer::PhysicalPx::UNKNOWN;
+    let build = || fast_tiff_viewer::testing::build_volume(&doc, caps, usize::MAX, 0, screen);
+    let built = build().expect("built").packed;
     assert_eq!(built.layout.dims, (w, h, planes as u32), "at full size");
     let layout = built.layout.clone();
     drop(built);
@@ -331,7 +333,7 @@ fn building_a_volume_of_an_uncompressed_stack_copies_no_plane() {
         empty.finish();
     });
     let building = allocations(plane / 2, || {
-        fast_tiff_viewer::testing::build_volume(&doc, caps, usize::MAX);
+        build();
     });
     assert_eq!(
         building, packing,

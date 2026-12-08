@@ -108,6 +108,45 @@ fn an_upload_clears_what_said_no_volume_is_shown() {
     );
 }
 
+fn reduced_by(cause: ReductionCause) -> VolumeReduction {
+    VolumeReduction {
+        dims: (1024, 1024, 69),
+        strides: (4, 4, 1),
+        cause,
+    }
+}
+
+/// A volume planned smaller than the screen could show is said as soon as it
+/// is planned, and stays said once it is up: what reached the GPU is the
+/// subsampled one. One reduced to what the screen shows is by design, and
+/// not said; nor is one planned smaller because the last ran out of memory,
+/// which that note says already.
+#[test]
+fn a_volume_planned_smaller_than_the_screen_could_show_is_said_until_replaced() {
+    for cause in [ReductionCause::Budget, ReductionCause::TextureLimit] {
+        let mut n = Notices::default();
+        n.volume_planned(reduced_by(cause));
+        let said = Some(Notice::Volume(VolumeNote::Subsampled(reduced_by(cause))));
+        assert_eq!(n.get(NoticeKind::Volume), said.as_ref());
+        n.volume_uploaded();
+        assert_eq!(n.get(NoticeKind::Volume), said.as_ref(), "{cause:?}");
+        n.volume_replaced();
+        assert_eq!(n.get(NoticeKind::Volume), None);
+    }
+    for cause in [ReductionCause::None, ReductionCause::Screen] {
+        let mut n = Notices::default();
+        n.volume_planned(reduced_by(cause));
+        assert_eq!(n.get(NoticeKind::Volume), None, "{cause:?}");
+    }
+    let mut n = Notices::default();
+    n.set(Notice::Volume(VolumeNote::Reduced));
+    n.volume_planned(reduced_by(ReductionCause::Budget));
+    assert_eq!(
+        n.get(NoticeKind::Volume),
+        Some(&Notice::Volume(VolumeNote::Reduced))
+    );
+}
+
 /// The frozen-Z note stands down in 3D, which shows every slice; a note about
 /// the 3D view stands down in 2D, which it says nothing about. The rest apply
 /// to both — a mismatch between the metadata and the file above all, which
@@ -123,6 +162,7 @@ fn each_notice_shows_over_the_views_it_is_about() {
         VolumeNote::Reduced,
         VolumeNote::NoRoom("oom".into()),
         VolumeNote::Failed("lost".into()),
+        VolumeNote::Subsampled(reduced_by(ReductionCause::Budget)),
     ] {
         let n = Notice::Volume(note);
         assert!(!n.applies_to(ViewMode::Movie), "{n:?}");
@@ -167,6 +207,17 @@ fn each_notice_reads_as_it_did() {
     assert_eq!(
         Notice::Volume(VolumeNote::Failed("device lost".into())).to_string(),
         "3D: device lost"
+    );
+    let said = |cause| Notice::Volume(VolumeNote::Subsampled(reduced_by(cause))).to_string();
+    assert_eq!(
+        said(ReductionCause::Budget),
+        "3D: showing the stack at 1024 × 1024 × 69 voxels, each the average of 4 × 4 × 1, \
+         to fit the GPU memory set aside for it"
+    );
+    assert_eq!(
+        said(ReductionCause::TextureLimit),
+        "3D: showing the stack at 1024 × 1024 × 69 voxels, each the average of 4 × 4 × 1, \
+         to fit the GPU's largest 3D texture"
     );
     assert_eq!(
         Notice::Shape(ShapeNote::TooManyChannels(9)).to_string(),

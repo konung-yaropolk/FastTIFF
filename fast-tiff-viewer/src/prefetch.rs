@@ -124,6 +124,17 @@ pub(crate) enum Samples<'a> {
     F32(&'a [f32]),
 }
 
+impl Samples<'_> {
+    /// Bytes these samples occupy, as [`Decoded::bytes`].
+    pub(crate) fn bytes(self) -> usize {
+        match self {
+            Samples::U8(s) => std::mem::size_of_val(s),
+            Samples::U16(s) => std::mem::size_of_val(s),
+            Samples::F32(s) => std::mem::size_of_val(s),
+        }
+    }
+}
+
 /// A sample type a channel's texture holds, as a [`Decoded`] buffer and as
 /// borrowed [`Samples`].
 trait Lane: bytemuck::Pod + Default + Send + Sync {
@@ -250,6 +261,27 @@ impl Planes<'_> {
     #[cfg(test)]
     pub(crate) fn is_file(&self, i: usize) -> bool {
         self.got[i].1.is_some()
+    }
+
+    /// The bytes of samples the read decoded into `bufs`, the buffers it was
+    /// given: every job's but those borrowed from the file.
+    pub(crate) fn decoded_bytes(&self, bufs: &ChannelBufs) -> usize {
+        self.got
+            .iter()
+            .filter(|(_, file)| file.is_none())
+            .map(|&(channel, _)| bufs.get(channel).bytes())
+            .sum()
+    }
+
+    /// The bytes of samples borrowed from the file rather than decoded. The
+    /// read did not touch them: from a mapping, they come off the file only
+    /// when whoever holds these planes first reads them.
+    pub(crate) fn borrowed_bytes(&self) -> usize {
+        self.got
+            .iter()
+            .filter_map(|&(_, file)| file)
+            .map(Samples::bytes)
+            .sum()
     }
 
     /// Make every job's buffer hold its samples, copying the ones borrowed

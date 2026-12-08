@@ -27,7 +27,7 @@ use crate::frame::{FrameInputs, ImageInputs, VolumeInputs};
 use crate::histogram::{self, Binning, HistogramSource};
 use crate::notice::{Notice, Notices, VolumeNote};
 use crate::prefetch::{build_jobs, decode_jobs, ChannelJob, Decoded, PrefetchResult, Samples};
-use crate::residency::{Residency, VolumeResidency};
+use crate::residency::{Planned, Residency, VolumeResidency};
 use crate::roi::{self, Roi, Serving};
 use crate::viewer::{DecodeMode, ViewMode, Viewer, VolumeSettings};
 use crate::volume::VolumePlan;
@@ -871,12 +871,23 @@ fn sync_volume<R: VolumeRenderer>(
     }
 
     if res.built_frame != Some(time) {
-        // The driver is asked what is free once a generation, not once a
-        // frame: it can cost a system call or two.
-        let budget = *res.planned_budget.get_or_insert_with(|| {
-            volume_budget(renderer.volume_memory_available(), res.budget_cap)
-        });
-        let plan = plan_volume(loaded, renderer.volume_caps(), time, budget, view, inputs);
+        // Planned once a generation, not once a frame or a build: the driver
+        // is asked what is free (it can cost a system call or two), and the
+        // reduction worked out, before the first build is asked for. Every
+        // timepoint is then built to it, whatever the view's scale or the
+        // screen do meanwhile, and what the view will show is said before
+        // it lands.
+        let caps = renderer.volume_caps();
+        let planned = match res.planned {
+            Some(planned) => planned,
+            None => {
+                let budget = volume_budget(renderer.volume_memory_available(), res.budget_cap);
+                let reduction = plan_reduction(loaded, caps, budget, view, inputs);
+                notices.volume_planned(reduction);
+                *res.planned.insert(Planned { budget, reduction })
+            }
+        };
+        let plan = plan_volume(loaded, caps, time, planned.reduction.strides);
         let mut handled = false;
         // Started on first 3D use, over the same stack as the window — so a
         // stack held in memory gets one too.
@@ -884,7 +895,8 @@ fn sync_volume<R: VolumeRenderer>(
             if let Some(built) = builder.take_matching(res.generation, time) {
                 let generation = res.generation;
                 if let Some(volume) = built {
-                    upload_volume(renderer, &volume, res, notices);
+                    log_build(&volume, time);
+                    upload_volume(renderer, &volume.packed, res, notices);
                 }
                 // Mark built even on failure so we don't retry every frame (the
                 // canvas just stays black) — unless the upload ran out of
@@ -911,7 +923,8 @@ fn sync_volume<R: VolumeRenderer>(
             let generation = res.generation;
             let inline = CancelToken::never();
             if let Ok(Some(volume)) = crate::volume::build_volume(&loaded.tiff, &plan, &inline) {
-                upload_volume(renderer, &volume, res, notices);
+                log_build(&volume, time);
+                upload_volume(renderer, &volume.packed, res, notices);
             }
             if res.generation == generation {
                 res.built_frame = Some(time);
@@ -1014,17 +1027,56 @@ fn ray_march_params(
 /// Snapshot everything the volume builder needs (see [`VolumePlan`]): the
 /// dimensions come from the stack's (possibly manually overridden) metadata so a
 /// channels/frames swap is honored, `time` is the 4D timepoint to build,
-/// `budget` the bytes it may take on the GPU, `caps` what the renderer can
-/// hold of it and how it stores it, and the detail worth keeping is bounded
-/// by the screen `inputs` gives.
+/// `caps` how the renderer stores it, and `strides` the reduction planned for
+/// the generation ([`plan_reduction`]).
 pub(crate) fn plan_volume(
     loaded: &Document,
     caps: VolumeCaps,
     time: usize,
+    strides: (u32, u32, u32),
+) -> VolumePlan {
+    let dims = loaded.display.dims();
+    VolumePlan {
+        format: volume_format(loaded, caps),
+        units: loaded.display.settings().iter().map(|s| s.units).collect(),
+        rgb: loaded.display.layout().shown_as_rgb(),
+        channels: dims.channels,
+        slices: dims.slices,
+        frames: dims.frames,
+        time,
+        strides,
+    }
+}
+
+/// How the volume of `loaded` is reduced to fit, and why (see
+/// [`crate::volume::choose_strides`]): in `budget` bytes on a renderer with
+/// `caps`, giving up first the axis `view`'s voxel scale says is finest,
+/// and keeping no more detail than the screen `inputs` gives can use. Of the
+/// volume [`crate::volume::build_volume`] builds: the frame's width and
+/// height, the volume's depth, and a channel per display channel, up to
+/// [`MAX_CHANNELS`].
+pub(crate) fn plan_reduction(
+    loaded: &Document,
+    caps: VolumeCaps,
     budget: usize,
     view: &VolumeSettings,
     inputs: &VolumeInputs,
-) -> VolumePlan {
+) -> crate::volume::VolumeReduction {
+    let (w, h) = loaded.dimensions().unwrap_or((0, 0));
+    crate::volume::choose_strides(
+        (w, h, loaded.volume_depth()),
+        loaded.display.channel_count().min(MAX_CHANNELS),
+        volume_format(loaded, caps),
+        budget,
+        view.scale,
+        caps.max_3d_size,
+        crate::volume::detail_cap(inputs.screen),
+    )
+}
+
+/// The texel format a volume of `loaded`'s channels is stored in on a
+/// renderer with `caps`: the one every channel's kind fits.
+fn volume_format(loaded: &Document, caps: VolumeCaps) -> scivis_render::pack::TexelFormat {
     // The volume format each channel's kind maps to, on the stack: bounded by
     // MAX_CHANNELS, and asked for on every 3D frame a build is outstanding.
     let masks = loaded.display.masks();
@@ -1033,20 +1085,22 @@ pub(crate) fn plan_volume(
         *slot = kind.volume_kind();
     }
     let volume_kinds = &volume_kinds[..masks.len()];
-    let dims = loaded.display.dims();
-    VolumePlan {
-        format: caps.texel_format(scivis_render::pack::common_kind(volume_kinds)),
-        units: loaded.display.settings().iter().map(|s| s.units).collect(),
-        rgb: loaded.display.layout().shown_as_rgb(),
-        channels: dims.channels,
-        slices: dims.slices,
-        frames: dims.frames,
-        time,
-        max_dim: caps.max_3d_size,
-        budget,
-        scale: view.scale,
-        detail_cap: crate::volume::detail_cap(inputs.screen),
-    }
+    caps.texel_format(scivis_render::pack::common_kind(volume_kinds))
+}
+
+/// Say at debug level what building `volume` (of timepoint `time`) took:
+/// where entering 3D spends its time, for whoever runs with the log on.
+fn log_build(volume: &crate::volume::BuiltVolume, time: usize) {
+    let stats = &volume.stats;
+    log::debug!(
+        "3D volume {:?} (timepoint {time}) built: {} IFD reads, {} bytes decoded, \
+         {} borrowed from the file, {:?}",
+        volume.packed.layout.dims,
+        stats.ifd_reads,
+        stats.bytes_decoded,
+        stats.bytes_borrowed,
+        stats.phases
+    );
 }
 
 /// The share of the GPU memory the renderer reports free that a volume may
@@ -1075,7 +1129,7 @@ pub(crate) fn volume_budget(free: Option<u64>, cap: Option<usize>) -> usize {
 /// smallest budget there is.
 fn upload_volume<R: VolumeRenderer>(
     renderer: &mut R,
-    volume: &crate::volume::BuiltVolume,
+    volume: &scivis_render::pack::PackedVolume,
     res: &mut VolumeResidency,
     notices: &mut Notices,
 ) {

@@ -224,6 +224,11 @@ fn uploaded_a_volume(_: &Viewer, calls: &[Call]) -> bool {
     !volume_uploads(calls).is_empty()
 }
 
+/// The budget planned for the volume generation on show.
+fn budget_planned(viewer: &Viewer) -> Option<usize> {
+    viewer.residency.volume.planned.map(|p| p.budget)
+}
+
 /// The first sync of a document gives back whatever volume the renderer
 /// held, sizes the textures to the frame, uploads every LUT and then the
 /// frame's planes, and last gives the shader the windows and the view.
@@ -579,7 +584,7 @@ fn the_volume_is_built_to_half_the_free_memory_and_set_every_frame() {
         let mut inputs = FrameInputs::default();
         inputs.volume.downscale = 2;
         let calls = sync_until(&mut viewer, &mut r, &inputs, uploaded_a_volume);
-        assert_eq!(viewer.residency.volume.planned_budget, Some(budget));
+        assert_eq!(budget_planned(&viewer), Some(budget));
         assert!(uploads(&calls).is_empty(), "no 2D planes in 3D");
         assert_eq!(
             calls
@@ -680,7 +685,7 @@ fn a_volume_refused_late_is_rebuilt_at_half_its_size() {
     let identity = viewer.volume_identity();
     let generation = viewer.residency.volume.generation;
     assert_eq!(
-        viewer.residency.volume.planned_budget,
+        budget_planned(&viewer),
         Some(crate::volume::MAX_VOLUME_BUDGET.min(2 << 30))
     );
 
@@ -701,7 +706,7 @@ fn a_volume_refused_late_is_rebuilt_at_half_its_size() {
     );
 
     let calls = sync_until(&mut viewer, &mut r, &inputs, uploaded_a_volume);
-    assert_eq!(viewer.residency.volume.planned_budget, Some(256 * MB));
+    assert_eq!(budget_planned(&viewer), Some(256 * MB));
     assert_eq!(r.memory_asks.get(), 2, "asked again for the rebuild, once");
     assert_eq!(volume_uploads(&calls).len(), 1);
     assert!(viewer.volume_built());
@@ -768,14 +773,25 @@ fn an_upload_out_of_memory_is_retried_at_half_or_given_up() {
     let mut r = Recorder::default();
     let mut res = VolumeResidency::default();
     res.built_frame = Some(0);
-    res.planned_budget = Some(1 << 30);
+    res.planned = Some(crate::residency::Planned {
+        budget: 1 << 30,
+        reduction: crate::volume::choose_strides(
+            (1024, 1024, 64),
+            1,
+            TexelFormat::Unorm8,
+            1 << 30,
+            [1.0; 3],
+            2048,
+            u32::MAX,
+        ),
+    });
     let generation = res.generation;
     let mut notices = Notices::default();
     r.upload_results.push_back(oom());
     upload_volume(&mut r, &big, &mut res, &mut notices);
     assert_ne!(res.generation, generation, "rebuilt");
     assert_eq!(
-        (res.budget_cap, res.built_frame, res.planned_budget),
+        (res.budget_cap, res.built_frame, res.planned),
         (Some(big_bytes / 2), None, None)
     );
     assert_eq!(
@@ -902,7 +918,8 @@ fn the_budget_is_half_the_free_memory_within_bounds_and_the_cap() {
 }
 
 /// The plan takes from the renderer only how it stores a volume and its 3D
-/// limit; the rest is the document's, the view's and the screen's.
+/// limit; the rest is the document's, the view's and the screen's. The
+/// strides are the generation's, planned once ([`plan_reduction`]).
 #[test]
 fn the_plan_takes_the_format_and_the_limit_from_the_caps() {
     let viewer = opened();
@@ -914,10 +931,10 @@ fn the_plan_takes_the_format_and_the_limit_from_the_caps() {
         unorm16: true,
         float32: true,
     };
-    let plan = plan_volume(doc, glow, 1, 64 * MB, &view, &inputs);
+    let plan = plan_volume(doc, glow, 1, (2, 1, 3));
     assert_eq!(
-        (plan.format, plan.max_dim, plan.budget, plan.time),
-        (TexelFormat::Unorm16, 2048, 64 * MB, 1)
+        (plan.format, plan.strides, plan.time),
+        (TexelFormat::Unorm16, (2, 1, 3), 1)
     );
     assert_eq!(
         (plan.channels, plan.slices, plan.frames, plan.rgb),
@@ -928,8 +945,29 @@ fn the_plan_takes_the_format_and_the_limit_from_the_caps() {
         unorm16: false,
         float32: false,
     };
-    let plan = plan_volume(doc, small, 0, 64 * MB, &view, &inputs);
-    assert_eq!((plan.format, plan.max_dim), (TexelFormat::Float16, 256));
+    let plan = plan_volume(doc, small, 0, (1, 1, 1));
+    assert_eq!(plan.format, TexelFormat::Float16);
+    // The reduction: of the frame's width and height, the volume's depth,
+    // and every channel, as the device stores them, within its limit.
+    let reduction = plan_reduction(doc, glow, 64 * MB, &view, &inputs);
+    assert_eq!(
+        reduction,
+        crate::volume::choose_strides(
+            (W, H, 3),
+            2,
+            TexelFormat::Unorm16,
+            64 * MB,
+            view.scale,
+            2048,
+            u32::MAX
+        )
+    );
+    assert_eq!(
+        (reduction.dims, reduction.cause),
+        ((W, H, 3), crate::ReductionCause::None)
+    );
+    let tiny = plan_reduction(doc, glow, 1024, &view, &inputs);
+    assert_eq!(tiny.cause, crate::ReductionCause::Budget);
 }
 
 /// Each kind of sample goes to its own texture, in that texture's units: an
@@ -1083,6 +1121,133 @@ fn a_volume_through_time_is_rebuilt_from_each_timepoint() {
     for _ in 0..3 {
         viewer.sync(&mut r, &inputs);
         assert!(volume_uploads(&r.take()).is_empty(), "built once");
+    }
+}
+
+/// Every timepoint of a 4D stack is built at the reduction planned for the
+/// first: the strides are planned once a generation, not once a build, so a
+/// scrub through five timepoints refills textures of one shape however the
+/// view's voxel scale (which decides the axis given up first) moves
+/// meanwhile. Planned once a build, the second timepoint came back another
+/// shape, and its upload replaced the textures instead of refilling them.
+#[test]
+fn a_scrub_through_time_keeps_the_reduction_planned_for_the_first_timepoint() {
+    // One channel, four slices, five timepoints, 32 x 16: some 4.7 KB with
+    // its mips, against a budget of 2 KB.
+    let mut viewer = opened_as(SampleType::U16, 1, 4, 5);
+    viewer.view_mode = ViewMode::Volume;
+    viewer.residency.volume.budget_cap = Some(2048);
+    let mut r = Recorder::default();
+    let inputs = FrameInputs::default();
+    let calls = sync_until(&mut viewer, &mut r, &inputs, uploaded_a_volume);
+    let (first, ..) = the_volume(&calls);
+    assert!(first != (W, H, 4), "reduced: {first:?}");
+    for t in 1..5 {
+        // Finest in z, then in x and y: a fresh plan would give up the other
+        // axis first.
+        viewer.volume.scale = if t % 2 == 1 {
+            [10.0, 10.0, 1.0]
+        } else {
+            [1.0, 1.0, 10.0]
+        };
+        viewer.document_mut().unwrap().set_frame(t);
+        let calls = sync_until(&mut viewer, &mut r, &inputs, uploaded_a_volume);
+        let (dims, ..) = the_volume(&calls);
+        assert_eq!(dims, first, "timepoint {t}");
+        assert_eq!(viewer.volume_reduction().map(|r| r.dims), Some(first));
+    }
+    assert_eq!(r.memory_asks.get(), 1, "the free memory, asked once");
+}
+
+/// A `w` x `h` 8-bit stack of `frames` frames, open in the 3D view.
+fn opened_in_3d(w: u32, h: u32, frames: u32) -> Viewer {
+    let opts = WriterOptions::new(w, h, SampleType::U8);
+    let mut writer = TiffWriter::new(std::io::Cursor::new(Vec::new()), opts).unwrap();
+    for f in 0..frames {
+        writer
+            .write_frame_u8(&vec![f as u8 * 50 + 7; (w * h) as usize])
+            .unwrap();
+    }
+    let mut viewer = Viewer::new();
+    let bytes = writer.finish().unwrap().into_inner();
+    viewer.load_bytes(bytes, "wide.tif".into()).unwrap();
+    viewer.view_mode = ViewMode::Volume;
+    viewer
+}
+
+/// The 3D view's notes, as a frontend lists them.
+fn volume_notes(viewer: &Viewer) -> Vec<VolumeNote> {
+    viewer
+        .notices()
+        .filter_map(|n| match n {
+            Notice::Volume(v) => Some(v.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A volume over its budget is said to be subsampled as soon as the sync has
+/// planned it, before its build lands: how large it will be, how many of
+/// the stack's voxels each of its voxels averages, and that the budget is
+/// why. The volume that lands is that size, and is still said to be.
+#[test]
+fn a_volume_over_budget_is_said_to_be_subsampled_before_it_lands() {
+    let mut viewer = opened();
+    viewer.view_mode = ViewMode::Volume;
+    // Two channels of 32 x 16 x 3 at 16 bits: some 7 KB with the mips.
+    viewer.residency.volume.budget_cap = Some(4096);
+    let mut r = Recorder::default();
+    let inputs = FrameInputs::default();
+    assert_eq!(viewer.volume_reduction(), None, "not planned before 3D");
+    viewer.sync(&mut r, &inputs);
+    let reduction = viewer.volume_reduction().expect("planned");
+    assert_eq!(reduction.cause, crate::ReductionCause::Budget);
+    assert_ne!(reduction.strides, (1, 1, 1));
+    assert_eq!(volume_notes(&viewer), [VolumeNote::Subsampled(reduction)]);
+
+    let calls = sync_until(&mut viewer, &mut r, &inputs, |v, calls| {
+        v.volume_built() && uploaded_a_volume(v, calls)
+    });
+    let (dims, ..) = the_volume(&calls);
+    assert_eq!(dims, reduction.dims);
+    assert_eq!(volume_notes(&viewer), [VolumeNote::Subsampled(reduction)]);
+    // Said of the 3D view alone.
+    viewer.view_mode = ViewMode::Movie;
+    assert!(volume_notes(&viewer).is_empty());
+}
+
+/// Reduced to what the screen can show, a volume is as it is meant to be,
+/// and nothing is said; reduced further because the device's 3D textures are
+/// smaller, it is said, and why.
+#[test]
+fn a_volume_reduced_for_the_screen_alone_is_not_remarked_on() {
+    // 2100 voxels across, on a screen of 800 x 600: twice that is 1600, and
+    // the floor of 2048 halves it.
+    let mut inputs = FrameInputs::default();
+    inputs.volume.screen = crate::PhysicalPx::new(800.0, 600.0);
+    for (max_3d_size, cause, strides) in [
+        (16384, crate::ReductionCause::Screen, (2, 1, 1)),
+        (1024, crate::ReductionCause::TextureLimit, (3, 1, 1)),
+    ] {
+        let mut viewer = opened_in_3d(2100, 2, 2);
+        let mut r = Recorder {
+            caps: VolumeCaps {
+                max_3d_size,
+                unorm16: true,
+                float32: true,
+            },
+            ..Recorder::default()
+        };
+        let calls = sync_until(&mut viewer, &mut r, &inputs, uploaded_a_volume);
+        let reduction = viewer.volume_reduction().expect("planned");
+        assert_eq!((reduction.cause, reduction.strides), (cause, strides));
+        assert_eq!(the_volume(&calls).0, reduction.dims);
+        let notes = volume_notes(&viewer);
+        if cause.worth_a_notice() {
+            assert_eq!(notes, [VolumeNote::Subsampled(reduction)]);
+        } else {
+            assert!(notes.is_empty(), "{notes:?}");
+        }
     }
 }
 

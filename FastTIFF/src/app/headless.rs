@@ -16,7 +16,10 @@
 //! sync that would bring a device up to date with it is left out; what the
 //! frame decided for the sync is in `sync_inputs`. That is the viewer core's
 //! own split — it is a CPU-side model with or without a backend — rather than
-//! a stand-in GPU.
+//! a stand-in GPU. A test of what the frame shows of what the sync finds (a
+//! volume built, a note about it) asks for one ([`Headless::with_gpu`]): a
+//! device that takes whatever it is sent and holds none of it, synced at the
+//! end of every frame as the app syncs its own.
 //!
 //! The host's decisions follow a [`Target`], so the browser's are run here
 //! too. What the host *does* is still this build's [`Current`], the desktop's
@@ -34,6 +37,11 @@
 
 use super::*;
 use egui::{Event, Key, Modifiers, PointerButton, Pos2, Rect, Vec2, ViewportCommand, ViewportId};
+use fast_tiff_viewer::scivis_render::pack::PackedVolume;
+use fast_tiff_viewer::scivis_render::{
+    ChannelUniform, VolumeCaps, VolumeImage, VolumeParams, VolumeUploadError,
+};
+use fast_tiff_viewer::{ChannelKind, ImageRenderer, Lut, VolumeInterp, VolumeRenderer};
 
 /// The frame time: a 60 Hz display. Also the `predicted_dt` every frame is
 /// given, which egui takes off each delay a frame asks for its next one after
@@ -106,6 +114,8 @@ pub(super) struct Headless {
     pub(super) output: egui::FullOutput,
     /// Every command the app sent its window, oldest first.
     pub(super) sent: Vec<ViewportCommand>,
+    /// The device the core is synced with after each frame, if any.
+    gpu: Option<StandInGpu>,
 }
 
 impl Headless {
@@ -139,7 +149,16 @@ impl Headless {
             dropped: Vec::new(),
             output: egui::FullOutput::default(),
             sent: Vec::new(),
+            gpu: None,
         }
+    }
+
+    /// Sync the core at the end of every frame, as the app does with its
+    /// renderer, with a device that stores volumes as `caps` says and reports
+    /// `free` bytes of memory free (see [`StandInGpu`]).
+    pub(super) fn with_gpu(mut self, caps: VolumeCaps, free: Option<u64>) -> Self {
+        self.gpu = Some(StandInGpu { caps, free });
+        self
     }
 
     /// The window `size` points across, `pixels_per_point` device pixels to a
@@ -211,6 +230,12 @@ impl Headless {
             }
         }
         self.output = output;
+        // Last in the frame, as the app's own sync is.
+        if let Some(gpu) = &mut self.gpu {
+            if self.app.core.sync(gpu, &self.app.sync_inputs).needs_repaint {
+                self.ctx.request_repaint();
+            }
+        }
     }
 
     /// Run `n` frames.
@@ -468,6 +493,56 @@ impl Headless {
                 _ => None,
             })
             .collect()
+    }
+}
+
+/// A GPU for the core's sync that takes whatever it is sent and holds none
+/// of it: every texture fits, every upload succeeds, and nothing is drawn.
+/// What it says of itself — how it stores a volume, how much memory is
+/// free — is the test's to choose, which is what the sync plans by.
+pub(super) struct StandInGpu {
+    caps: VolumeCaps,
+    free: Option<u64>,
+}
+
+impl ImageRenderer for StandInGpu {
+    fn max_2d_texture_size(&self) -> u32 {
+        16384
+    }
+    fn ensure_size(&mut self, _: u32, _: u32, _: &[ChannelKind]) {}
+    fn upload_channel_u8(&mut self, _: usize, _: u32, _: u32, _: &[u8]) {}
+    fn upload_channel_u16(&mut self, _: usize, _: u32, _: u32, _: &[u16]) {}
+    fn upload_channel_f32(&mut self, _: usize, _: u32, _: u32, _: &[f32]) {}
+    fn upload_lut(&mut self, _: usize, _: &Lut) {}
+    fn set_params(&mut self, _: &[ChannelUniform], _: u32, _: [f32; 2], _: [f32; 2]) {}
+}
+
+impl VolumeRenderer for StandInGpu {
+    fn volume_caps(&self) -> VolumeCaps {
+        self.caps
+    }
+    fn volume_memory_available(&self) -> Option<u64> {
+        self.free
+    }
+    fn upload_packed_volume(&mut self, _: &PackedVolume) -> Result<(), VolumeUploadError> {
+        Ok(())
+    }
+    fn release_volume(&mut self) {}
+    fn take_late_upload_error(&mut self) -> Option<(VolumeUploadError, usize)> {
+        None
+    }
+    fn volume_pending(&mut self) -> bool {
+        false
+    }
+    fn set_volume_interp(&mut self, _: VolumeInterp) {}
+    fn set_volume_acceleration(&mut self, _: bool, _: bool) {}
+    fn set_volume_target(&mut self, _: u32, _: u32, _: u32) {}
+    fn set_volume_params(&mut self, _: VolumeParams) {}
+    fn capture_volume(&mut self, _: u32, _: u32) -> Result<(), String> {
+        Err("a stand-in GPU draws nothing".into())
+    }
+    fn take_volume_capture(&mut self) -> Option<Result<VolumeImage, String>> {
+        None
     }
 }
 

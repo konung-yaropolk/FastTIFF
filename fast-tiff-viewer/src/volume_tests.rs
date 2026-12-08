@@ -53,7 +53,7 @@ fn a_stack_held_in_memory_is_built_in_the_background() {
 fn a_cancelled_build_stops_at_the_next_plane() {
     const DEPTH: u32 = 64;
     let tiff = u16_stack(8, 8, DEPTH, |f, i| (f * 64 + i) as u16);
-    let plan = u16_plan(DEPTH as usize, usize::MAX);
+    let plan = u16_plan(DEPTH as usize);
 
     let (token, asked) = crate::worker::CancelToken::after(1);
     assert_eq!(
@@ -68,7 +68,7 @@ fn a_cancelled_build_stops_at_the_next_plane() {
 
     // Never cancelled, the same build completes.
     let built = build_volume(&tiff, &plan, &CancelToken::never()).expect("not cancelled");
-    assert_eq!(built.expect("built").layout.dims, (8, 8, DEPTH));
+    assert_eq!(built.expect("built").packed.layout.dims, (8, 8, DEPTH));
 }
 
 /// The mip chain is a pass over the whole volume, so a build cancelled after
@@ -78,7 +78,7 @@ fn a_build_cancelled_after_its_planes_skips_the_mip_chain() {
     const DEPTH: u32 = 4;
     let tiff = u16_stack(4, 4, DEPTH, |f, i| (f + i) as u16);
     let (token, asked) = crate::worker::CancelToken::after(DEPTH as usize);
-    let got = build_volume(&tiff, &u16_plan(DEPTH as usize, usize::MAX), &token);
+    let got = build_volume(&tiff, &u16_plan(DEPTH as usize), &token);
     assert_eq!(got.map(|_| ()), Err(Cancelled));
     assert_eq!(
         asked.load(std::sync::atomic::Ordering::Relaxed),
@@ -101,7 +101,7 @@ fn the_newest_of_several_requests_is_the_one_answered() {
     let stack = Arc::new(u16_stack(64, 64, 64, |f, i| (f * 7 + i) as u16));
     let builder = VolumeBuilder::new(stack).expect("the thread should spawn");
     for generation in 1..=3 {
-        assert!(builder.request(generation, u16_plan(64, usize::MAX)));
+        assert!(builder.request(generation, u16_plan(64)));
     }
     let mut answer = None;
     within_seconds("the newest build", || {
@@ -128,7 +128,7 @@ fn a_dropped_builder_lets_go_of_its_stack() {
     let stack = Arc::new(u16_stack(256, 256, 128, |f, i| (f + i) as u16));
     let weak = Arc::downgrade(&stack);
     let builder = VolumeBuilder::new(stack).expect("the thread should spawn");
-    assert!(builder.request(1, u16_plan(128, usize::MAX)));
+    assert!(builder.request(1, u16_plan(128)));
     drop(builder);
     within_seconds("the dropped builder letting go of its stack", || {
         weak.upgrade().is_none()
@@ -143,11 +143,8 @@ fn plan() -> VolumePlan {
         slices: 1,
         frames: 1,
         time: 0,
-        max_dim: 256,
         format: scivis_render::pack::TexelFormat::Unorm8,
-        budget: DEFAULT_VOLUME_BUDGET,
-        scale: [1.0; 3],
-        detail_cap: u32::MAX,
+        strides: (1, 1, 1),
     }
 }
 
@@ -183,12 +180,12 @@ fn u16_stack(w: u32, h: u32, frames: u32, value: impl Fn(u32, u32) -> u16) -> Ti
     TiffStack::from_bytes(bytes).expect("parse")
 }
 
-fn u16_plan(frames: usize, budget: usize) -> VolumePlan {
+/// A plan for a 16-bit stack of `frames` planes, at full size.
+fn u16_plan(frames: usize) -> VolumePlan {
     VolumePlan {
         units: vec![SampleUnits::display(fast_tiff_lib::DisplayMap::Identity)],
         frames,
         format: scivis_render::pack::TexelFormat::Unorm16,
-        budget,
         ..plan()
     }
 }
@@ -215,7 +212,8 @@ fn the_crashing_stack_is_reduced_in_plane_and_keeps_its_depth() {
         [0.124, 0.124, 2.5],
         2048,
         u32::MAX,
-    );
+    )
+    .strides;
     assert_eq!(s.2, 1, "depth is the coarse axis: kept whole");
     assert_eq!(s.0, s.1);
     let voxels = 4096u32.div_ceil(s.0) as f64 * 4096u32.div_ceil(s.1) as f64 * 69.0;
@@ -234,7 +232,8 @@ fn the_finest_axis_is_reduced_first() {
         [1.0, 1.0, 0.1],
         2048,
         u32::MAX,
-    );
+    )
+    .strides;
     assert!(s.2 > 1 && s.0 == 1 && s.1 == 1, "{s:?}");
     // Equal voxels: the axis with the most of them goes first.
     let s = choose_strides(
@@ -245,7 +244,8 @@ fn the_finest_axis_is_reduced_first() {
         [1.0; 3],
         4096,
         u32::MAX,
-    );
+    )
+    .strides;
     assert!(s.2 > 1 && s.0 == 1, "{s:?}");
 }
 
@@ -253,7 +253,7 @@ fn the_finest_axis_is_reduced_first() {
 fn no_axis_keeps_more_than_the_detail_cap_or_the_texture_limit() {
     let fmt = scivis_render::pack::TexelFormat::Unorm8;
     let s = choose_strides((8000, 100, 10), 1, fmt, usize::MAX, [1.0; 3], 16384, 2048);
-    assert_eq!(s, (4, 1, 1));
+    assert_eq!(s.strides, (4, 1, 1));
     let s = choose_strides(
         (8000, 100, 10),
         1,
@@ -263,19 +263,20 @@ fn no_axis_keeps_more_than_the_detail_cap_or_the_texture_limit() {
         1000,
         u32::MAX,
     );
-    assert_eq!(s, (8, 1, 1));
+    assert_eq!(s.strides, (8, 1, 1));
     // A budget too small for anything still ends, at one voxel.
     let s = choose_strides((50, 40, 30), 1, fmt, 0, [1.0; 3], 4096, u32::MAX);
-    assert_eq!(s, (50, 40, 30));
+    assert_eq!((s.strides, s.dims), ((50, 40, 30), (1, 1, 1)));
 }
 
 /// At full size every sample arrives exactly.
 #[test]
 fn a_volume_that_fits_is_packed_sample_for_sample() {
     let tiff = u16_stack(5, 3, 4, |f, i| (f * 1000 + i * 37) as u16);
-    let p = build_volume(&tiff, &u16_plan(4, usize::MAX), &CancelToken::never())
+    let p = build_volume(&tiff, &u16_plan(4), &CancelToken::never())
         .expect("not cancelled")
-        .expect("built");
+        .expect("built")
+        .packed;
     assert_eq!(p.layout.dims, (5, 3, 4));
     let got: Vec<u16> = p.levels[0][0]
         .as_chunks::<2>()
@@ -300,25 +301,24 @@ fn a_reduced_volume_averages_each_box() {
     let tiff = u16_stack(w, h, d, value);
     // Small enough a budget to force a reduction on every axis.
     let budget = 40;
-    let plan = u16_plan(d as usize, budget);
-    let (sx, sy, sz) = choose_strides(
-        (w, h, d),
-        1,
-        plan.format,
-        budget,
-        plan.scale,
-        plan.max_dim,
-        plan.detail_cap,
-    );
+    let format = u16_plan(d as usize).format;
+    let reduction = choose_strides((w, h, d), 1, format, budget, [1.0; 3], 256, u32::MAX);
+    let (sx, sy, sz) = reduction.strides;
     assert!(sx > 1 || sy > 1 || sz > 1, "the test must reduce something");
+    let plan = VolumePlan {
+        strides: reduction.strides,
+        ..u16_plan(d as usize)
+    };
     let p = build_volume(&tiff, &plan, &CancelToken::never())
         .expect("not cancelled")
-        .expect("built");
+        .expect("built")
+        .packed;
     let (ow, oh, od) = p.layout.dims;
     assert_eq!(
         (ow, oh, od),
         (w.div_ceil(sx), h.div_ceil(sy), d.div_ceil(sz))
     );
+    assert_eq!(p.layout.dims, reduction.dims, "the volume planned");
     let got = level0(&p);
     for oz in 0..od {
         for oy in 0..oh {
@@ -497,6 +497,120 @@ fn a_float_volume_past_the_half_float_range_stays_finite() {
         (lo - got[1]).abs() < 1e-3 && (hi - got[2]).abs() < 1e-3,
         "{lo}..{hi} vs {got:?}"
     );
+}
+
+/// The cause of a reduction is the tightest limit: the budget if a stride had
+/// to grow for it, else the texture limit where it asks more of an axis than
+/// the screen does, else the screen. Only the first two are worth a word.
+#[test]
+fn a_reduction_says_which_limit_made_it() {
+    use ReductionCause::{Budget, Screen, TextureLimit};
+    let fmt = TexelFormat::Unorm8;
+    let plan = |dims, budget, max_dim, cap| {
+        let r = choose_strides(dims, 1, fmt, budget, [1.0; 3], max_dim, cap);
+        (r.cause, r.strides, r.dims)
+    };
+    let all = usize::MAX;
+    assert_eq!(
+        plan((100, 100, 10), all, 2048, 2048),
+        (ReductionCause::None, (1, 1, 1), (100, 100, 10))
+    );
+    // Twice the screen is all there is any use for.
+    assert_eq!(
+        plan((8000, 100, 10), all, 16384, 2048),
+        (Screen, (4, 1, 1), (2000, 100, 10))
+    );
+    // The textures hold less than that.
+    assert_eq!(
+        plan((8000, 100, 10), all, 1000, 2048),
+        (TextureLimit, (8, 1, 1), (1000, 100, 10))
+    );
+    // A texture limit no tighter than the screen costs nothing it could show.
+    assert_eq!(
+        plan((4096, 100, 10), all, 2048, 2048),
+        (Screen, (2, 1, 1), (2048, 100, 10))
+    );
+    // A budget that grew a stride is the cause, whatever else there was.
+    let (cause, strides, _) = plan((8000, 100, 10), 100_000, 1000, 2048);
+    assert_eq!(cause, Budget);
+    assert!(
+        strides.0 > 8 || strides.1 > 1 || strides.2 > 1,
+        "{strides:?}"
+    );
+    assert_eq!(plan((100, 100, 10), 50_000, 2048, 2048).0, Budget);
+
+    assert!(Budget.worth_a_notice() && TextureLimit.worth_a_notice());
+    assert!(!Screen.worth_a_notice() && !ReductionCause::None.worth_a_notice());
+}
+
+/// What a build counts: an IFD read per IFD behind each source plane, an RGB
+/// frame's channels being planes of one IFD, read together; the bytes of
+/// samples it decoded, none for a plane the file holds as its texture wants it
+/// (an uncompressed one in the host's byte order); and the bytes of those
+/// planes, which are borrowed where they lie instead. A reduced build reads
+/// every source plane all the same.
+#[test]
+fn a_build_counts_the_ifds_it_reads_and_the_bytes_it_decodes() {
+    use crate::{Document, PhysicalPx};
+    use fast_tiff_lib::{Compression, SampleType, StackMetaWrite, TiffWriter, WriterOptions};
+    let (w, h, depth) = (16u32, 8u32, 5u64);
+    let caps = scivis_render::VolumeCaps {
+        max_3d_size: 2048,
+        unorm16: true,
+        float32: true,
+    };
+    let stats_of = |opts: WriterOptions, frames: u64, frame_bytes: usize, budget: usize| {
+        let mut writer = TiffWriter::new(std::io::Cursor::new(Vec::new()), opts).unwrap();
+        for f in 0..frames {
+            writer
+                .write_frame_bytes(&vec![f as u8 + 1; frame_bytes])
+                .unwrap();
+        }
+        let bytes = writer.finish().unwrap().into_inner();
+        let doc = Document::from_bytes(bytes, "stack.tif".into(), false).unwrap();
+        let built = crate::testing::build_volume(&doc, caps, budget, 0, PhysicalPx::UNKNOWN)
+            .expect("built");
+        let stats = built.stats;
+        let counts = (stats.ifd_reads, stats.bytes_decoded, stats.bytes_borrowed);
+        (stats, counts, built.packed.layout.dims)
+    };
+    let plane = (w * h) as usize;
+    let two_channels =
+        || WriterOptions::new(w, h, SampleType::U16).metadata(StackMetaWrite::new(2, 1));
+    // Every 16-bit plane of both channels, in bytes.
+    let all = 2 * depth * plane as u64 * 2;
+
+    // Two channels of 16 bits, uncompressed: two IFDs a plane, all borrowed.
+    let (stats, counts, dims) = stats_of(two_channels(), 2 * depth, plane * 2, usize::MAX);
+    assert_eq!(dims, (w, h, depth as u32));
+    assert_eq!(counts, (2 * depth, 0, all));
+    assert_eq!(
+        stats.phases.is_some(),
+        cfg!(not(target_arch = "wasm32")),
+        "timed where there is a clock, and only there"
+    );
+
+    // Reduced, it still borrows every source plane.
+    let (_, counts, dims) = stats_of(two_channels(), 2 * depth, plane * 2, 400);
+    assert!(dims != (w, h, depth as u32), "reduced: {dims:?}");
+    assert_eq!(counts, (2 * depth, 0, all));
+
+    // The same, LZW: every plane decoded, none borrowed.
+    let lzw = two_channels().compression(Compression::Lzw);
+    let (_, counts, _) = stats_of(lzw, 2 * depth, plane * 2, usize::MAX);
+    assert_eq!(counts, (2 * depth, all, 0));
+
+    // Reduced, it still reads and decodes every source plane.
+    let lzw = two_channels().compression(Compression::Lzw);
+    let (_, counts, dims) = stats_of(lzw, 2 * depth, plane * 2, 400);
+    assert!(dims != (w, h, depth as u32), "reduced: {dims:?}");
+    assert_eq!(counts, (2 * depth, all, 0));
+
+    // Chunky RGB: three channels from one IFD a plane, each decoded out of
+    // the interleaving.
+    let rgb = WriterOptions::new(w, h, SampleType::U8).samples_per_pixel(3);
+    let (_, counts, _) = stats_of(rgb, depth, plane * 3, usize::MAX);
+    assert_eq!(counts, (depth, depth * 3 * plane as u64, 0));
 }
 
 #[test]

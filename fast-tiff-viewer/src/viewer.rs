@@ -667,6 +667,21 @@ impl Viewer {
             .is_some_and(|s| self.residency.volume.built_for(s.display.revision().layout))
     }
 
+    /// What the 3D view shows of the stack: the volume's size, how many of
+    /// the stack's voxels each of its voxels averages, and why that is not
+    /// one ([`ReductionCause`](crate::ReductionCause)). Planned at the first
+    /// 3D sync of a volume, before its build lands, and the same for every
+    /// timepoint of a 4D stack. `None` until then, and from the moment the
+    /// axes are reassigned, which makes it another volume.
+    ///
+    /// Where the reduction is the GPU's doing rather than the screen's, a
+    /// [`VolumeNote::Subsampled`](crate::VolumeNote::Subsampled) says so as
+    /// well, among the [`notices`](Self::notices).
+    pub fn volume_reduction(&self) -> Option<crate::VolumeReduction> {
+        let layout = self.document.as_ref()?.display.revision().layout;
+        self.residency.volume.reduction_for(layout)
+    }
+
     /// Whether a volume build has been asked for and not yet landed.
     pub fn volume_building(&self) -> bool {
         self.residency.volume.requested.is_some()

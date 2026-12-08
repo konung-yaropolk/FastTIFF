@@ -46,6 +46,7 @@
 
 use crate::display::{Display, Revision};
 use crate::roi::Roi;
+use crate::volume::VolumeReduction;
 use crate::window::Overview;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -285,9 +286,12 @@ pub(crate) struct VolumeResidency {
     /// The `(generation, time)` currently queued on the background builder, so
     /// a frontend can tell that a build is under way.
     pub(crate) requested: Option<(u64, usize)>,
-    /// The GPU memory budget worked out for the current generation, so every
-    /// timepoint of a 4D stack is built at the same size.
-    pub(crate) planned_budget: Option<usize>,
+    /// The budget and the reduction worked out for the current generation,
+    /// before its first build was asked for: every timepoint of a 4D stack is
+    /// built with these strides, so at the same size, and what the view will
+    /// show is known before a build lands. `None` until the generation's
+    /// first 3D sync.
+    pub(crate) planned: Option<Planned>,
     /// The most bytes the volume may take after an upload ran out of GPU
     /// memory: half the volume that failed, so the next one is smaller
     /// whatever limited the last one's size. Kept across a layout change —
@@ -305,6 +309,18 @@ pub(crate) struct VolumeResidency {
     release: bool,
 }
 
+/// What a volume generation is built to, worked out once, at its first 3D
+/// sync: see [`VolumeResidency::planned`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Planned {
+    /// The bytes the volume may take on the GPU, every level of every
+    /// texture: half what the driver reported free, within the bounds.
+    pub(crate) budget: usize,
+    /// The strides that fit it, the volume they leave, and why it is smaller
+    /// than the stack.
+    pub(crate) reduction: VolumeReduction,
+}
+
 impl Default for VolumeResidency {
     fn default() -> Self {
         VolumeResidency {
@@ -313,7 +329,7 @@ impl Default for VolumeResidency {
             built_frame: None,
             uploaded_generation: None,
             requested: None,
-            planned_budget: None,
+            planned: None,
             budget_cap: None,
             release: true,
         }
@@ -343,13 +359,21 @@ impl VolumeResidency {
         self.built_frame = None;
         self.generation = next_generation();
         self.requested = None;
-        self.planned_budget = None;
+        self.planned = None;
     }
 
     /// Whether a volume of channel layout `layout` has been uploaded, of some
     /// timepoint.
     pub(crate) fn built_for(&self, layout: u64) -> bool {
         self.layout == Some(layout) && self.built_frame.is_some()
+    }
+
+    /// The reduction planned for a volume of channel layout `layout`, if one
+    /// has been.
+    pub(crate) fn reduction_for(&self, layout: u64) -> Option<VolumeReduction> {
+        self.planned
+            .filter(|_| self.layout == Some(layout))
+            .map(|p| p.reduction)
     }
 
     /// Whether the renderer's volume is to be given back now, clearing the
