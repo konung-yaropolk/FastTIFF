@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "FastTIFF"
-version = "1.28.6"
+version = "1.28.7"
 dependencies = [
  "anyhow",
  "eframe",
@@ -920,7 +920,7 @@ dependencies = [
 
 [[package]]
 name = "fasttiff-builtin-plugins"
-version = "0.28.4"
+version = "0.28.7"
 dependencies = [
  "anyhow",
  "fast-tiff-lib",
@@ -971,7 +971,7 @@ dependencies = [
 
 [[package]]
 name = "fasttiff-web-egui"
-version = "1.28.6"
+version = "1.28.7"
 dependencies = [
  "FastTIFF",
  "console_error_panic_hook",

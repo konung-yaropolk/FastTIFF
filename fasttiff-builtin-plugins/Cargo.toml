@@ -1,6 +1,6 @@
 [package]
 name = "fasttiff-builtin-plugins"
-version = "0.28.4"
+version = "0.28.7"
 edition = "2021"
 rust-version.workspace = true
 description = "The plugins FastTIFF compiles in: filters, registration, deconvolution, and the JPEG, PNG, OIR, NIfTI and DICOM importers, written against the FastTIFF plugin SDK alone."
