@@ -10,8 +10,23 @@ repository = "https://github.com/konung-yaropolk/FastTIFF"
 keywords = ["tiff", "imagej", "science", "microscopy", "astronomy"]
 categories = ["visualization", "multimedia::images", "parser-implementations", "science"]
 
+# Everything under src/ but the old decoder kept as a test oracle (the `!`
+# lines, gitignore-style negations): the decoder as it was before the decode
+# core (oracle_old.rs, 2,550 lines of frozen code) and the tests holding the
+# core to it (oracle_tests.rs). They stay in the repository, where the tests
+# run, and out of the package, which is a sixth smaller without them and
+# where nothing but a test could use them. The module is declared under
+# cfg(test), so building the package never looks for the files (the
+# published-package CI step builds it). The price: the package's own unit
+# tests no longer compile, since that declaration names a file it lacks. The
+# cheapest way back would be a build script that sets a cfg, for the
+# declaration to require, only where src/decode/oracle_tests.rs exists; it is
+# left out because every build of a dependent would compile and run it too.
+# (Moving the oracle to tests/ is not a way: it uses crate-private items.)
 include = [
     "src/**/*.rs",
+    "!src/decode/oracle_old.rs",
+    "!src/decode/oracle_tests.rs",
     "include/**/*.h",
     "Cargo.toml",
     "README.md",

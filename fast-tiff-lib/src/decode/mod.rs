@@ -137,6 +137,11 @@ use convert::{deinterleave_u8, minmax_f32};
 #[path = "mod_tests.rs"]
 mod tests;
 
+// The old decoder as the core's oracle. The published package leaves out
+// `oracle_tests.rs` and the `oracle_old.rs` it declares (see `include` in
+// Cargo.toml), and the `cfg(test)` is what lets the package build without
+// them: a module configured out is never looked for. A test build of the
+// package does look, and fails; the repository is where these tests run.
 #[cfg(test)]
 #[path = "oracle_tests.rs"]
 mod oracle_tests;
