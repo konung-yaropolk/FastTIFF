@@ -11,7 +11,7 @@ name: CI
 # the others exclude (`#[cfg(target_os = ...)]` gates + target-gated deps in
 # FastTIFF/Cargo.toml): Windows = winres build script; macOS = the
 # macos_open.rs open-file FFI (+ its unit tests); Linux = the x11/wayland
-# eframe features and the glow release backend. Without per-OS jobs, a break
+# eframe features and the Vulkan renderer. Without per-OS jobs, a break
 # behind another platform's gate stays green until its release build fails.
 #
 # build.rs embeds the committed icon/icon.ico into the .exe via winres; the icon
@@ -100,9 +100,8 @@ jobs:
       - name: Clippy, with warnings as errors
         run: bash scripts/ci-local.sh clippy example-lint
 
-      # The test run above exercises the default (wgpu) backend. glow is the
-      # Linux release backend; the compile check here (in addition to the Linux
-      # job below) catches Windows-specific glow breakage cheaply.
+      # The test run above exercises wgpu. Build glow here as well to catch
+      # Windows-specific breakage in the legacy renderer.
       #
       # `builtin-plugins` rides along with every `--no-default-features` here and
       # in release.yml, because the built-in plugins live in `default` too and
@@ -232,9 +231,8 @@ jobs:
       - name: Check the Intel slice of the universal build compiles
         run: bash scripts/ci-local.sh macos-intel
 
-  # Linux compiles the target-gated x11/wayland eframe features with the glow
-  # backend — the exact configuration the .deb / Arch release jobs ship. Same
-  # build-time system libs as the release deb job.
+  # Build the shipping wgpu configuration and exercise the optional glow
+  # renderer on Mesa with Linux's x11/wayland eframe features.
   test-linux:
     runs-on: ubuntu-24.04
     steps:
@@ -264,6 +262,9 @@ jobs:
             libx11-dev libxcursor-dev libxi-dev libxrandr-dev \
             libxkbcommon-dev libwayland-dev \
             libegl1 libegl-mesa0 libgl1-mesa-dri
+
+      - name: Build Linux release renderer (wgpu)
+        run: bash scripts/ci-local.sh wgpu-build
 
       # The example plugin is deliberately *excluded* from the workspace — it
       # is a worked example rather than part of the product — so `-p` cannot
@@ -369,7 +370,7 @@ jobs:
           workspaces: ". -> target\nfast-tiff-lib/fuzz -> fast-tiff-lib/fuzz/target"
 
       - name: Install cargo-fuzz
-        run: cargo +nightly install cargo-fuzz --locked
+        run: cargo +nightly install cargo-fuzz --version 0.13.2 --locked
 
       # The corpus directory goes first — libFuzzer writes discoveries into it
       # and treats later directories as read-only, which keeps the committed

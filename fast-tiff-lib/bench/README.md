@@ -5,7 +5,7 @@ open the same file — over the whole feature envelope of the library, at frame
 counts from one to a million.
 
 ```bash
-cargo run --release        # the whole matrix
+cargo run --locked --release        # the whole matrix
 python plot.py             # the figures
 ```
 
@@ -145,8 +145,8 @@ machine embedded as `#` comments so a results file is self-describing.
 ## Options
 
 ```bash
-cargo run --release -- --quick          # two frame counts; a smoke run
-TIFF_BENCH_DIR=/big/disk cargo run --release
+cargo run --locked --release -- --quick          # two frame counts; a smoke run
+TIFF_BENCH_DIR=/big/disk cargo run --locked --release
 ```
 
 `--quick` still gives every chart a line rather than a point.

@@ -38,7 +38,7 @@ nightly toolchain.
 Needs nightly (libFuzzer):
 
 ```sh
-cargo install cargo-fuzz --locked
+cargo install cargo-fuzz --version 0.13.2 --locked
 ```
 
 Then, from the `fast-tiff-lib/` directory:

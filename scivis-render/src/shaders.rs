@@ -45,9 +45,8 @@
 //! by a build script) took the MIP and the alpha DVR from 35 and 33 ms to 26
 //! and 25, but left the cubic MIP and the surface slower than this (78 ms
 //! against 70, 11.3 against 9.5). And naga as a build-dependency adds some
-//! 27 s to a clean build of this crate. Those, measured on Mesa as well (the
-//! driver the glow build ships to, and one not measured here), are what to
-//! beat before the GLSL here goes.
+//! 27 s to a clean build of this crate. Those figures, measured on Mesa
+//! as well, are what to beat before the GLSL here goes.
 
 use crate::{VolumeInterp, VolumeRender, MAX_CHANNELS, SHADER_MAX_STEPS};
 use std::fmt::Write as _;

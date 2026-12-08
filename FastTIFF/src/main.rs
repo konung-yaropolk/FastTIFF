@@ -157,6 +157,11 @@ fn main() -> eframe::Result {
         // resizing and zoom-out (which letterboxes below this size).
         .with_min_inner_size([256.0, 256.0])
         .with_title("FastTIFF");
+    // Wayland matches windows to launchers by desktop file ID. Flatpak exports
+    // its launcher under the sandbox ID instead of the native "fasttiff" name.
+    #[cfg(target_os = "linux")]
+    let viewport =
+        viewport.with_app_id(std::env::var("FLATPAK_ID").unwrap_or_else(|_| "fasttiff".into()));
     // Set the application icon from the bundled PNG, so it isn't the egui
     // default. On Windows and Linux/X11 this is the per-window icon winit sets
     // — title bar, taskbar, task switcher.

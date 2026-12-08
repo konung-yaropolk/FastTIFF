@@ -1,6 +1,6 @@
 [package]
 name = "fast-tiff-viewer"
-version = "0.28.4"
+version = "0.28.5"
 edition = "2021"
 rust-version.workspace = true
 description = "GUI-agnostic viewer core for multi-frame TIFF stacks: stack state, channel/contrast/LUT settings, c/z/t interpretation, 3D camera math, and the per-frame decode-to-GPU pipeline."
@@ -81,7 +81,7 @@ fasttiff-plugin = { path = "../fasttiff-plugin" }
 
 # Desktop-only. Target-gated rather than put behind a feature: a `plugins`
 # feature in `default` would silently vanish from the glow build, which is
-# `--no-default-features` and is the Linux release backend — the binary would
+# built with `--no-default-features` for legacy Windows — the binary would
 # ship with no plugin support and CI would not notice, because that step only
 # compiles. A `cfg(not(wasm32))` dependency cannot be forgotten.
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]

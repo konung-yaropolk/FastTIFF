@@ -28,9 +28,6 @@
 # not in CI, where a file an earlier step dirtied should fail it. Steps marked
 # `explicit` only run when named, since they need a particular host (the macOS
 # Intel cross-check needs the Apple SDK).
-#
-# The example plugin's Cargo.lock is not part of the workspace and a build of
-# it rewrites it; it is put back afterwards if it was unmodified before.
 
 set -u
 # This script, by a path that still holds after the `cd` below: run by a
@@ -70,7 +67,7 @@ RESULTS=()
 TIMES=()
 FAILED=0
 workspace_tests_passed=0
-workspace_tests=(cargo test --workspace)
+workspace_tests=(cargo test --locked --workspace)
 
 wanted() {
     [ ${#ONLY[@]} -eq 0 ] && return 0
@@ -167,7 +164,7 @@ msrv() {
     done
     echo "Rust $v: ${crates[*]}"
     rustup toolchain install "$v" --profile minimal --no-self-update &&
-    cargo "+$v" check "${crates[@]}" --all-features
+    cargo "+$v" check --locked "${crates[@]}" --all-features
 }
 
 # Every step is named by some workflow. The workflows call this script by step
@@ -204,7 +201,7 @@ doc_paths() {
 # crates being packaged (and nothing else of cargo's cache) are removed first.
 package() {
     if [ -n "${CI:-}" ]; then
-        cargo package "$@"
+        cargo package --locked "$@"
         return
     fi
     local arg want=0 home="${CARGO_HOME:-$HOME/.cargo}"
@@ -216,14 +213,14 @@ package() {
         [ "$arg" = -p ] && want=1
     done
     rm -rf "$ROOT/target/package-check"
-    CARGO_TARGET_DIR="$ROOT/target/package-check" cargo package --allow-dirty "$@"
+    CARGO_TARGET_DIR="$ROOT/target/package-check" cargo package --locked --allow-dirty "$@"
 }
 
 # The example plugin is outside the workspace, so `cargo fmt --all` and the
 # workspace clippy runs never see it.
 example_lint() {
     cargo fmt --manifest-path plugins/example/Cargo.toml --check &&
-    cargo clippy --manifest-path plugins/example/Cargo.toml --all-targets -- -D warnings
+    cargo clippy --locked --manifest-path plugins/example/Cargo.toml --all-targets -- -D warnings
 }
 
 # The three clippy runs. A lint only sees the code its features compile: the
@@ -232,14 +229,20 @@ example_lint() {
 # run with all its features; the app's two renderers exclude each other, so it
 # gets the other one in a third.
 clippy_all() {
-    cargo clippy --workspace --all-targets -- -D warnings &&
-    cargo clippy --workspace --exclude FastTIFF --all-features --all-targets -- -D warnings &&
-    cargo clippy -p FastTIFF --no-default-features --features renderer-glow,builtin-plugins --all-targets -- -D warnings
+    cargo clippy --locked --workspace --all-targets -- -D warnings &&
+    cargo clippy --locked --workspace --exclude FastTIFF --all-features --all-targets -- -D warnings &&
+    cargo clippy --locked -p FastTIFF --no-default-features --features renderer-glow,builtin-plugins --all-targets -- -D warnings
+}
+
+web_bundle() {
+    cargo fetch --locked --target wasm32-unknown-unknown &&
+    in_dir FastTIFF-web wasm-pack build --target web --out-dir pkg --release -- --locked
 }
 
 fuzz() {
     local target=$1 seconds=$2
     mkdir -p "fast-tiff-lib/fuzz/corpus/$target"
+    cargo +nightly fetch --locked --manifest-path fast-tiff-lib/fuzz/Cargo.toml || return
     in_dir fast-tiff-lib cargo +nightly fuzz run "$target" "fuzz/corpus/$target" fuzz/seeds -- \
         -max_total_time="$seconds" -rss_limit_mb=2048 -malloc_limit_mb=512
 }
@@ -287,30 +290,31 @@ git diff --quiet -- "$EXAMPLE_LOCK" 2>/dev/null && lock_was_clean=1
 step ci-coverage         -- every_step_in_ci
 step pinned-paths        -- no_pinned_paths
 step doc-paths           -- doc_paths
-step example-build       -- cargo build --manifest-path plugins/example/Cargo.toml
-step example-test        -- cargo test --manifest-path plugins/example/Cargo.toml
+step example-build       -- cargo build --locked --manifest-path plugins/example/Cargo.toml
+step example-test        -- cargo test --locked --manifest-path plugins/example/Cargo.toml
 step example-lint        -- example_lint
 step workspace-tests     -- "${workspace_tests[@]}"
-step capi-tests          -- cargo test -p fast-tiff-lib -p oir-reader -p suite2p-registration -p turboreg-registration --features fast-tiff-lib/capi,oir-reader/capi,suite2p-registration/capi,suite2p-registration/gpu,turboreg-registration/capi,turboreg-registration/gpu
-step glow-build          -- cargo build -p FastTIFF --no-default-features --features renderer-glow,builtin-plugins
-step glow-tests          -- cargo test --workspace --no-default-features --features FastTIFF/renderer-glow,FastTIFF/builtin-plugins
-step lib-no-default      -- cargo test -p fast-tiff-lib --no-default-features --features capi
+step capi-tests          -- cargo test --locked -p fast-tiff-lib -p oir-reader -p suite2p-registration -p turboreg-registration --features fast-tiff-lib/capi,oir-reader/capi,suite2p-registration/capi,suite2p-registration/gpu,turboreg-registration/capi,turboreg-registration/gpu
+step wgpu-build          -- cargo build --locked -p FastTIFF --no-default-features --features renderer-wgpu,builtin-plugins
+step glow-build          -- cargo build --locked -p FastTIFF --no-default-features --features renderer-glow,builtin-plugins
+step glow-tests          -- cargo test --locked --workspace --no-default-features --features FastTIFF/renderer-glow,FastTIFF/builtin-plugins
+step lib-no-default      -- cargo test --locked -p fast-tiff-lib --no-default-features --features capi
 step msrv                -- msrv
 step wasm-target         -- rustup target add wasm32-unknown-unknown
-step lib-wasm            -- cargo check -p fast-tiff-lib --target wasm32-unknown-unknown --no-default-features
-step viewer-wasm         -- cargo check -p fast-tiff-viewer --target wasm32-unknown-unknown --no-default-features
-step plugins-wasm        -- cargo check -p fasttiff-builtin-plugins --target wasm32-unknown-unknown --no-default-features --features builtin-plugins
-step oir-no-default      -- env RUSTDOCFLAGS="-D warnings" cargo test -p oir-reader --no-default-features
-step oir-wasm            -- cargo check -p oir-reader --target wasm32-unknown-unknown --all-targets
-step oir-wasm-no-default -- cargo check -p oir-reader --target wasm32-unknown-unknown --no-default-features
-step oir-doc             -- env RUSTDOCFLAGS="-D warnings" cargo doc -p oir-reader --no-deps
+step lib-wasm            -- cargo check --locked -p fast-tiff-lib --target wasm32-unknown-unknown --no-default-features
+step viewer-wasm         -- cargo check --locked -p fast-tiff-viewer --target wasm32-unknown-unknown --no-default-features
+step plugins-wasm        -- cargo check --locked -p fasttiff-builtin-plugins --target wasm32-unknown-unknown --no-default-features --features builtin-plugins
+step oir-no-default      -- env RUSTDOCFLAGS="-D warnings" cargo test --locked -p oir-reader --no-default-features
+step oir-wasm            -- cargo check --locked -p oir-reader --target wasm32-unknown-unknown --all-targets
+step oir-wasm-no-default -- cargo check --locked -p oir-reader --target wasm32-unknown-unknown --no-default-features
+step oir-doc             -- env RUSTDOCFLAGS="-D warnings" cargo doc --locked -p oir-reader --no-deps
 step published-package slow -- package -p fast-tiff-c-api-support -p image-registration-support -p fast-tiff-lib -p oir-reader -p suite2p-registration -p turboreg-registration
-step web-check           -- cargo clippy -p fasttiff-web-egui --target wasm32-unknown-unknown -- -D warnings
-step viewer-no-threads   -- cargo test -p fast-tiff-viewer --no-default-features
-step plugins-no-threads  -- cargo test -p fasttiff-builtin-plugins --no-default-features --features builtin-plugins
-step viewer-no-backend   -- cargo check -p fast-tiff-viewer -p fasttiff-builtin-plugins --no-default-features
-step macos-intel explicit -- env MACOSX_DEPLOYMENT_TARGET=11.0 cargo check --release --target x86_64-apple-darwin -p FastTIFF --no-default-features --features renderer-wgpu,builtin-plugins
-step web-bundle slow     -- in_dir FastTIFF-web wasm-pack build --target web --out-dir pkg --release
+step web-check           -- cargo clippy --locked -p fasttiff-web-egui --target wasm32-unknown-unknown -- -D warnings
+step viewer-no-threads   -- cargo test --locked -p fast-tiff-viewer --no-default-features
+step plugins-no-threads  -- cargo test --locked -p fasttiff-builtin-plugins --no-default-features --features builtin-plugins
+step viewer-no-backend   -- cargo check --locked -p fast-tiff-viewer -p fasttiff-builtin-plugins --no-default-features
+step macos-intel explicit -- env MACOSX_DEPLOYMENT_TARGET=11.0 cargo check --locked --release --target x86_64-apple-darwin -p FastTIFF --no-default-features --features renderer-wgpu,builtin-plugins
+step web-bundle slow     -- web_bundle
 step fmt                 -- cargo fmt --all --check
 step clippy              -- clippy_all
 step fuzz-open fuzz      -- fuzz tiff_open 120
@@ -324,10 +328,6 @@ if [ "$workspace_tests_passed" -eq 1 ]; then
     if grep -qE '^[[:space:]]*Compiling ' "$LOGS/workspace-tests-warm.log"; then
         echo "Cargo rebuilt crates during workspace-tests-warm; its time includes compilation."
     fi
-fi
-
-if [ $lock_was_clean -eq 1 ]; then
-    git checkout -- "$EXAMPLE_LOCK" 2>/dev/null
 fi
 
 echo

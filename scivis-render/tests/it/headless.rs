@@ -14,8 +14,7 @@
 //! * Linux: EGL with no surface at all, on Mesa's surfaceless platform (what
 //!   a machine with no display server has; software llvmpipe where there is
 //!   no GPU), else the default display.
-//! * elsewhere: none. The glow backend is the Linux release renderer, and
-//!   macOS ships with wgpu.
+//! * elsewhere: no headless GL context.
 //!
 //! What GPU a test ran on, and why one skipped, is written past libtest's
 //! capture ([`say`]), so that it reaches the log of a run that passes: a

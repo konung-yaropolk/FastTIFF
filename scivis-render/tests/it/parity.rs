@@ -5,8 +5,8 @@
 //! uniforms are laid out as the Rust side fills them, that its per-channel
 //! code covers every channel. None of that sees the two copies come to mean
 //! different things — a window applied differently, a LUT row read from the
-//! wrong place, a mode code swapped — which is a picture the glow build (the
-//! Linux release) draws differently from the wgpu one. This draws a fixed
+//! wrong place, a mode code swapped — which is a picture the glow build
+//! draws differently from the wgpu one. This draws a fixed
 //! scene through both, off screen, and compares the pictures.
 //!
 //! The scene (`scene.rs`): a 2D image of `MAX_CHANNELS` channels of every

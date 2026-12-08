@@ -38,14 +38,11 @@ jobs:
       # Release-mode tests so the optimized build below reuses these artifacts.
       # build.rs embeds the committed icon/icon.ico into the .exe via winres.
       - name: Run tests
-        run: cargo test --workspace --release
+        run: cargo test --locked --workspace --release
 
-      # Windows ships the wgpu (DX12) backend. Pinned explicitly rather than
-      # relying on the crate default so the per-OS split (Windows = wgpu,
-      # Linux = glow, see the deb/arch jobs below) stays intentional even if
-      # the default renderer feature ever changes.
+      # The standard Windows build uses the default wgpu (DX12) renderer.
       - name: Build release exe
-        run: cargo build --release -p FastTIFF
+        run: cargo build --locked --release -p FastTIFF
 
       # Give the asset a versioned name
       - name: Stage artifact
@@ -67,7 +64,7 @@ jobs:
       - name: Build Windows installer
         shell: pwsh
         run: |
-          $ver = (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages `
+          $ver = (cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json).packages `
             | Where-Object { $_.name -eq 'FastTIFF' } | Select-Object -ExpandProperty version
           $iscc = (Get-Command iscc -ErrorAction SilentlyContinue).Source
           if (-not $iscc) {
@@ -141,7 +138,7 @@ jobs:
       # straight back into the std regression the pin exists to avoid.
       - name: Build release exe (glow, Tier 3 win7 target)
         run: >
-          cargo +nightly-2026-09-08 build --release --target x86_64-win7-windows-msvc
+          cargo +nightly-2026-09-08 build --locked --release --target x86_64-win7-windows-msvc
           -Z build-std=std,panic_abort
           -p FastTIFF --no-default-features --features renderer-glow,builtin-plugins
 
@@ -165,7 +162,7 @@ jobs:
           FASTTIFF_EXE: ${{ github.workspace }}/target/x86_64-win7-windows-msvc/release/FastTIFF.exe
         run: |
           set -euo pipefail
-          cargo test -p FastTIFF --bin FastTIFF --no-default-features \
+          cargo test --locked -p FastTIFF --bin FastTIFF --no-default-features \
             --features renderer-glow,builtin-plugins -- --ignored no_combase | tee result.txt
           # A filter matching nothing exits 0, so renaming the test would
           # quietly turn the step above into a no-op. Insist that it ran.
@@ -210,19 +207,17 @@ jobs:
       - name: Cache cargo build
         uses: Swatinem/rust-cache@v2
 
-      # Build-time libs the glow GUI links: GTK3 (rfd file dialog), OpenGL, and
-      # the X11 / Wayland / xkbcommon stack winit needs. cargo-deb derives the
-      # matching *runtime* package deps from the binary (depends = "$auto").
+      # GTK3 provides the file dialog. winit uses the X11 and Wayland libraries.
       - name: Install system dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            pkg-config libgtk-3-dev libgl1-mesa-dev \
+            pkg-config libgtk-3-dev \
             libx11-dev libxcursor-dev libxi-dev libxrandr-dev \
             libxkbcommon-dev libwayland-dev
 
       - name: Install cargo-deb
-        run: cargo install cargo-deb --locked
+        run: cargo install cargo-deb --version 3.8.0 --locked
 
       # Maintainer scripts are committed from Windows without the exec bit;
       # dpkg requires them executable.
@@ -232,12 +227,10 @@ jobs:
       # Reads [package.metadata.deb] from FastTIFF/Cargo.toml, which lists the
       # committed hicolor PNGs (icon/icon{16,32,48,64,128,256}.png) as assets.
       # Output: target/debian/fasttiff_<version>-1_<amd64|arm64>.deb (per arch).
-      # Linux ships the glow (OpenGL) backend, not the crate default (wgpu):
-      # OpenGL is near-universal on Linux, whereas a wgpu binary needs a Vulkan
-      # ICD at runtime that cargo-deb's $auto dep scan can't see (wgpu dlopens
-      # libvulkan). cargo-deb forwards these flags to the cargo build it runs.
       - name: Build .deb
-        run: cargo deb -p FastTIFF --no-default-features --features renderer-glow,builtin-plugins
+        run: |
+          cargo build --locked --release -p FastTIFF --no-default-features --features renderer-wgpu,builtin-plugins
+          cargo deb --no-build -p FastTIFF --no-default-features --features renderer-wgpu,builtin-plugins
 
       # Copy to a stable, version-less name (cargo-deb bakes the version into its
       # filename) so the README can link via releases/latest/download/. The
@@ -252,7 +245,7 @@ jobs:
 
   # Builds the Fedora/RHEL/openSUSE .rpm with cargo-generate-rpm (pure Rust — no
   # rpmbuild) and attaches it, mirroring the .deb job: same native runners
-  # (ubuntu-24.04 -> x86_64, ubuntu-24.04-arm -> arm64), same glow backend,
+  # (ubuntu-24.04 -> x86_64, ubuntu-24.04-arm -> arm64), same wgpu backend,
   # same system build-deps. Reads [package.metadata.generate-rpm] from
   # FastTIFF/Cargo.toml. Like the .deb, it links the runner's glibc, so it
   # targets recent RPM distros.
@@ -278,23 +271,21 @@ jobs:
       - name: Cache cargo build
         uses: Swatinem/rust-cache@v2
 
-      # Same build-time libs the glow GUI links as the .deb job.
       - name: Install system dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            pkg-config libgtk-3-dev libgl1-mesa-dev \
+            pkg-config libgtk-3-dev \
             libx11-dev libxcursor-dev libxi-dev libxrandr-dev \
             libxkbcommon-dev libwayland-dev
 
       - name: Install cargo-generate-rpm
-        run: cargo install cargo-generate-rpm --locked
+        run: cargo install cargo-generate-rpm --version 0.21.1 --locked
 
-      # Linux ships glow (OpenGL), same rationale as the .deb (see that job).
       # The release profile already strips the binary, which cargo-generate-rpm
       # packages as-is; auto-req still reads the ELF's NEEDED sonames.
-      - name: Build release binary (glow)
-        run: cargo build --release -p FastTIFF --no-default-features --features renderer-glow,builtin-plugins
+      - name: Build release binary (wgpu)
+        run: cargo build --locked --release -p FastTIFF --no-default-features --features renderer-wgpu,builtin-plugins
 
       # Run from the workspace root so the metadata's root-relative asset paths
       # resolve. Output: target/generate-rpm/fasttiff-<version>-1.<arch>.rpm
@@ -312,59 +303,155 @@ jobs:
         with:
           files: FastTIFF-*.rpm
 
-  # Builds a pacman package (.pkg.tar.zst) from FastTIFF/packaging/arch/PKGBUILD when a
-  # GitHub Release is published, and attaches it to that release — the Arch
-  # counterpart to the .deb / .exe jobs in release.yml.
-  #
-  # Runs inside an Arch container. makepkg refuses to run as root, so it's driven
-  # as an unprivileged user; every dependency is pre-installed, so makepkg needs
-  # no sudo/pacman access of its own. The PKGBUILD installs the committed hicolor
-  # PNGs (icon/icon<size>.png) — no SVG rasterization.
+  # The release and the AUR use the same recipe and source archive.
   build-arch:
     runs-on: ubuntu-24.04
     container:
       image: archlinux:latest
     steps:
-      # base-devel = makepkg + fakeroot etc.; curl for the source download;
-      # rust for the build; the rest are the GUI runtime libs (also the
-      # PKGBUILD's depends, so makepkg's dep check passes without -s).
-      - name: Install build tooling + runtime libs
+      - name: Install build tools and package dependencies
         run: |
           pacman -Syu --noconfirm --needed \
-            base-devel curl git rust \
-            gtk3 libglvnd libxkbcommon libx11 libxcursor libxi libxrandr wayland fontconfig
+            base-devel git rust vulkan-icd-loader vulkan-swrast \
+            libxkbcommon libxkbcommon-x11 libx11 libxcursor libxi libxrandr wayland fontconfig \
+            zstd desktop-file-utils hicolor-icon-theme dbus xdg-desktop-portal xdg-desktop-portal-gtk
 
-      - name: Checkout
-        uses: actions/checkout@v6
+      - uses: actions/checkout@v6
+        with:
+          ref: refs/tags/${{ github.event.release.tag_name }}
 
-      # Build exactly the released commit: pin the git source to the tag.
-      # pkgver() in the PKGBUILD derives the version number from Cargo.toml.
-      - name: Pin source to released tag
+      - name: Prepare release sources and PKGBUILD
         env:
           TAG: ${{ github.event.release.tag_name }}
-        run: sed -i "s|\.git\")|.git#tag=${TAG}\")|" FastTIFF/packaging/arch/PKGBUILD
-
-      # makepkg clones the tagged source, builds it, and packages.
-      - name: Build package
         run: |
+          # The runner owns the mounted checkout; Git runs as the container user.
+          git config --global --add safe.directory "$(pwd -P)"
+          bash FastTIFF/packaging/arch/prepare-release.sh "$TAG" arch-release
+
+      - name: Build package and generate AUR metadata
+        shell: bash
+        run: |
+          set -euo pipefail
           useradd -m builder
-          cp FastTIFF/packaging/arch/PKGBUILD /home/builder/PKGBUILD
-          chown -R builder:builder /home/builder
-          sudo -u builder bash -lc 'cd ~ && makepkg --noconfirm'
+          cp arch-release/{PKGBUILD,FastTIFF-*.tar.gz} /home/builder/
+          runuser -u builder -- bash -c 'cd "$HOME" && makepkg --cleanbuild --noconfirm && makepkg --printsrcinfo > .SRCINFO'
+          cp /home/builder/.SRCINFO arch-release/SRCINFO
+          cp /home/builder/fasttiff-*.pkg.tar.zst arch-release/FastTIFF-x86_64.pkg.tar.zst
 
-      # Stable, version-less name for the README's latest/download/ link (Arch is
-      # x86_64-only here; the package metadata still carries the version).
-      - name: Stage stable-named package
-        run: cp /home/builder/*.pkg.tar.zst FastTIFF-x86_64.pkg.tar.zst
+      - name: Verify installed Arch desktop integration
+        shell: bash
+        run: |
+          set -euo pipefail
+          pacman -U --noconfirm arch-release/FastTIFF-x86_64.pkg.tar.zst
+          desktop-file-validate /usr/share/applications/fasttiff.desktop
+          test -x /usr/bin/FastTIFF
+          test /usr/bin/FastTIFF -ef /usr/bin/fasttiff
+          test -s /usr/share/icons/hicolor/256x256/apps/fasttiff.png
+          gio mime image/tiff | grep -F fasttiff.desktop
+          if pacman -Qlq fasttiff | grep '/mimetypes/image-tiff[.]png$'; then
+            exit 1
+          fi
 
-      - name: Attach package to release
+      - name: Build and verify the precompiled AUR variant
+        shell: bash
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          set -euo pipefail
+          archive=arch-release/FastTIFF-x86_64.pkg.tar.zst
+          bash FastTIFF/packaging/arch/prepare-bin.sh "$TAG" "$archive" > arch-release/PKGBUILD-bin
+          bin_dir=/home/builder/bin-package
+          install -d -o builder -g builder "$bin_dir"
+          cp arch-release/PKGBUILD-bin "$bin_dir/PKGBUILD"
+          cp /home/builder/fasttiff-*.pkg.tar.zst "$bin_dir/"
+          runuser -u builder -- bash -ec 'cd "$1"; makepkg --cleanbuild --noconfirm; makepkg --printsrcinfo > .SRCINFO' _ "$bin_dir"
+          cp "$bin_dir/.SRCINFO" arch-release/SRCINFO-bin
+
+          # Compare the complete installed tree, including the lowercase executable symlink.
+          mkdir original-payload binary-payload
+          bsdtar -xf "$archive" -C original-payload usr/
+          bsdtar -xf "$bin_dir"/fasttiff-bin-*.pkg.tar.zst -C binary-payload usr/
+          diff -r --no-dereference original-payload/usr binary-payload/usr
+          pacman -R --noconfirm fasttiff
+          pacman -U --noconfirm "$bin_dir"/fasttiff-bin-*.pkg.tar.zst
+          test -x /usr/bin/FastTIFF
+          test /usr/bin/FastTIFF -ef /usr/bin/fasttiff
+          gio mime image/tiff | grep -F fasttiff.desktop
+
+      - name: Attach Arch package, sources and AUR files
         uses: softprops/action-gh-release@v3
         with:
-          files: FastTIFF-x86_64.pkg.tar.zst
+          fail_on_unmatched_files: true
+          files: |
+            arch-release/FastTIFF-x86_64.pkg.tar.zst
+            arch-release/FastTIFF-*.tar.gz
+            arch-release/PKGBUILD
+            arch-release/SRCINFO
+            arch-release/PKGBUILD-bin
+            arch-release/SRCINFO-bin
+            arch-release/PKGBUILD-LICENSE
+
+  publish-aur:
+    needs: build-arch
+    if: vars.AUR_PUBLISH_ENABLED == 'true' && !github.event.release.prerelease
+    runs-on: ubuntu-24.04
+    container: archlinux:latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - pkgbase: fasttiff
+            suffix: ''
+          - pkgbase: fasttiff-bin
+            suffix: '-bin'
+    environment: aur
+    permissions:
+      contents: read
+    concurrency:
+      group: publish-aur-${{ matrix.pkgbase }}
+      cancel-in-progress: false
+    env:
+      RELEASE_TAG: ${{ github.event.release.tag_name }}
+      AUR_PACKAGE: ${{ matrix.pkgbase }}
+      ASSET_SUFFIX: ${{ matrix.suffix }}
+    steps:
+      - name: Install publishing tools
+        run: pacman -Syu --noconfirm --needed git openssh github-cli
+
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Download packaging files from this release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --dir aur-files \
+            --pattern "PKGBUILD$ASSET_SUFFIX" --pattern "SRCINFO$ASSET_SUFFIX" --pattern PKGBUILD-LICENSE
+
+      - name: Publish ${{ matrix.pkgbase }} to the AUR
+        shell: bash
+        env:
+          AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          umask 077
+          : "${AUR_SSH_PRIVATE_KEY:?Set AUR_SSH_PRIVATE_KEY in the aur environment}"
+          aur_ssh_dir=$(mktemp -d)
+          export aur_ssh_dir
+          trap 'rm -rf -- "$aur_ssh_dir"' EXIT
+          printf '%s\n' "${AUR_SSH_PRIVATE_KEY//$'\r'/}" > "$aur_ssh_dir/key"
+          unset AUR_SSH_PRIVATE_KEY
+          # Arch's published ED25519 fingerprint is SHA256:RFzBCUItH9LZS0cKB5UE6ceAYhBD5C8GeOBip8Z11+4.
+          echo 'aur.archlinux.org ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEuBKrPzbawxA/k2g6NcyV5jmqwJ2s+zpgZGZ7tpLIcN' > "$aur_ssh_dir/known_hosts"
+          export GIT_SSH_COMMAND='ssh -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$aur_ssh_dir/known_hosts" -i "$aur_ssh_dir/key"'
+          git -c init.defaultBranch=master clone "ssh://aur@aur.archlinux.org/$AUR_PACKAGE.git" aur-checkout
+          cd aur-checkout
+          bash ../FastTIFF/packaging/arch/publish-aur.sh "$RELEASE_TAG" ../aur-files "$AUR_PACKAGE"
 
   # Builds a distributable Flatpak bundle (.flatpak) for both architectures on
   # native runners (ubuntu-24.04 -> x86_64, ubuntu-24.04-arm -> arm64) and
-  # attaches it. Ships the glow (OpenGL) backend, like the other Linux packages.
+  # attaches it.
   #
   # The flatpak-builder sandbox has no build-time network, so crates are vendored
   # first: flatpak-cargo-generator turns Cargo.lock into generated-sources.json,
@@ -441,10 +528,8 @@ jobs:
           files: ${{ env.FLATPAK_NAME }}
 
   # Builds a portable AppImage for both architectures (ubuntu-24.04 -> x86_64,
-  # ubuntu-24.04-arm -> arm64). linuxdeploy bundles the glow binary together
-  # with its shared-library dependencies (GTK3, OpenGL, X11, xkbcommon, …) into a
-  # single self-contained file that runs on most modern Linux distros with
-  # nothing to install. Native runners so the bundled libs match the target arch.
+  # ubuntu-24.04-arm -> arm64). linuxdeploy bundles the wgpu binary and its
+  # desktop libraries. The Vulkan loader and driver come from the host.
   build-appimage:
     strategy:
       fail-fast: false
@@ -467,18 +552,16 @@ jobs:
       - name: Cache cargo build
         uses: Swatinem/rust-cache@v2
 
-      # Same build-time libs the glow GUI links as the .deb job.
       - name: Install system dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            pkg-config libgtk-3-dev libgl1-mesa-dev \
+            pkg-config libgtk-3-dev \
             libx11-dev libxcursor-dev libxi-dev libxrandr-dev \
             libxkbcommon-dev libwayland-dev
 
-      # Linux ships glow (OpenGL), same rationale as the .deb (see that job).
-      - name: Build release binary (glow)
-        run: cargo build --release -p FastTIFF --no-default-features --features renderer-glow,builtin-plugins
+      - name: Build release binary (wgpu)
+        run: cargo build --locked --release -p FastTIFF --no-default-features --features renderer-wgpu,builtin-plugins
 
       # linuxdeploy assembles the AppDir (binary + its ldd-resolved libs +
       # AppRun) from the committed .desktop and icon, then its appimage plugin
@@ -590,18 +673,15 @@ jobs:
       # Release-mode tests so the arm64 build below reuses these artifacts.
       # This runner's own architecture only — see the note on the job.
       - name: Run tests
-        run: cargo test --workspace --release --target aarch64-apple-darwin
+        run: cargo test --locked --workspace --release --target aarch64-apple-darwin
 
-      # macOS ships the wgpu (Metal) backend, matching the crate default and the
-      # Windows job. wgpu is preferred on macOS because Apple deprecated OpenGL,
-      # so the glow path used for Linux is intentionally NOT used here. Pinned
-      # explicitly so the per-OS renderer split stays deliberate.
+      # Both macOS slices use wgpu (Metal).
       - name: Build release binaries (both architectures)
         run: |
           set -euo pipefail
           for target in aarch64-apple-darwin x86_64-apple-darwin; do
             echo "::group::$target"
-            cargo build --release --target "$target" \
+            cargo build --locked --release --target "$target" \
               -p FastTIFF --no-default-features --features renderer-wgpu,builtin-plugins
             echo "::endgroup::"
           done
@@ -648,7 +728,7 @@ jobs:
           DESCRIPTION: "Fast TIFF Viewer"
         run: |
           set -euo pipefail
-          VERSION="$(cargo metadata --no-deps --format-version 1 \
+          VERSION="$(cargo metadata --locked --no-deps --format-version 1 \
             | python3 -c 'import sys,json; print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"]=="FastTIFF"))')"
           echo "Building universal FastTIFF.app version $VERSION"
 
