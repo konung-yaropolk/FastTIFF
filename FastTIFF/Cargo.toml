@@ -48,6 +48,7 @@ builtin-plugins = [
     "plugin-turboreg-stabilize",
     "plugin-deconvolve",
     "plugin-png",
+    "plugin-jpeg",
     "plugin-oir",
     "plugin-nifti",
     "plugin-hdf5",
@@ -68,6 +69,7 @@ plugin-animation-3d = ["fasttiff-builtin-plugins/plugin-animation-3d", "_any-bui
 plugin-suite2p-stabilize = ["fasttiff-builtin-plugins/plugin-suite2p-stabilize", "_any-builtin"]
 plugin-turboreg-stabilize = ["fasttiff-builtin-plugins/plugin-turboreg-stabilize", "_any-builtin"]
 plugin-deconvolve = ["fasttiff-builtin-plugins/plugin-deconvolve", "_any-builtin"]
+plugin-jpeg = ["fasttiff-builtin-plugins/plugin-jpeg", "_any-builtin"]
 plugin-png = ["fasttiff-builtin-plugins/plugin-png", "_any-builtin"]
 plugin-oir = ["fasttiff-builtin-plugins/plugin-oir", "_any-builtin"]
 plugin-hdf5 = ["fasttiff-builtin-plugins/plugin-hdf5", "_any-builtin"]

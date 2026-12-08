@@ -8,9 +8,9 @@
 //! reading the pixels back catches that.
 
 use super::*;
+use fast_tiff_lib::{SampleType, StackMetaWrite, TiffWriter, WriterOptions};
 use fast_tiff_viewer::plugins::{describe_view, StackHost};
 use fast_tiff_viewer::{Document, Window};
-use fast_tiff_lib::{SampleType, StackMetaWrite, TiffWriter, WriterOptions};
 use fasttiff_plugin_api::{Params, VolumeMode, VolumeView};
 use std::io::Cursor;
 
@@ -205,7 +205,7 @@ fn export_ramp_of(sample: SampleType, window: Window) -> Vec<u8> {
     let bytes = w.finish().expect("finish").into_inner();
     let mut stack = Document::from_bytes(bytes, "ramp.tif".into(), false).expect("open");
     stack.display_mut().set_window(0, window);
-    fast_tiff_viewer::testing::set_luts(&mut stack, vec![grayscale_ramp()]);
+    fast_tiff_viewer::testing::set_luts(&mut stack, vec![fast_tiff_lib::color_ramp_lut([255; 3])]);
     let path = temp(&format!("{sample:?}"));
     export(&stack, &path);
     let (_, _, rgb) = read_png(&path);

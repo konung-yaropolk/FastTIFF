@@ -340,10 +340,22 @@ fn crop_same_both_ways(s: &Document) {
 #[cfg(feature = "plugin-png")]
 #[test]
 fn the_png_exporter_writes_the_same_file_through_the_boundary() {
+    exporter_parity(builtin::Png, "png");
+}
+
+#[test]
+fn the_jpeg_exporter_writes_the_same_file_through_the_boundary() {
+    exporter_parity(builtin::Jpeg, "jpg");
+}
+
+fn exporter_parity<E: Exporter + Default + 'static>(mut exporter: E, ext: &str) {
     let s = stack();
-    let dir = std::env::temp_dir().join(format!("ft-parity-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("ft-parity-{ext}-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let (a, b) = (dir.join("direct.png"), dir.join("through.png"));
+    let (a, b) = (
+        dir.join(format!("direct.{ext}")),
+        dir.join(format!("through.{ext}")),
+    );
 
     // The fixture's own premise: its channels are drawn in colour, or a
     // picture that lost its tables would look the same as one that kept them.
@@ -356,9 +368,9 @@ fn the_png_exporter_writes_the_same_file_through_the_boundary() {
         "the first channel should be magenta"
     );
 
-    let decls = builtin::Png.params(&host(&s));
+    let decls = exporter.params(&host(&s));
     let values = Params::defaults(&decls).clamp_to(&decls);
-    builtin::Png
+    exporter
         .export(
             &ExportRequest {
                 path: a.clone(),
@@ -369,7 +381,7 @@ fn the_png_exporter_writes_the_same_file_through_the_boundary() {
         .expect("direct export");
 
     let mut reg = Registry::empty();
-    reg.add_exporter::<builtin::Png>(Origin::BuiltIn);
+    reg.add_exporter::<E>(Origin::BuiltIn);
     let entry = reg.exporter_mut(0).unwrap();
     assert_eq!(entry.exporter.dialog(&host(&s)).unwrap(), decls);
     entry
@@ -386,7 +398,7 @@ fn the_png_exporter_writes_the_same_file_through_the_boundary() {
     let (da, db) = (std::fs::read(&a).unwrap(), std::fs::read(&b).unwrap());
     let _ = std::fs::remove_dir_all(&dir);
     assert!(!da.is_empty());
-    assert!(da == db, "the two PNGs differ");
+    assert!(da == db, "the two {ext} files differ");
 }
 
 /// And the PNG importer reads that file back the same both ways — what the
@@ -395,11 +407,24 @@ fn the_png_exporter_writes_the_same_file_through_the_boundary() {
 #[cfg(feature = "plugin-png")]
 #[test]
 fn the_png_importer_reads_the_same_through_the_boundary() {
+    importer_parity(builtin::Png, builtin::PngImport, "png");
+}
+
+#[test]
+fn the_jpeg_importer_reads_the_same_through_the_boundary() {
+    importer_parity(builtin::Jpeg, builtin::JpegImport, "jpeg");
+}
+
+fn importer_parity<I: Importer + Default + 'static>(
+    mut exporter: impl Exporter,
+    mut direct: I,
+    ext: &str,
+) {
     let s = stack();
-    let dir = std::env::temp_dir().join(format!("ft-parity-in-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("ft-parity-in-{ext}-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let file = dir.join("frame.png");
-    builtin::Png
+    let file = dir.join(format!("frame.{ext}"));
+    exporter
         .export(
             &ExportRequest {
                 path: file.clone(),
@@ -421,11 +446,10 @@ fn the_png_importer_reads_the_same_through_the_boundary() {
         params: Params::new(),
     };
     let head = Registry::read_head(&file);
-    let mut direct = builtin::PngImport;
     let by_hand = direct.import(&request, &mut Quiet).expect("direct import");
 
     let mut reg = Registry::empty();
-    reg.add_importer::<builtin::PngImport>(Origin::BuiltIn);
+    reg.add_importer::<I>(Origin::BuiltIn);
     let entry = reg.importer_mut(0).unwrap();
     assert_eq!(
         entry.importer.probe(&file, &head),

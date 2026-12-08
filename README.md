@@ -12,7 +12,8 @@ FastTIFF is a desktop and browser viewer for scientific TIFF stacks. Scrub throu
 frames, adjust contrast and color per channel, or explore a Z-stack in 3D. It
 reads ImageJ and OME-TIFF metadata so channels, slices, and time points appear
 on their own axes. The desktop app reads large stacks on demand and includes
-importers for Olympus OIR, HDF5, NIfTI, and DICOM images.
+importers for Olympus OIR, HDF5, NIfTI, and DICOM images. It also opens JPEG and
+PNG files and exports the displayed frame in either format.
 
 [Open FastTIFF Online](https://konung-yaropolk.github.io/FastTIFF/) · [Download the desktop app](#downloads) · [Build from source](#build--run) · [Technical reference](TECHNICAL.md)
 

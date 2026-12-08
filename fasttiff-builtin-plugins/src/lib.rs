@@ -249,16 +249,16 @@ builtins! {
     nifti if (all(feature = "plugin-nifti", not(target_arch = "wasm32"))) => importers(Nifti);
     hdf5 if (all(feature = "plugin-hdf5", not(target_arch = "wasm32"))) => importers(Hdf5);
     png if (feature = "plugin-png") => importers(PngImport) exporters(Png);
+    jpeg if (feature = "plugin-jpeg") => importers(JpegImport) exporters(Jpeg);
 }
 
 /// What more than one of them is built from, and the reason each of them can be
 /// chosen on its own.
 ///
 /// Compiled when a plugin that uses one of its facilities is. Each plugin's
-/// feature names the facilities it uses (`_shared-deliver`, `_shared-store`,
-/// `_shared-edges` in the manifest), so the conditions here and inside the
-/// module name three facilities rather than lists of plugins to keep in step.
+/// feature enables the shared facilities it needs in the manifest.
 #[cfg(any(
+    feature = "_shared-display-rgb",
     feature = "_shared-deliver",
     feature = "_shared-store",
     feature = "_shared-edges"

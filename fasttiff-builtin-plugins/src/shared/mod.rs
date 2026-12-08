@@ -3,7 +3,10 @@
 //! Three things every tool that hands back an image needs, and which have to
 //! agree between them: the "open in a new window" checkbox, the key it is read
 //! by, and how a result is stored.
-//!
+
+#[cfg(feature = "_shared-display-rgb")]
+pub(crate) mod display_rgb;
+
 #[cfg(any(
     feature = "plugin-suite2p-stabilize",
     feature = "plugin-turboreg-stabilize"

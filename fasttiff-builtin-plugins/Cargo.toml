@@ -3,7 +3,7 @@ name = "fasttiff-builtin-plugins"
 version = "0.28.4"
 edition = "2021"
 rust-version.workspace = true
-description = "The plugins FastTIFF compiles in: filters, registration, deconvolution, and the PNG, OIR, NIfTI and DICOM importers, written against the FastTIFF plugin SDK alone."
+description = "The plugins FastTIFF compiles in: filters, registration, deconvolution, and the JPEG, PNG, OIR, NIfTI and DICOM importers, written against the FastTIFF plugin SDK alone."
 # GPL-3.0, where the viewer core and the plugin SDK are MPL-2.0. Two of the
 # plugins here link GPL-3.0-only crates: `stabilize` is a port of suite2p's
 # registration (`suite2p-registration`), `turboreg` links
@@ -39,17 +39,11 @@ default = ["threads", "mmap", "builtin-plugins"]
 # `plugin-deconvolve` carries an FFT and `plugin-suite2p-stabilize` carries a
 # whole registration crate.
 #
-# Removing one is a product decision rather than a build tweak, so two of them
-# are worth calling out:
-#
-# * `plugin-suite2p-stabilize` and `plugin-turboreg-stabilize` are the two that
-#   link GPL-3.0-only crates (see the licence note above). A build without both
-#   links none of the registration crates, but this crate is GPL-3.0-only
-#   itself, so whatever links it is GPL-3.0 whichever plugins are on. Leaving
-#   them out makes a smaller build, not a differently licensed one.
-# * `plugin-png` is the only importer *and* exporter a browser build has.
-#   Without it the web build can open nothing but TIFF and save nothing but
-#   TIFF, which is a smaller application than it looks.
+# `plugin-suite2p-stabilize` and `plugin-turboreg-stabilize` are the two that
+# link GPL-3.0-only crates (see the licence note above). A build without both
+# links none of the registration crates, but this crate is GPL-3.0-only
+# itself, so whatever links it is GPL-3.0 whichever plugins are on. Leaving
+# them out makes a smaller build, not a differently licensed one.
 #
 # Nothing here is target-gated. Plugins that cannot work on a given target say
 # so in their own `cfg` next to the reason — see the `builtins!` table in
@@ -65,6 +59,7 @@ builtin-plugins = [
     "plugin-turboreg-stabilize",
     "plugin-deconvolve",
     "plugin-png",
+    "plugin-jpeg",
     "plugin-oir",
     "plugin-nifti",
     "plugin-hdf5",
@@ -104,7 +99,8 @@ plugin-turboreg-stabilize = [
     "_shared-edges",
 ]
 plugin-deconvolve = ["dep:rustfft", "dep:fast-tiff-lib", "_shared-deliver", "_shared-store"]
-plugin-png = ["dep:png"]
+plugin-png = ["dep:png", "_shared-display-rgb"]
+plugin-jpeg = ["dep:image", "_shared-display-rgb"]
 plugin-oir = ["dep:oir-reader"]
 # The two MRI readers. `plugin-dicom` brings nothing with it — the format is
 # read from its own bytes — and `plugin-nifti` brings only gzip, which
@@ -121,6 +117,7 @@ plugin-dicom = ["dep:zune-jpeg"]
 # Each plugin feature above names the ones it uses, so the code's conditions
 # name a facility rather than a list of plugins that has to be kept in step by
 # hand. Not for choosing directly.
+_shared-display-rgb = []
 _shared-deliver = []
 _shared-store = []
 _shared-edges = []
@@ -188,11 +185,9 @@ turboreg-registration = { path = "../turboreg-registration", default-features = 
 # the same wgpu they and the renderer use, so it adds nothing to the build.
 wgpu = { workspace = true, optional = true }
 
-# Two plugins that the browser build also gets, so their dependencies are not
-# desktop-only either: `png` for the PNG importer/exporter, `rustfft` for the
-# deconvolution tools. Both build for wasm. Optional, and pulled in by the
-# plugin that needs them — see the feature list above.
+# Both image codecs are pure Rust and available on WebAssembly.
 png = { version = "0.18", optional = true }
+image = { version = "0.25", default-features = false, features = ["jpeg"], optional = true }
 # Convolving a 512-cubed volume with a PSF directly is 10^14 multiplies; through
 # a pair of FFTs it is seconds, so an FFT is no more optional here than it is
 # for registration. Same crate and same major version `suite2p-registration`

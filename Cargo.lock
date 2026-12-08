@@ -929,6 +929,7 @@ dependencies = [
  "fasttiff-plugin-api",
  "flate2",
  "hdf5-reader",
+ "image",
  "image-registration-support",
  "log",
  "lyon_tessellation",
@@ -1478,6 +1479,8 @@ dependencies = [
  "num-traits",
  "png",
  "tiff",
+ "zune-core",
+ "zune-jpeg",
 ]
 
 [[package]]

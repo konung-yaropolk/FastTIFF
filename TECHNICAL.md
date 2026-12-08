@@ -83,7 +83,7 @@ file" to get the dialog back), and the name is taken from what the window is
 showing. And the whole file is assembled in memory instead of streamed, so
 saving peaks at roughly the stack's own size on top of what is already loaded,
 against the 4 GB ceiling above — and the page freezes while it encodes, for the
-same no-threads reason the volume builder does. Plugin **exporters** (PNG and
+same no-threads reason the volume builder does. Plugin **exporters** (PNG, JPEG and
 anything a `.dll` adds) are desktop-only: an exporter's contract is that it
 writes the file itself, given a path, and there is no path to give it.
 
@@ -654,7 +654,7 @@ Some plugins ship *inside* the binary rather than as libraries, from the
 `fasttiff-builtin-plugins` crate: Crop, Invert, Z
 Project, Plot third axis, the three Slice tools, 3D animation, Generate PSF,
 Deconvolve,
-suite2p stabilization, TurboReg stabilization, the PNG importer/exporter, the
+suite2p stabilization, TurboReg stabilization, the PNG and JPEG importers/exporters, the
 Olympus OIR reader and the two MRI importers below.
 They are written against the same contract a `.dll` is — the crate depends on
 the plugin SDK and not on the viewer, so it cannot do otherwise — and installed
