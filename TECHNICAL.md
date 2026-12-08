@@ -710,6 +710,16 @@ plugins along with the default renderer. Release builds that select a renderer
 explicitly include `builtin-plugins`. To build an application without any
 built-in plugins, pass `--features plugins-none`.
 
+- **Changed in 1.28.1:** a desktop build with fewer plugin features is really
+  trimmed, now that the built-ins live in `fasttiff-builtin-plugins` rather
+  than in the viewer. Before, it still compiled and linked every plugin and
+  the registration crates, through the viewer's own defaults. Now
+  `fast-tiff-viewer` depends directly on none of `rustfft`, `png`, the
+  registration crates, `wgpu`, `oir-reader`, `flate2` or `zune-jpeg`, and
+  each comes in only with the plugin, renderer or library that uses it
+  (`flate2` with fast-tiff-lib's Deflate codec, `png` with the app's window
+  icon and eframe's clipboard, so those two stay).
+
 The shared-library lane is native-only — there is no `dlopen` in a browser — so
 the web build gets the built-ins and no way to add to them.
 
