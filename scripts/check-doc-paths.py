@@ -39,7 +39,7 @@ ALLOWED = {
     'generated-sources.json', 'flatpak-cargo-generator.py', 'recording.txt',
     # C headers: the system's, libtiff's (built from source by the bench), and
     # the NIfTI-1 reference header the format is specified by.
-    'math.h', 'stdint.h', 'stdio.h', 'stdlib.h',
+    'inttypes.h', 'math.h', 'stdint.h', 'stdio.h', 'stdlib.h',
     'tif_config.h', 'tiffconf.h', 'tiffvers.h', 'nifti1.h',
     # Upstream sources a port is compared against: Rust's standard library,
     # suite2p's Python, TurboReg's licence.

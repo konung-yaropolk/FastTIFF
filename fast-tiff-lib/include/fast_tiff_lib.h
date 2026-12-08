@@ -21,9 +21,12 @@
  * ftl_frame_count() and ftl_frame_info() for its frames (one per IFD),
  * ftl_metadata() for its shape and calibration, ftl_sample_count() to size a
  * buffer and ftl_read_u8/u16/f32() to decode a frame into it, and
- * ftl_stack_free() at the end. Writing: fill an FtlWriterOptions with
- * ftl_writer_options_default(), change what differs, ftl_writer_create(),
- * ftl_writer_write_*() each frame, ftl_writer_finish().
+ * ftl_stack_free() at the end. For measuring, the exact reads:
+ * ftl_sample_type() names a frame's sample type, ftl_read_stored() gives its
+ * samples as that type, and ftl_read_f64() its values as doubles. Writing:
+ * fill an FtlWriterOptions with ftl_writer_options_default(), change what
+ * differs, ftl_writer_create(), ftl_writer_write_*() each frame,
+ * ftl_writer_finish().
  *
  * Every call that can fail returns an FTL_* status; ftl_last_error() says why
  * one was not FTL_OK. A failure has the same status whichever call meets it:
@@ -56,7 +59,7 @@ extern "C" {
 /* 0 to 4 mean the same in OIR_, S2P_ and TR_; this library's own statuses follow from 5. */
 #define FTL_OK 0               /* done */
 #define FTL_CANCELLED 1        /* reserved: never returned here, kept so 0-4 match the other C APIs */
-#define FTL_INVALID_ARGUMENT 2 /* a pointer, size, index, buffer or option it cannot take, a frame the reader called does not read (a 16-bit frame through ftl_read_u8), or a writer used out of turn */
+#define FTL_INVALID_ARGUMENT 2 /* a pointer, size, index, buffer or option it cannot take, a frame the reader called does not read (a 16-bit frame through ftl_read_u8, an int32_t one through ftl_read_stored asked for another type), or a writer used out of turn */
 #define FTL_UNAVAILABLE 3      /* not in this build or on this target (ftl_open without `mmap`, ZSTD without `codec-zstd`) */
 #define FTL_FAILED 4           /* something inside the library went wrong (a panic, a codec failing where no input should) */
 #define FTL_IO 5               /* a file could not be opened, created, mapped, read or written */
@@ -76,7 +79,7 @@ extern "C" {
 #define FTL_COMPRESSION_PACKBITS 32773
 #define FTL_COMPRESSION_ZSTD 50000 /* needs the `codec-zstd` feature (a default) */
 
-/* FtlWriterOptions.sample_type. */
+/* Sample types: FtlWriterOptions.sample_type, ftl_sample_type(), ftl_read_stored(). */
 #define FTL_TYPE_U8 0
 #define FTL_TYPE_I8 1
 #define FTL_TYPE_U16 2 /* the default */
@@ -87,6 +90,7 @@ extern "C" {
 #define FTL_TYPE_U64 7
 #define FTL_TYPE_I64 8
 #define FTL_TYPE_F64 9
+#define FTL_TYPE_F16 10 /* an IEEE half float: no C type, so written and read as its 16 bits (uint16_t; ftl_read_u16 gives them unmapped too), its values through ftl_read_f32/f64 */
 
 /* Metadata dialects: what a file used (FtlMetadata.format), what to write (FtlWriterOptions.metadata_format). */
 #define FTL_METADATA_NONE 0 /* none recognised; none written */
@@ -264,23 +268,31 @@ int ftl_resolve_dimensions(size_t channels, size_t slices, size_t frames, FtlDim
 int ftl_plane_index(const FtlStack *s, const FtlDims *dims, size_t c, size_t z, size_t t, size_t *index);
 
 /*
- * How many values ftl_read_u8/u16/f32 write for frame `index`: width * height * samples_per_pixel.
- * FTL_TOO_LARGE when that does not fit in a size_t.
+ * How many values ftl_read_u8/u16/f32/f64 and ftl_read_stored write for frame `index`: width *
+ * height * samples_per_pixel. FTL_TOO_LARGE when that does not fit in a size_t.
  */
 int ftl_sample_count(const FtlStack *s, size_t index, size_t *count);
 
 /*
+ * The type of frame `index`'s samples, an FTL_TYPE_*: what ftl_read_stored reads it as. 4-bit
+ * palette indices are FTL_TYPE_U8, one per byte; a 16-bit float is FTL_TYPE_F16. FTL_FORMAT for
+ * a depth and format no type names (an 8-bit float, a 12-bit integer), with *sample_type left as
+ * it was.
+ */
+int ftl_sample_type(const FtlStack *s, size_t index, int *sample_type);
+
+/*
  * Decode frame `index` into `out`, which holds `len` values: at least
  * ftl_sample_count(), or FTL_INVALID_ARGUMENT, and aligned for them (as a
- * uint16_t or float array is), or FTL_INVALID_ARGUMENT. `out` must also be
- * initialized memory: from calloc, say, or written once before, as a buffer
- * reused from read to read is. The library takes it as an array of values,
- * which Rust allows only over initialized memory; what was there before is
- * never read. Planes one after another. FTL_FORMAT for a frame it cannot
- * decode (damaged, or a codec, bit depth or sample format it has no code
- * for), FTL_TOO_LARGE for one too large to decode here, FTL_UNAVAILABLE for
- * ZSTD in a build without `codec-zstd`, and FTL_INVALID_ARGUMENT for a frame
- * the reader called does not take.
+ * uint16_t, float or double array is), or FTL_INVALID_ARGUMENT. `out` must
+ * also be initialized memory: from calloc, say, or written once before, as a
+ * buffer reused from read to read is. The library takes it as an array of
+ * values, which Rust allows only over initialized memory; what was there
+ * before is never read. Planes one after another. FTL_FORMAT for a frame it
+ * cannot decode (damaged, or a codec, bit depth or sample format it has no
+ * code for), FTL_TOO_LARGE for one too large to decode here, FTL_UNAVAILABLE
+ * for ZSTD in a build without `codec-zstd`, and FTL_INVALID_ARGUMENT for a
+ * frame the reader called does not take.
  *
  * The frame is decoded straight into `out`, so after any status but FTL_OK
  * what `out` holds is unspecified: a decode that fails part of the way leaves
@@ -293,14 +305,33 @@ int ftl_sample_count(const FtlStack *s, size_t index, size_t *count);
  * ftl_read_u16: any depth for display: 8-bit widened onto 0-65535, signed offset to unsigned,
  *               32/64-bit rescaled from range[0]..range[1], or each plane's own min..max when
  *               `range` is NULL (ftl_float_minmax gives one range for the whole frame).
+ *               A half float comes back as its 16 bits, unmapped (negative halves above
+ *               positive ones): ftl_read_f32 and ftl_read_f64 give its values.
  *               4-bit is FTL_INVALID_ARGUMENT: ftl_read_u8 and ftl_read_f32 read it.
  * ftl_read_f32: any depth as float in the file's own units (8-bit 200 is 200.0, signed 16-bit
  *               -1 is -1.0, a half float its exact value): no widening, offset or rescale.
  *               Integers past 2^24 and 64-bit floats round to the nearest float.
+ * ftl_read_f64: ftl_read_f32's values as double, exact for every type of 32 bits or fewer and
+ *               for doubles (bit for bit, NaN payloads and all); 64-bit integers past 2^53
+ *               round. An 8-bit float, which ftl_read_f32 refuses too, is FTL_FORMAT.
  */
 int ftl_read_u8(const FtlStack *s, size_t index, uint8_t *out, size_t len);
 int ftl_read_u16(const FtlStack *s, size_t index, const float *range, uint16_t *out, size_t len);
 int ftl_read_f32(const FtlStack *s, size_t index, float *out, size_t len);
+int ftl_read_f64(const FtlStack *s, size_t index, double *out, size_t len);
+
+/*
+ * Frame `index`'s samples exactly as stored, as values of their own type in the host's byte
+ * order: nothing widened, offset, rescaled or rounded (an int32_t past 2^24, a uint64_t past
+ * 2^53, a double's bits, all as they are). `sample_type` is the frame's FTL_TYPE_*, from
+ * ftl_sample_type, and says what `out` is an array of: uint8_t for FTL_TYPE_U8 (4-bit indices
+ * one per byte), int32_t for FTL_TYPE_I32, ..., double for FTL_TYPE_F64, and for FTL_TYPE_F16
+ * each half float's 16 bits as a uint16_t. Any other type, even one of the same size, is
+ * FTL_INVALID_ARGUMENT before anything is decoded, as is a number that is no FTL_TYPE_*; a frame
+ * no type names is FTL_FORMAT, as ftl_sample_type says. Otherwise `out`, `len` (values of that
+ * type) and the statuses are as for the readers above.
+ */
+int ftl_read_stored(const FtlStack *s, size_t index, int sample_type, void *out, size_t len);
 
 /*
  * A CMYK frame (FtlFrameInfo.cmyk) converted to red, green and blue planes:
@@ -329,7 +360,8 @@ int ftl_writer_options_default(FtlWriterOptions *out);
 /*
  * Create (or truncate) `path` and a writer for it. Options it refuses leave
  * no file behind. On FTL_OK `*out` is the writer, else NULL. Options it
- * cannot take are FTL_INVALID_ARGUMENT, a frame too large to address
+ * cannot take are FTL_INVALID_ARGUMENT (OME metadata of FTL_TYPE_F16 among
+ * them: OME has no half float), a frame too large to address
  * FTL_TOO_LARGE, ZSTD without `codec-zstd` or a target with no filesystem
  * FTL_UNAVAILABLE, and a file it cannot create FTL_IO.
  */
@@ -339,8 +371,8 @@ int ftl_writer_create(const char *path, const FtlWriterOptions *options, FtlWrit
  * Append one frame: `count` = width * height * samples_per_pixel samples,
  * interleaved, or plane after plane with `planar`. Each takes its own sample
  * type only; ftl_writer_write_bytes takes any, as little-endian bytes
- * (`len` = count * bytes per sample). The wrong type or count is
- * FTL_INVALID_ARGUMENT, a failed write FTL_IO.
+ * (`len` = count * bytes per sample), a half float as its 16 bits. The wrong
+ * type or count is FTL_INVALID_ARGUMENT, a failed write FTL_IO.
  */
 int ftl_writer_write_u8(FtlWriter *w, const uint8_t *samples, size_t count);
 int ftl_writer_write_u16(FtlWriter *w, const uint16_t *samples, size_t count);

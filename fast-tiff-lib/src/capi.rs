@@ -18,9 +18,12 @@
 //!
 //! The shape follows the Rust API. Reading: open a stack with [`ftl_open`]
 //! (memory-mapped) or [`ftl_open_bytes`] (copied from memory), look at it with
-//! [`ftl_frame_info`] and [`ftl_metadata`], and decode a plane into the
+//! [`ftl_frame_info`] and [`ftl_metadata`], and decode a frame into the
 //! caller's buffer with [`ftl_read_u8`], [`ftl_read_u16`] or [`ftl_read_f32`],
-//! sized by [`ftl_sample_count`]. Writing: fill an [`FtlWriterOptions`] from
+//! sized by [`ftl_sample_count`]. For measuring, the exact reads:
+//! [`ftl_read_stored`] gives the samples themselves, as the type
+//! [`ftl_sample_type`] names ([`Native`]), and [`ftl_read_f64`] the file's
+//! values as doubles ([`FileF64`]). Writing: fill an [`FtlWriterOptions`] from
 //! [`ftl_writer_options_default`], [`ftl_writer_create`], append frames, and
 //! [`ftl_writer_finish`]. With the habits a C caller expects: every call that
 //! can fail returns a status, `FTL_OK` or why not; [`ftl_last_error`] says why
@@ -60,7 +63,9 @@ use std::io::BufWriter;
 use std::sync::{Mutex, PoisonError};
 
 use crate::error::{bail, Context, OptionContext};
-use crate::units::{CmykRgb16, CmykRgb8, Display, File as FileUnits, Stored, Units};
+use crate::units::{
+    CmykRgb16, CmykRgb8, Display, File as FileUnits, FileF64, Native, Stored, Units,
+};
 use crate::{
     resolve_dimensions, ByteOrder, Compression, DecodeScratch, DisplayMode, Error, ErrorKind,
     FrameInfo, MetadataFormat, ResolvedDimensions, Result, SampleFormat, SampleType, StackMeta,
@@ -81,7 +86,8 @@ pub const FTL_CANCELLED: c_int = status::CANCELLED;
 /// A pointer, size, index, buffer or option the call cannot take — a frame
 /// among them, when the reader called does not read its depth or layout (a
 /// 16-bit frame through [`ftl_read_u8`], an RGB one through
-/// [`ftl_read_rgb_u8`]) — or a writer used out of turn
+/// [`ftl_read_rgb_u8`], an `int32_t` one through [`ftl_read_stored`] asked
+/// for anything but `FTL_TYPE_I32`) — or a writer used out of turn
 /// ([`ErrorKind::InvalidInput`]).
 pub const FTL_INVALID_ARGUMENT: c_int = status::INVALID_ARGUMENT;
 /// Not in this build or on this target: `ftl_open` without the `mmap`
@@ -148,6 +154,11 @@ pub const FTL_TYPE_U64: c_int = 7;
 pub const FTL_TYPE_I64: c_int = 8;
 /// [`SampleType::F64`].
 pub const FTL_TYPE_F64: c_int = 9;
+/// [`SampleType::F16`], an IEEE half float: written from its bits
+/// ([`ftl_writer_write_bytes`]), read as its bits ([`ftl_read_stored`], into
+/// `uint16_t`, and [`ftl_read_u16`], which gives them unmapped too) or as its
+/// value ([`ftl_read_f32`], [`ftl_read_f64`]).
+pub const FTL_TYPE_F16: c_int = 10;
 
 /// [`MetadataFormat::None`]: no recognised metadata (read), none written
 /// (write).
@@ -444,12 +455,48 @@ fn sample_type_of(v: c_int) -> Result<SampleType, String> {
         FTL_TYPE_U64 => SampleType::U64,
         FTL_TYPE_I64 => SampleType::I64,
         FTL_TYPE_F64 => SampleType::F64,
+        FTL_TYPE_F16 => SampleType::F16,
         _ => {
             return Err(format!(
                 "sample_type {v} is not one of the FTL_TYPE_* values"
             ))
         }
     })
+}
+
+/// The `FTL_TYPE_*` of `t`. Exhaustive, so a type added to the crate has to
+/// be given a code here before it builds.
+fn type_code(t: SampleType) -> c_int {
+    match t {
+        SampleType::U8 => FTL_TYPE_U8,
+        SampleType::I8 => FTL_TYPE_I8,
+        SampleType::U16 => FTL_TYPE_U16,
+        SampleType::I16 => FTL_TYPE_I16,
+        SampleType::F16 => FTL_TYPE_F16,
+        SampleType::U32 => FTL_TYPE_U32,
+        SampleType::I32 => FTL_TYPE_I32,
+        SampleType::F32 => FTL_TYPE_F32,
+        SampleType::U64 => FTL_TYPE_U64,
+        SampleType::I64 => FTL_TYPE_I64,
+        SampleType::F64 => FTL_TYPE_F64,
+    }
+}
+
+/// `t` in C's words: its `FTL_TYPE_*` name and the C type of one sample.
+fn type_name(t: SampleType) -> &'static str {
+    match t {
+        SampleType::U8 => "FTL_TYPE_U8 (uint8_t)",
+        SampleType::I8 => "FTL_TYPE_I8 (int8_t)",
+        SampleType::U16 => "FTL_TYPE_U16 (uint16_t)",
+        SampleType::I16 => "FTL_TYPE_I16 (int16_t)",
+        SampleType::F16 => "FTL_TYPE_F16 (half floats, as uint16_t bits)",
+        SampleType::U32 => "FTL_TYPE_U32 (uint32_t)",
+        SampleType::I32 => "FTL_TYPE_I32 (int32_t)",
+        SampleType::F32 => "FTL_TYPE_F32 (float)",
+        SampleType::U64 => "FTL_TYPE_U64 (uint64_t)",
+        SampleType::I64 => "FTL_TYPE_I64 (int64_t)",
+        SampleType::F64 => "FTL_TYPE_F64 (double)",
+    }
 }
 
 fn compression_of(v: u16) -> Result<Compression, String> {
@@ -1066,10 +1113,11 @@ pub unsafe extern "C" fn ftl_plane_index(
     }
 }
 
-/// How many values [`ftl_read_u8`], [`ftl_read_u16`] and [`ftl_read_f32`]
-/// write for frame `index`: `width * height * samples_per_pixel`
-/// ([`FrameInfo::sample_count`]). [`ftl_read_rgb_u8`] and
-/// [`ftl_read_rgb_u16`] write `3 * width * height` instead.
+/// How many values [`ftl_read_u8`], [`ftl_read_u16`], [`ftl_read_f32`],
+/// [`ftl_read_f64`] and [`ftl_read_stored`] write for frame `index`: `width *
+/// height * samples_per_pixel` ([`FrameInfo::sample_count`]).
+/// [`ftl_read_rgb_u8`] and [`ftl_read_rgb_u16`] write `3 * width * height`
+/// instead.
 ///
 /// # Safety
 ///
@@ -1096,12 +1144,41 @@ pub unsafe extern "C" fn ftl_sample_count(
     }
 }
 
+/// The type of frame `index`'s samples, an `FTL_TYPE_*`, from its
+/// `BitsPerSample` and `SampleFormat` ([`FrameInfo::sample_type`]): the type
+/// [`ftl_read_stored`] reads it as, and the one a writer writing it back
+/// takes. 4-bit palette indices are `FTL_TYPE_U8`, one to a byte, as the
+/// readers give them; a 16-bit float is `FTL_TYPE_F16`. A depth and format no
+/// type names (an 8-bit float, a 12-bit integer) is `FTL_FORMAT`, and
+/// `*sample_type` is left as it was.
+///
+/// # Safety
+///
+/// `s` is null or a live stack; `sample_type` points to one writable `int`.
+#[no_mangle]
+pub unsafe extern "C" fn ftl_sample_type(
+    s: *const FtlStack,
+    index: usize,
+    sample_type: *mut c_int,
+) -> c_int {
+    let (_, f) = match frame_at(s, index) {
+        Ok(v) => v,
+        Err(status) => return status,
+    };
+    if sample_type.is_null() {
+        return ERRORS.fail(FTL_INVALID_ARGUMENT, "sample_type is NULL");
+    }
+    match f.sample_type().with_context(|| format!("frame {index}")) {
+        Ok(t) => {
+            sample_type.write(type_code(t));
+            FTL_OK
+        }
+        Err(e) => fail_with(&e),
+    }
+}
+
 /// Values a reader writes: one plane per sample, or three for the RGB ones.
 type Count = fn(&FrameInfo) -> Result<usize>;
-
-/// A reader's own refusal of a frame it does not take, before anything is
-/// decoded, in the C interface's words.
-type Takes = fn(&FrameInfo) -> Result<()>;
 
 fn all_samples(f: &FrameInfo) -> Result<usize> {
     f.sample_count()
@@ -1138,6 +1215,22 @@ fn takes_u16(f: &FrameInfo) -> Result<()> {
 }
 
 fn takes_any(_: &FrameInfo) -> Result<()> {
+    Ok(())
+}
+
+/// That the frame's samples are `want`s, which [`ftl_read_stored`] was asked
+/// for: any other type would make its buffer the wrong array.
+fn takes_type(f: &FrameInfo, want: SampleType) -> Result<()> {
+    let have = f.sample_type()?;
+    if have != want {
+        bail!(
+            InvalidInput,
+            "the frame's samples are {}, and ftl_read_stored was asked for {}: it reads a frame \
+             only as its own type, which ftl_sample_type gives",
+            type_name(have),
+            type_name(want)
+        );
+    }
     Ok(())
 }
 
@@ -1196,22 +1289,27 @@ fn with_planes<T, R>(
 
 /// Decode frame `index` in `units`, every plane one after another, straight
 /// into the `len` values at `out`: after checking `out`, `len` against
-/// `count`, and the frame against `takes`, in that order, so a call refused
-/// writes nothing. A decode that fails part of the way leaves `out` holding
-/// whatever it had reached.
+/// `count`, and the frame against `takes` (a reader's own refusal of a frame
+/// it does not take, in the C interface's words), in that order, so a call
+/// refused writes nothing. A decode that fails part of the way leaves `out`
+/// holding whatever it had reached.
+///
+/// `out` is an array of `T`, which is `units`' sample or, for a half float's
+/// bits read as bytes, a whole number of them: `count`, `len` and the
+/// alignment are in `T`s.
 ///
 /// # Safety
 ///
 /// `s` is null or a live stack; `out` is null or points to `len` writable,
 /// initialized values.
-unsafe fn read_into<U: Units>(
+unsafe fn read_into<U: Units, T: bytemuck::Pod>(
     s: *const FtlStack,
     index: usize,
     units: U,
-    out: *mut U::Sample,
+    out: *mut T,
     len: usize,
     count: Count,
-    takes: Takes,
+    takes: impl FnOnce(&FrameInfo) -> Result<()>,
 ) -> c_int {
     ERRORS.guarded(|| {
         let (h, f) = match frame_at(s, index) {
@@ -1226,7 +1324,7 @@ unsafe fn read_into<U: Units>(
                 FTL_INVALID_ARGUMENT,
                 format!(
                     "out is not aligned for its {}-byte values",
-                    std::mem::align_of::<U::Sample>()
+                    std::mem::align_of::<T>()
                 ),
             );
         }
@@ -1256,15 +1354,25 @@ unsafe fn read_into<U: Units>(
             Ok(n) => n,
             Err(e) => return fail_with(&e),
         };
+        // The decode's bytes and the buffer's, compared only when both are
+        // known: two sizes past the address space are no match.
         let planes = frame.planes(units);
-        if per_plane.checked_mul(planes) != Some(needed) {
-            return ERRORS.fail(
-                FTL_FAILED,
-                format!(
-                    "frame {index} decodes to {planes} plane(s) of {per_plane} values, not the \
-                     {needed} values expected"
-                ),
-            );
+        let unit = std::mem::size_of::<U::Sample>();
+        let value = std::mem::size_of::<T>();
+        let decoded = per_plane
+            .checked_mul(planes)
+            .and_then(|n| n.checked_mul(unit));
+        match (decoded, needed.checked_mul(value)) {
+            (Some(a), Some(b)) if a == b => {}
+            _ => {
+                return ERRORS.fail(
+                    FTL_FAILED,
+                    format!(
+                        "frame {index} decodes to {planes} plane(s) of {per_plane} {unit}-byte \
+                         samples, not the {needed} {value}-byte values expected"
+                    ),
+                )
+            }
         }
         // SAFETY: `out` is not NULL and is aligned (both checked above), and
         // the caller promises `len >= needed` writable values. A slice asks
@@ -1275,6 +1383,9 @@ unsafe fn read_into<U: Units>(
         // the buffer held cannot change what it gets (the oracle's dirty
         // buffers check that).
         let out = std::slice::from_raw_parts_mut(out, needed);
+        // The same memory as `units`' samples: `T` itself, or the bytes of
+        // a `T` that is a whole number of them, so this cast cannot fail.
+        let out: &mut [U::Sample] = bytemuck::cast_slice_mut(out);
         // Reading ZSTD without the codec comes back as the build's limit, not
         // the file's fault: the decoder says `Unavailable`, the status writing
         // it gets.
@@ -1326,10 +1437,12 @@ pub unsafe extern "C" fn ftl_read_u8(
 /// another ([`Display`]): 16-bit as it is, 8-bit widened onto 0..=65535,
 /// signed offset into unsigned, 32- and 64-bit rescaled from
 /// `range[0]..range[1]` — or from each plane's own minimum and maximum when
-/// `range` is NULL. A 4-bit frame is `FTL_INVALID_ARGUMENT`: [`ftl_read_u8`]
-/// and [`ftl_read_f32`] read it. `out` holds `len` values, at least
-/// [`ftl_sample_count`], and is aligned for them (`FTL_INVALID_ARGUMENT` if
-/// not).
+/// `range` is NULL. A half float comes back as its 16 bits, unmapped, so every
+/// negative half sorts above every positive one: [`ftl_read_f32`] and
+/// [`ftl_read_f64`] give its values. A 4-bit frame is `FTL_INVALID_ARGUMENT`:
+/// [`ftl_read_u8`] and [`ftl_read_f32`] read it. `out` holds `len` values, at
+/// least [`ftl_sample_count`], and is aligned for them (`FTL_INVALID_ARGUMENT`
+/// if not).
 ///
 /// # Safety
 ///
@@ -1386,6 +1499,109 @@ pub unsafe extern "C" fn ftl_read_f32(
     len: usize,
 ) -> c_int {
     read_into(s, index, FileUnits, out, len, all_samples, takes_any)
+}
+
+/// Frame `index` as doubles in the file's own units, every sample plane one
+/// after another ([`FileF64`]): [`ftl_read_f32`]'s values, exact for every
+/// type of 32 bits or fewer (an `int32_t` past 2^24 is itself, a half float
+/// its value) and for doubles, which come back bit for bit, NaN payloads and
+/// all. A 64-bit integer past 2^53 rounds to the nearest double:
+/// [`ftl_read_stored`] gives it exactly. An 8-bit float is `FTL_FORMAT`. `out`
+/// holds `len` values, at least [`ftl_sample_count`], and is aligned for them
+/// (`FTL_INVALID_ARGUMENT` if not).
+///
+/// # Safety
+///
+/// `s` is null or a live stack; `out` is null or points to `len` writable,
+/// initialized doubles.
+#[no_mangle]
+pub unsafe extern "C" fn ftl_read_f64(
+    s: *const FtlStack,
+    index: usize,
+    out: *mut f64,
+    len: usize,
+) -> c_int {
+    read_into(s, index, FileF64, out, len, all_samples, takes_any)
+}
+
+/// Frame `index`'s samples exactly as stored, values of their own type in
+/// the host's byte order, every sample plane one after another ([`Native`]):
+/// nothing widened, offset, rescaled or rounded. An `int32_t` label past 2^24
+/// is itself, a `uint64_t` past 2^53 too, a `double` its own bits.
+///
+/// `sample_type` is the frame's own `FTL_TYPE_*`, which [`ftl_sample_type`]
+/// gives, and says what `out` is an array of: `uint8_t` for `FTL_TYPE_U8`
+/// (4-bit palette indices too, one per byte), `int32_t` for `FTL_TYPE_I32`,
+/// and so on, and for `FTL_TYPE_F16` each half float's 16 bits as a
+/// `uint16_t`. Any other type is `FTL_INVALID_ARGUMENT`, refused before
+/// decoding, even one of the same size, whose values the caller would
+/// misread; so is a number that is no `FTL_TYPE_*`. A frame whose depth and
+/// format no type names is `FTL_FORMAT`, as [`ftl_sample_type`] says of it.
+/// `out` holds `len` values of the type, at least [`ftl_sample_count`], and is
+/// aligned for them (`FTL_INVALID_ARGUMENT` if not).
+///
+/// # Safety
+///
+/// `s` is null or a live stack; `out` is null or points to `len` writable,
+/// initialized values of the type `sample_type` names.
+#[no_mangle]
+pub unsafe extern "C" fn ftl_read_stored(
+    s: *const FtlStack,
+    index: usize,
+    sample_type: c_int,
+    out: *mut c_void,
+    len: usize,
+) -> c_int {
+    /// [`read_into`] of [`Native`]`<T>`, refusing a frame of another type.
+    ///
+    /// # Safety
+    ///
+    /// As for [`ftl_read_stored`], with `out` an array of `T`.
+    unsafe fn native<T: crate::units::NativeSample>(
+        s: *const FtlStack,
+        index: usize,
+        out: *mut c_void,
+        len: usize,
+    ) -> c_int {
+        let takes = |f: &FrameInfo| takes_type(f, T::TYPE);
+        read_into(
+            s,
+            index,
+            Native::<T>::new(),
+            out.cast::<T>(),
+            len,
+            all_samples,
+            takes,
+        )
+    }
+    let want = match sample_type_of(sample_type) {
+        Ok(t) => t,
+        Err(why) => return ERRORS.fail(FTL_INVALID_ARGUMENT, why),
+    };
+    match want {
+        SampleType::U8 => native::<u8>(s, index, out, len),
+        SampleType::I8 => native::<i8>(s, index, out, len),
+        SampleType::U16 => native::<u16>(s, index, out, len),
+        SampleType::I16 => native::<i16>(s, index, out, len),
+        SampleType::U32 => native::<u32>(s, index, out, len),
+        SampleType::I32 => native::<i32>(s, index, out, len),
+        SampleType::F32 => native::<f32>(s, index, out, len),
+        SampleType::U64 => native::<u64>(s, index, out, len),
+        SampleType::I64 => native::<i64>(s, index, out, len),
+        SampleType::F64 => native::<f64>(s, index, out, len),
+        // A half float has no type of its own, in C or in `Native`: its bits,
+        // which are what `Stored` in the host's order writes for a 16-bit
+        // sample, into an array of `uint16_t`.
+        SampleType::F16 => read_into(
+            s,
+            index,
+            Stored(ByteOrder::host()),
+            out.cast::<u16>(),
+            len,
+            all_samples,
+            |f: &FrameInfo| takes_type(f, SampleType::F16),
+        ),
+    }
 }
 
 /// An 8-bit CMYK frame (`FtlFrameInfo.cmyk`) converted to red, green and
@@ -1664,8 +1880,9 @@ pub unsafe extern "C" fn ftl_writer_write_f64(
 
 /// Append one frame of any sample type as `len` raw little-endian bytes
 /// ([`TiffWriter::write_frame_bytes`]): how the types without a function of
-/// their own (`I8`, `I16`, `U32`, `I32`, `U64`, `I64`) are written. `len` is
-/// `width * height * samples_per_pixel * bytes_per_sample`.
+/// their own (`I8`, `I16`, `U32`, `I32`, `U64`, `I64`, and `F16` from each
+/// half float's 16 bits) are written. `len` is `width * height *
+/// samples_per_pixel * bytes_per_sample`.
 ///
 /// # Safety
 ///

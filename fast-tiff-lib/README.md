@@ -881,6 +881,63 @@ The shared library has to be findable when the program runs: beside the `.exe`
 on Windows, on `LD_LIBRARY_PATH` (or an rpath) on Linux, on
 `DYLD_LIBRARY_PATH` on macOS.
 
+For measuring, the exact reads. `ftl_read_f32` holds an integer exactly only
+up to 2^24 and narrows a double; `ftl_read_f64` gives the same values as
+doubles, exact for every type but 64-bit integers past 2^53, and
+`ftl_read_stored` gives the samples themselves, as the type `ftl_sample_type`
+names:
+
+```c
+#include <inttypes.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include "fast_tiff_lib.h"
+
+static int fail(const char *what) {
+    fprintf(stderr, "%s: %s\n", what, ftl_last_error());
+    return 1;
+}
+
+/* Print each frame's largest value, exactly. */
+int main(int argc, char **argv) {
+    if (argc != 2) return 2;
+    FtlStack *s = NULL;
+    if (ftl_open(argv[1], &s) != FTL_OK) return fail("open");
+    for (size_t i = 0; i < ftl_frame_count(s); i++) {
+        int type;
+        size_t n = 0;
+        if (ftl_sample_type(s, i, &type) != FTL_OK) return fail("type");
+        ftl_sample_count(s, i, &n);
+        /* A double holds 64-bit integers only to 2^53: take them as stored.
+           ftl_read_stored refuses any type but the frame's. */
+        if (type == FTL_TYPE_I64) {
+            int64_t *v = calloc(n, sizeof *v), max = INT64_MIN;
+            if (ftl_read_stored(s, i, FTL_TYPE_I64, v, n) != FTL_OK) return fail("read");
+            for (size_t k = 0; k < n; k++) max = v[k] > max ? v[k] : max;
+            printf("frame %zu: %" PRId64 "\n", i, max);
+            free(v);
+        } else if (type == FTL_TYPE_U64) {
+            uint64_t *v = calloc(n, sizeof *v), max = 0;
+            if (ftl_read_stored(s, i, FTL_TYPE_U64, v, n) != FTL_OK) return fail("read");
+            for (size_t k = 0; k < n; k++) max = v[k] > max ? v[k] : max;
+            printf("frame %zu: %" PRIu64 "\n", i, max);
+            free(v);
+        } else {
+            /* Every other type is exact as a double: 32-bit labels past 2^24,
+               half floats, doubles bit for bit. */
+            double *v = calloc(n, sizeof *v), max = -INFINITY;
+            if (ftl_read_f64(s, i, v, n) != FTL_OK) return fail("read");
+            for (size_t k = 0; k < n; k++) max = v[k] > max ? v[k] : max; /* NaN never wins */
+            printf("frame %zu: %.17g\n", i, max);
+            free(v);
+        }
+    }
+    ftl_stack_free(s);
+    return 0;
+}
+```
+
 What a C caller should know:
 
 - **Statuses, not crashes.** Every call that can fail returns `FTL_OK` or the
@@ -893,22 +950,30 @@ What a C caller should know:
   instead of unwinding into C, as long as the library is built with
   `panic = "unwind"`, the default.
 - **Buffers are the caller's.** `ftl_sample_count()` says how many values a
-  frame decodes to; a smaller buffer is refused, as is one not aligned for
-  its values. It has to be initialized memory — from `calloc`, or written
-  once before, as a buffer reused from read to read is, but not a fresh
-  `malloc` — because the library writes it as a Rust slice of values, which
-  Rust allows only over initialized memory; what was there is never read. A
-  frame comes back as its sample planes one after another — an RGB frame as
-  its red, green and blue planes, whichever way the file interleaves them —
-  and a writer with `planar` set takes the same layout back. A frame is
-  decoded straight into the buffer, so after a status other
-  than `FTL_OK` what it holds is unspecified; a call refused before decoding
-  (a buffer too small, a frame the reader does not take) writes nothing.
+  frame decodes to, through every reader but the CMYK ones; a smaller buffer
+  is refused, as is one not aligned for its values. It has to be initialized
+  memory — from `calloc`, or written once before, as a buffer reused from
+  read to read is, but not a fresh `malloc` — because the library writes it
+  as a Rust slice of values, which Rust allows only over initialized memory;
+  what was there is never read. A frame comes back as its sample planes one
+  after another — an RGB frame as its red, green and blue planes, whichever
+  way the file interleaves them — and a writer with `planar` set takes the
+  same layout back. A frame is decoded straight into the buffer, so after a
+  status other than `FTL_OK` what it holds is unspecified; a call refused
+  before decoding (a buffer too small, a frame the reader does not take)
+  writes nothing.
 - **Pick the reader by what you want.** `ftl_read_f32` gives every depth in
   the file's own units; `ftl_read_u16` gives every depth but 4-bit as display
-  values (8-bit widened, signed offset, 32/64-bit rescaled); `ftl_read_u8` is
-  for 8-bit frames, and 4-bit palette indices, as they are. A reader handed a
-  frame it does not take refuses it with `FTL_INVALID_ARGUMENT`.
+  values (8-bit widened, signed offset, 32/64-bit rescaled), except a half
+  float, which comes back as its 16 bits, unmapped (`ftl_read_f32` and
+  `ftl_read_f64` give its values); `ftl_read_u8` is for 8-bit frames, and
+  4-bit palette indices, as they are. To measure,
+  `ftl_read_f64` gives every depth in the file's units as doubles, exact but
+  for 64-bit integers past 2^53, and `ftl_read_stored` the samples as stored,
+  in the host's byte order, as the type `ftl_sample_type` names (a half
+  float, `FTL_TYPE_F16`, as its 16 bits). A reader handed a frame it does not
+  take refuses it with `FTL_INVALID_ARGUMENT`, as `ftl_read_stored` refuses a
+  type other than the frame's, even one of the same size.
 - **Strings** go in as NUL-terminated UTF-8, and come out snprintf-style: a
   buffer and its capacity in, the whole length back, so `NULL, 0` asks for
   the size. A number the file does not give is NaN.

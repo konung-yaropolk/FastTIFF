@@ -305,7 +305,8 @@ fn a_warm_read_of_partial_zstd_tiles_allocates_nothing_big() {
 /// each call decoded into planes of its own and copied them into the buffer:
 /// an 8 MiB plane for every compressed 2048x2048 u16 frame, two (the frame
 /// as stored, then as floats) for its f32 read, and a plane and a frame for
-/// a 32-bit frame shown as u16.
+/// a 32-bit frame shown as u16. The exact reads (`ftl_read_stored`,
+/// `ftl_read_f64`) go the same way.
 #[cfg(feature = "capi")]
 #[test]
 fn a_warm_c_read_allocates_nothing_frame_sized() {
@@ -334,6 +335,8 @@ fn a_warm_c_read_allocates_nothing_frame_sized() {
     let n = 2048 * 2048;
     let mut words = vec![0u16; n];
     let mut floats = vec![0f32; n];
+    let mut doubles = vec![0f64; n];
+    let mut wide = vec![0u32; n];
     for compression in codecs() {
         let s = open(SampleType::U16, compression);
         for parallel in [false, true] {
@@ -353,6 +356,25 @@ fn a_warm_c_read_allocates_nothing_frame_sized() {
                 big <= allowed,
                 "u16 {compression:?} as f32, parallel {parallel}: {big} allocations of 64 KiB \
                  or more"
+            );
+            let (big, allowed) = big_allocations_warm(parallel, || {
+                let status = unsafe { ftl_read_f64(s, 0, doubles.as_mut_ptr(), n) };
+                assert_eq!(status, FTL_OK);
+            });
+            assert!(
+                big <= allowed,
+                "u16 {compression:?} as f64, parallel {parallel}: {big} allocations of 64 KiB \
+                 or more"
+            );
+            let (big, allowed) = big_allocations_warm(parallel, || {
+                let status =
+                    unsafe { ftl_read_stored(s, 0, FTL_TYPE_U16, words.as_mut_ptr().cast(), n) };
+                assert_eq!(status, FTL_OK);
+            });
+            assert!(
+                big <= allowed,
+                "u16 {compression:?} as stored, parallel {parallel}: {big} allocations of 64 \
+                 KiB or more"
             );
         }
         unsafe { ftl_stack_free(s) };
@@ -377,6 +399,23 @@ fn a_warm_c_read_allocates_nothing_frame_sized() {
         assert!(
             big <= allowed,
             "u32 Deflate's range, parallel {parallel}: {big} allocations of 64 KiB or more"
+        );
+        let (big, allowed) = big_allocations_warm(parallel, || {
+            let status = unsafe { ftl_read_f64(s, 0, doubles.as_mut_ptr(), n) };
+            assert_eq!(status, FTL_OK);
+        });
+        assert!(
+            big <= allowed,
+            "u32 Deflate as f64, parallel {parallel}: {big} allocations of 64 KiB or more"
+        );
+        let (big, allowed) = big_allocations_warm(parallel, || {
+            let status =
+                unsafe { ftl_read_stored(s, 0, FTL_TYPE_U32, wide.as_mut_ptr().cast(), n) };
+            assert_eq!(status, FTL_OK);
+        });
+        assert!(
+            big <= allowed,
+            "u32 Deflate as stored, parallel {parallel}: {big} allocations of 64 KiB or more"
         );
     }
     unsafe { ftl_stack_free(s) };

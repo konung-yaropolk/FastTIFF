@@ -3,7 +3,7 @@
 //! refusal a status with a reason rather than a crash.
 
 use super::*;
-use crate::units::{CmykRgb16, CmykRgb8, Display, File as FileUnits, Stored, Units};
+use crate::units::{CmykRgb16, CmykRgb8, Display, File as FileUnits, FileF64, Stored, Units};
 use crate::{DecodeScratch, Frame, StackMetaWrite, TiffWriter, WriterOptions};
 use std::ffi::CStr;
 use std::path::{Path, PathBuf};
@@ -171,10 +171,67 @@ fn read_c<T: Copy + Default>(
     }
 }
 
+/// Every sample type and its `FTL_TYPE_*`, written out here rather than taken
+/// from the module, so the codes are held to the header's numbers.
+const TYPES: [(SampleType, c_int); 11] = [
+    (SampleType::U8, 0),
+    (SampleType::I8, 1),
+    (SampleType::U16, 2),
+    (SampleType::I16, 3),
+    (SampleType::U32, 4),
+    (SampleType::I32, 5),
+    (SampleType::F32, 6),
+    (SampleType::U64, 7),
+    (SampleType::I64, 8),
+    (SampleType::F64, 9),
+    (SampleType::F16, 10),
+];
+
+fn code_of(t: SampleType) -> c_int {
+    TYPES.iter().find(|(s, _)| *s == t).unwrap().1
+}
+
+/// What [`ftl_sample_type`] says of frame `i`, or its status.
+fn sample_type_c(s: *const FtlStack, i: usize) -> Result<c_int, c_int> {
+    let mut code = -1;
+    match unsafe { ftl_sample_type(s, i, &mut code) } {
+        FTL_OK => Ok(code),
+        status => {
+            assert_eq!(code, -1, "a refused call wrote");
+            Err(status)
+        }
+    }
+}
+
+/// What [`ftl_read_stored`] of `t` writes for frame `i`, `n` values, as
+/// bytes, into a buffer aligned for every type; or its status.
+fn stored_c(s: *const FtlStack, i: usize, t: SampleType, n: usize) -> Result<Vec<u8>, c_int> {
+    let bytes = n * t.bytes();
+    let mut buf = vec![0u64; bytes.div_ceil(8)];
+    match unsafe { ftl_read_stored(s, i, code_of(t), buf.as_mut_ptr().cast(), n) } {
+        FTL_OK => Ok(bytemuck::cast_slice::<u64, u8>(&buf)[..bytes].to_vec()),
+        status => Err(status),
+    }
+}
+
+/// [`ftl_read_stored`] of `T`, the frame's own type, as values.
+fn stored_as<T: crate::units::NativeSample>(s: *const FtlStack, i: usize, n: usize) -> Vec<T> {
+    read_c(
+        |o: *mut T, l| unsafe { ftl_read_stored(s, i, code_of(T::TYPE), o.cast(), l) },
+        n,
+    )
+    .unwrap_or_else(|status| panic!("status {status}: {}", last_error()))
+}
+
+fn bits64(v: &[f64]) -> Vec<u64> {
+    v.iter().map(|x| x.to_bits()).collect()
+}
+
 /// Every reader on every frame of every fixture — LZW, Deflate and PackBits,
-/// tiled, planar, CMYK, 4- to 32-bit, both byte orders: what C hands back is
-/// what [`Frame`]'s reads give, and where Rust refuses, so does C, with a
-/// reason and the status of the Rust error's kind.
+/// tiled, planar, CMYK, 4- to 64-bit, half floats, both byte orders: what C
+/// hands back is what [`Frame`]'s reads give, the exact ones included, and
+/// where Rust refuses, so does C, with a reason and the status of the Rust
+/// error's kind.
 #[test]
 fn every_fixture_reads_through_c_as_through_rust() {
     for path in fixtures() {
@@ -239,14 +296,53 @@ fn every_fixture_reads_through_c_as_through_rust() {
                     _ => refused(got.unwrap_err(), FTL_INVALID_ARGUMENT),
                 }
 
-                // f32: 32- and 64-bit only. Compared bit for bit, NaN and all.
+                // f32: every depth. Compared bit for bit, NaN and all.
                 let got = read_c(|o, l| unsafe { ftl_read_f32(s, i, o, l) }, n);
                 match rust_planes(&frame, FileUnits) {
                     Ok(want) => {
                         let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
-                        assert_eq!(bits(&got.unwrap()), bits(&want), "{what}");
+                        assert_eq!(bits(got.as_ref().unwrap()), bits(&want), "{what}");
                     }
-                    Err(e) => refused(got.unwrap_err(), status_of(&e)),
+                    Err(e) => refused(*got.as_ref().unwrap_err(), status_of(&e)),
+                }
+                let floats = got;
+
+                // f64 in the file's units, every depth, bit for bit.
+                let got = read_c(|o, l| unsafe { ftl_read_f64(s, i, o, l) }, n);
+                match rust_planes(&frame, FileF64) {
+                    Ok(want) => assert_eq!(bits64(got.as_ref().unwrap()), bits64(&want), "{what}"),
+                    Err(e) => refused(*got.as_ref().unwrap_err(), status_of(&e)),
+                }
+                let doubles = got;
+
+                // The sample type, and the stored samples as that type in the
+                // host's order; any other type is the call's mistake.
+                match f.sample_type() {
+                    Ok(t) => {
+                        assert_eq!(sample_type_c(s, i), Ok(code_of(t)), "{what}");
+                        let got = stored_c(s, i, t, n);
+                        match rust_planes(&frame, Stored(ByteOrder::host())) {
+                            Ok(want) => assert_eq!(got.as_deref(), Ok(&want[..]), "{what}"),
+                            Err(e) => refused(got.clone().unwrap_err(), status_of(&e)),
+                        }
+                        // A float's stored samples are its value, as each
+                        // float read gives it.
+                        if let (SampleType::F64, Ok(got), Ok(d)) = (t, &got, &doubles) {
+                            assert_eq!(&got[..], bytemuck::cast_slice::<f64, u8>(d), "{what}");
+                        }
+                        if let (SampleType::F32, Ok(got), Ok(f)) = (t, &got, &floats) {
+                            assert_eq!(&got[..], bytemuck::cast_slice::<f32, u8>(f), "{what}");
+                        }
+                        for &(other, _) in TYPES.iter().filter(|(o, _)| *o != t) {
+                            refused(stored_c(s, i, other, n).unwrap_err(), FTL_INVALID_ARGUMENT);
+                        }
+                    }
+                    Err(e) => {
+                        refused(sample_type_c(s, i).unwrap_err(), status_of(&e));
+                        for (t, _) in TYPES {
+                            refused(stored_c(s, i, t, n).unwrap_err(), status_of(&e));
+                        }
+                    }
                 }
 
                 // CMYK to RGB: CMYK only.
@@ -1424,9 +1520,9 @@ fn with_short(mut bytes: Vec<u8>, tag: u16, from: u16, to: u16) -> Vec<u8> {
     bytes
 }
 
-/// 4-bit samples are read by the 8-bit and the float readers, so the 16-bit
-/// display reader refusing one is the call's mistake, as an 8-bit reader
-/// handed a 16-bit frame is — not a depth the library has no code for.
+/// 4-bit samples are read by the 8-bit, the float and the exact readers, so
+/// the 16-bit display reader refusing one is the call's mistake, as an 8-bit
+/// reader handed a 16-bit frame is — not a depth the library has no code for.
 #[test]
 fn a_4_bit_frame_through_the_16_bit_reader_is_the_wrong_reader() {
     use crate::encode::SampleType;
@@ -1450,6 +1546,12 @@ fn a_4_bit_frame_through_the_16_bit_reader_is_the_wrong_reader() {
     let got = read_c(|o, l| unsafe { ftl_read_f32(s, 0, o, l) }, 8);
     let floats: Vec<f32> = want.iter().map(|&i| i as f32).collect();
     assert_eq!(got.as_deref(), Ok(&floats[..]));
+    // The exact reads take them too: indices one per byte, as FTL_TYPE_U8.
+    assert_eq!(sample_type_c(s, 0), Ok(FTL_TYPE_U8));
+    assert_eq!(stored_as::<u8>(s, 0, 8), want);
+    let got = read_c(|o, l| unsafe { ftl_read_f64(s, 0, o, l) }, 8);
+    let doubles: Vec<f64> = want.iter().map(|&i| f64::from(i)).collect();
+    assert_eq!(got.as_deref(), Ok(&doubles[..]));
 
     let mut words = [0u16; 8];
     refused(
@@ -1677,6 +1779,25 @@ fn reads_one_at_a_time_keep_one_scratch() {
     let n = 64 * 64;
     let mut out = vec![0u16; n];
     let mut floats = vec![0f32; n];
+    let mut doubles = vec![0f64; n];
+    let mut words = vec![0u32; n];
+    // A refused read takes no scratch at all. The pool is still empty, so a
+    // scratch taken and given back would be left behind in it.
+    refused(
+        unsafe { ftl_read_u16(s, 0, null(), out.as_mut_ptr(), n - 1) },
+        FTL_INVALID_ARGUMENT,
+    );
+    let mut bytes8 = vec![0u8; n];
+    refused(
+        unsafe { ftl_read_u8(s, 0, bytes8.as_mut_ptr(), n) },
+        FTL_INVALID_ARGUMENT,
+    );
+    // A type other than the frame's, even one of the same size.
+    refused(
+        unsafe { ftl_read_stored(s, 0, FTL_TYPE_I32, words.as_mut_ptr().cast(), n) },
+        FTL_INVALID_ARGUMENT,
+    );
+    assert_eq!(pooled(s), (0, 0), "a refused read took a scratch");
     for i in 0..3 {
         assert_eq!(
             unsafe { ftl_read_u16(s, i, null(), out.as_mut_ptr(), n) },
@@ -1690,21 +1811,18 @@ fn reads_one_at_a_time_keep_one_scratch() {
             unsafe { ftl_float_minmax(s, i, null_mut(), null_mut()) },
             FTL_OK
         );
+        assert_eq!(
+            unsafe { ftl_read_f64(s, i, doubles.as_mut_ptr(), n) },
+            FTL_OK
+        );
+        assert_eq!(
+            unsafe { ftl_read_stored(s, i, FTL_TYPE_U32, words.as_mut_ptr().cast(), n) },
+            FTL_OK
+        );
     }
     let (count, held) = pooled(s);
     assert_eq!(count, 1, "one scratch for reads one at a time");
     assert!(held > 0, "an LZW strip went through it");
-    // A refused read takes none from the pool.
-    refused(
-        unsafe { ftl_read_u16(s, 0, null(), out.as_mut_ptr(), n - 1) },
-        FTL_INVALID_ARGUMENT,
-    );
-    let mut bytes8 = vec![0u8; n];
-    refused(
-        unsafe { ftl_read_u8(s, 0, bytes8.as_mut_ptr(), n) },
-        FTL_INVALID_ARGUMENT,
-    );
-    assert_eq!(pooled(s).0, 1);
     // A read that fails while decoding gives its scratch back, whichever
     // reader it was.
     refused(
@@ -1722,6 +1840,16 @@ fn reads_one_at_a_time_keep_one_scratch() {
         FTL_FORMAT,
     );
     assert_eq!(pooled(s).0, 1, "a failed minmax lost its scratch");
+    refused(
+        unsafe { ftl_read_f64(s, 3, doubles.as_mut_ptr(), n) },
+        FTL_FORMAT,
+    );
+    assert_eq!(pooled(s).0, 1, "a failed f64 read lost its scratch");
+    refused(
+        unsafe { ftl_read_stored(s, 3, FTL_TYPE_U32, words.as_mut_ptr().cast(), n) },
+        FTL_FORMAT,
+    );
+    assert_eq!(pooled(s).0, 1, "a failed stored read lost its scratch");
     unsafe { ftl_stack_free(s) };
 }
 
@@ -1747,6 +1875,15 @@ fn four_threads_read_one_stack_at_once() {
     }
 }
 
+/// What a serial read of one frame gives, through each reader.
+struct Want {
+    words: Vec<u16>,
+    floats: Vec<u32>,
+    range: [u32; 2],
+    doubles: Vec<u64>,
+    stored: Vec<u8>,
+}
+
 fn four_threads_read(st: crate::encode::SampleType) {
     const FRAMES: usize = 2;
     // Each thread reads every frame twice, through every reader.
@@ -1760,14 +1897,22 @@ fn four_threads_read(st: crate::encode::SampleType) {
     let bytes = lzw_stack(st, side, FRAMES);
     let s = open_c_bytes(&bytes);
     let serial = crate::parallel_decode_scope(false);
-    let want: Vec<(Vec<u16>, Vec<u32>, [u32; 2])> = (0..FRAMES)
+    let want: Vec<Want> = (0..FRAMES)
         .map(|i| {
             let words = read_c(|o, l| unsafe { ftl_read_u16(s, i, null(), o, l) }, n).unwrap();
             let floats = read_c(|o, l| unsafe { ftl_read_f32(s, i, o, l) }, n).unwrap();
             let (mut lo, mut hi) = (0f32, 0f32);
             assert_eq!(unsafe { ftl_float_minmax(s, i, &mut lo, &mut hi) }, FTL_OK);
             let bits = floats.iter().map(|v| v.to_bits()).collect();
-            (words, bits, [lo.to_bits(), hi.to_bits()])
+            let doubles = read_c(|o, l| unsafe { ftl_read_f64(s, i, o, l) }, n).unwrap();
+            let stored = stored_c(s, i, st, n).unwrap();
+            Want {
+                words,
+                floats: bits,
+                range: [lo.to_bits(), hi.to_bits()],
+                doubles: bits64(&doubles),
+                stored,
+            }
         })
         .collect();
     drop(serial);
@@ -1779,9 +1924,17 @@ fn four_threads_read(st: crate::encode::SampleType) {
                 let s = shared;
                 let _parallel = crate::parallel_decode_scope(t % 2 == 1);
                 let (mut words, mut floats) = (vec![0u16; n], vec![0f32; n]);
+                let mut doubles = vec![0f64; n];
+                let mut stored = vec![0u64; n * st.bytes() / 8];
                 for k in 0..READS {
                     let i = (t + k) % FRAMES;
-                    let (w, f, range) = &want[i];
+                    let Want {
+                        words: w,
+                        floats: f,
+                        range,
+                        doubles: d,
+                        stored: b,
+                    } = &want[i];
                     words.fill(0xa5a5);
                     assert_eq!(
                         unsafe { ftl_read_u16(s.0, i, null(), words.as_mut_ptr(), n) },
@@ -1803,6 +1956,23 @@ fn four_threads_read(st: crate::encode::SampleType) {
                         FTL_OK
                     );
                     assert_eq!([lo.to_bits(), hi.to_bits()], *range);
+                    doubles.fill(f64::NAN);
+                    assert_eq!(
+                        unsafe { ftl_read_f64(s.0, i, doubles.as_mut_ptr(), n) },
+                        FTL_OK
+                    );
+                    assert!(bits64(&doubles) == *d, "{st:?}, thread {t}, frame {i}: f64");
+                    stored.fill(0xa5a5_a5a5_a5a5_a5a5);
+                    assert_eq!(
+                        unsafe {
+                            ftl_read_stored(s.0, i, code_of(st), stored.as_mut_ptr().cast(), n)
+                        },
+                        FTL_OK
+                    );
+                    assert!(
+                        bytemuck::cast_slice::<u64, u8>(&stored) == &b[..],
+                        "{st:?}, thread {t}, frame {i}: stored"
+                    );
                 }
             });
         }
@@ -1914,4 +2084,572 @@ fn a_depth_the_reader_does_not_take_is_refused_before_decoding() {
         FTL_FORMAT,
     );
     unsafe { ftl_stack_free(s) };
+}
+
+/// `values` as the little-endian bytes the writer takes.
+fn le_of<T: bytemuck::Pod>(values: &[T]) -> Vec<u8> {
+    let mut bytes = bytemuck::cast_slice::<T, u8>(values).to_vec();
+    if ByteOrder::host() == ByteOrder::Big {
+        for v in bytes.chunks_exact_mut(std::mem::size_of::<T>()) {
+            v.reverse();
+        }
+    }
+    bytes
+}
+
+/// One 4 x 2 frame of `st` samples, `le` their little-endian bytes, written
+/// in memory by the Rust writer, a strip to a row.
+fn one_typed_frame(
+    st: SampleType,
+    le: &[u8],
+    compression: Compression,
+    predictor: bool,
+) -> Vec<u8> {
+    let opts = WriterOptions::new(4, 2, st)
+        .compression(compression)
+        .predictor(predictor)
+        .rows_per_strip(1);
+    let mut w = TiffWriter::new(std::io::Cursor::new(Vec::new()), opts).unwrap();
+    w.write_frame_bytes(le).unwrap();
+    w.finish().unwrap().into_inner()
+}
+
+const EXACT_CODECS: [(Compression, bool); 4] = [
+    (Compression::None, false),
+    (Compression::Deflate, true),
+    (Compression::Lzw, false),
+    (Compression::PackBits, false),
+];
+
+/// Every sample type through the exact reads, uncompressed and compressed:
+/// `ftl_read_stored` gives the samples themselves, and `ftl_read_f64` the
+/// file's values, exact for every type but a 64-bit integer past 2^53, where
+/// `ftl_read_f32` rounds a 32-bit integer past 2^24 and narrows a double.
+#[test]
+fn exact_reads_give_every_type_as_stored() {
+    fn case<T>(values: [T; 8], as_f64: impl Fn(T) -> f64)
+    where
+        T: crate::units::NativeSample + std::fmt::Debug,
+    {
+        for (compression, predictor) in EXACT_CODECS {
+            let what = format!("{:?}, {compression:?}, predictor {predictor}", T::TYPE);
+            let s = open_c_bytes(&one_typed_frame(
+                T::TYPE,
+                &le_of(&values),
+                compression,
+                predictor,
+            ));
+            assert_eq!(sample_type_c(s, 0), Ok(code_of(T::TYPE)), "{what}");
+            // Bit for bit, so a float's NaN is its own.
+            let got = stored_as::<T>(s, 0, 8);
+            assert_eq!(
+                bytemuck::cast_slice::<T, u8>(&got),
+                bytemuck::cast_slice::<T, u8>(&values),
+                "{what}: {got:?}"
+            );
+            let got = read_c(|o, l| unsafe { ftl_read_f64(s, 0, o, l) }, 8).unwrap();
+            for (&d, &v) in got.iter().zip(&values) {
+                let want = as_f64(v);
+                // A double is its own bits, NaN payload and all; a narrower
+                // float's NaN has no one double to be.
+                if want.is_nan() && T::TYPE != SampleType::F64 {
+                    assert!(d.is_nan(), "{what}: {v:?} gave {d}");
+                } else {
+                    assert_eq!(d.to_bits(), want.to_bits(), "{what}: {v:?} gave {d}");
+                }
+            }
+            unsafe { ftl_stack_free(s) };
+        }
+    }
+    case([0u8, 1, 127, 128, 200, 254, 255, 42], f64::from);
+    case([i8::MIN, -1, 0, 1, i8::MAX, -100, 100, 7], f64::from);
+    case([0u16, 1, 255, 256, 32768, 65534, 65535, 1000], f64::from);
+    case([i16::MIN, -1, 0, 1, i16::MAX, -12345, 12345, 7], f64::from);
+    case(
+        [
+            0u32,
+            1,
+            16_777_217,
+            16_777_216,
+            u32::MAX,
+            u32::MAX - 1,
+            1 << 31,
+            3_000_000_001,
+        ],
+        f64::from,
+    );
+    case(
+        [
+            16_777_217i32,
+            -16_777_217,
+            i32::MIN,
+            i32::MAX,
+            0,
+            -1,
+            1 << 30,
+            2_147_483_000,
+        ],
+        f64::from,
+    );
+    case(
+        [
+            0.1f32,
+            -0.0,
+            f32::from_bits(0x7fc0_1234),
+            f32::from_bits(1),
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::MAX,
+            -1.5,
+        ],
+        f64::from,
+    );
+    case(
+        [
+            0u64,
+            1,
+            u64::MAX,
+            1 << 53,
+            (1 << 53) + 1,
+            (1 << 63) + 1,
+            4242,
+            u64::MAX - 1,
+        ],
+        |v| v as f64,
+    );
+    case(
+        [i64::MIN, i64::MAX, -(1 << 53) - 1, -1, 0, 1, 1 << 53, -4242],
+        |v| v as f64,
+    );
+    case(
+        [
+            0.1f64,
+            1e300,
+            -0.0,
+            f64::from_bits(0x7ff8_dead_beef_0001),
+            f64::from_bits(0xfff8_0000_0000_1234),
+            5e-324,
+            f64::NEG_INFINITY,
+            f64::MAX,
+        ],
+        |v| v,
+    );
+
+    // What the exact reads are for: a 32-bit label past 2^24, which a float
+    // cannot hold.
+    let s = open_c_bytes(&one_typed_frame(
+        SampleType::I32,
+        &le_of(&[16_777_217i32, -16_777_217, 1, 2, 3, 4, 5, 6]),
+        Compression::Deflate,
+        true,
+    ));
+    let floats = read_c(|o, l| unsafe { ftl_read_f32(s, 0, o, l) }, 8).unwrap();
+    let doubles = read_c(|o, l| unsafe { ftl_read_f64(s, 0, o, l) }, 8).unwrap();
+    let labels = stored_as::<i32>(s, 0, 8);
+    assert_eq!(
+        floats[..2],
+        [16_777_216.0, -16_777_216.0],
+        "f32 rounds them"
+    );
+    assert_eq!(doubles[..2], [16_777_217.0, -16_777_217.0]);
+    assert_eq!(labels[..2], [16_777_217, -16_777_217]);
+    unsafe { ftl_stack_free(s) };
+
+    // A 64-bit integer past 2^53 is exact only as stored.
+    let s = open_c_bytes(&one_typed_frame(
+        SampleType::U64,
+        &le_of(&[(1u64 << 53) + 1; 8]),
+        Compression::None,
+        false,
+    ));
+    let doubles = read_c(|o, l| unsafe { ftl_read_f64(s, 0, o, l) }, 8).unwrap();
+    assert_eq!(doubles[0], 9_007_199_254_740_992.0, "f64 rounds it");
+    assert_eq!(stored_as::<u64>(s, 0, 8)[0], (1 << 53) + 1);
+    unsafe { ftl_stack_free(s) };
+}
+
+/// What an IEEE half float is, worked out from its fields rather than by
+/// moving bits; NaN keeps only its sign.
+fn half_value(h: u16) -> f64 {
+    let sign = if h & 0x8000 != 0 { -1.0 } else { 1.0 };
+    let exponent = i32::from((h >> 10) & 0x1f);
+    let fraction = f64::from(h & 0x3ff);
+    match exponent {
+        0 => sign * fraction * 2f64.powi(-24),
+        31 if fraction == 0.0 => sign * f64::INFINITY,
+        31 => f64::NAN.copysign(sign),
+        e => sign * (1.0 + fraction / 1024.0) * 2f64.powi(e - 15),
+    }
+}
+
+/// Half floats both ways through C: `FTL_TYPE_F16` writes every bit pattern
+/// as the Rust writer does, uncompressed and compressed (Deflate with the
+/// floating-point predictor), and reads back as its bits through
+/// `ftl_read_stored` (and, unmapped, `ftl_read_u16`) and as its exact value
+/// through `ftl_read_f64` and `ftl_read_f32`. OME has no half float, so OME
+/// metadata of one is refused before a file is made; ImageJ metadata of one
+/// writes.
+#[test]
+fn half_floats_write_and_read_exactly_through_c() {
+    let all: Vec<u16> = (0..=u16::MAX).collect();
+    let frame = vec![le_of(&all)];
+    let n = all.len();
+    for (code, compression, predictor) in [
+        (FTL_COMPRESSION_NONE, Compression::None, false),
+        (FTL_COMPRESSION_DEFLATE, Compression::Deflate, true),
+        (FTL_COMPRESSION_LZW, Compression::Lzw, false),
+    ] {
+        let what = format!("{compression:?}, predictor {predictor}");
+        let o = FtlWriterOptions {
+            width: 256,
+            height: 256,
+            sample_type: FTL_TYPE_F16,
+            compression: code,
+            predictor,
+            ..options()
+        };
+        let (pc, pr) = (temp("f16_c.tif"), temp("f16_rust.tif"));
+        let from_c = write_c(&pc, &o, &frame, write_bytes);
+        let ro = WriterOptions::new(256, 256, SampleType::F16)
+            .compression(compression)
+            .predictor(predictor);
+        assert!(
+            from_c == write_rust(&pr, ro, &frame),
+            "{what}: the same file"
+        );
+
+        let s = open_c(&pc);
+        assert_eq!(sample_type_c(s, 0), Ok(FTL_TYPE_F16), "{what}");
+        let bits = read_c(
+            |o: *mut u16, l| unsafe { ftl_read_stored(s, 0, FTL_TYPE_F16, o.cast(), l) },
+            n,
+        );
+        assert!(bits.as_deref() == Ok(&all[..]), "{what}: the stored bits");
+        // ftl_read_u16 gives the same bits, unmapped, as its docs warn.
+        let shown = read_c(
+            |o: *mut u16, l| unsafe { ftl_read_u16(s, 0, null(), o, l) },
+            n,
+        );
+        assert!(shown.as_deref() == Ok(&all[..]), "{what}: u16 is the bits");
+        let doubles = read_c(|o, l| unsafe { ftl_read_f64(s, 0, o, l) }, n).unwrap();
+        let floats = read_c(|o, l| unsafe { ftl_read_f32(s, 0, o, l) }, n).unwrap();
+        for (&h, (&d, &f)) in all.iter().zip(doubles.iter().zip(&floats)) {
+            let want = half_value(h);
+            if want.is_nan() {
+                assert!(d.is_nan() && f.is_nan(), "{what}: {h:#06x}");
+                assert_eq!(d.is_sign_negative(), want.is_sign_negative());
+            } else {
+                assert_eq!(d.to_bits(), want.to_bits(), "{what}: f64 of {h:#06x}");
+                assert_eq!(
+                    f64::from(f).to_bits(),
+                    want.to_bits(),
+                    "{what}: f32 of {h:#06x}"
+                );
+            }
+        }
+        // Their bits are not unsigned 16-bit samples.
+        refused(
+            stored_c(s, 0, SampleType::U16, n).unwrap_err(),
+            FTL_INVALID_ARGUMENT,
+        );
+        unsafe { ftl_stack_free(s) };
+        let _ = (std::fs::remove_file(pc), std::fs::remove_file(pr));
+    }
+
+    let path = temp("f16_ome.tif");
+    let p = c_path(&path);
+    let mut w = null_mut();
+    let o = FtlWriterOptions {
+        width: 4,
+        height: 2,
+        sample_type: FTL_TYPE_F16,
+        metadata_format: FTL_METADATA_OME,
+        ..options()
+    };
+    refused(
+        unsafe { ftl_writer_create(p.as_ptr(), &o, &mut w) },
+        FTL_INVALID_ARGUMENT,
+    );
+    assert!(w.is_null());
+    assert!(!path.exists(), "a refused writer left a file behind");
+    let o = FtlWriterOptions {
+        metadata_format: FTL_METADATA_IMAGEJ,
+        ..o
+    };
+    let halves = vec![le_of(&[
+        0x3c00u16, 0xc000, 0x0001, 0x7bff, 0x8000, 0x7c00, 0xfc00, 0x3555,
+    ])];
+    write_c(&path, &o, &halves, write_bytes);
+    let s = open_c(&path);
+    assert_eq!(metadata(s).format, FTL_METADATA_IMAGEJ);
+    let doubles = read_c(|o, l| unsafe { ftl_read_f64(s, 0, o, l) }, 8).unwrap();
+    assert_eq!(
+        bits64(&doubles),
+        bits64(&[
+            1.0,
+            -2.0,
+            2f64.powi(-24),
+            65504.0,
+            -0.0,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            half_value(0x3555)
+        ])
+    );
+    unsafe { ftl_stack_free(s) };
+    let _ = std::fs::remove_file(path);
+}
+
+/// The alignment a C array of `t`'s values has, as Rust holds it.
+fn align_of_type(t: SampleType) -> usize {
+    use std::mem::align_of;
+    match t {
+        SampleType::U8 | SampleType::I8 => 1,
+        SampleType::U16 | SampleType::I16 | SampleType::F16 => align_of::<u16>(),
+        SampleType::U32 | SampleType::I32 => align_of::<u32>(),
+        SampleType::F32 => align_of::<f32>(),
+        SampleType::U64 | SampleType::I64 => align_of::<u64>(),
+        SampleType::F64 => align_of::<f64>(),
+    }
+}
+
+/// The exact readers hold to the other readers' buffer rules: a buffer too
+/// small, NULL, or not aligned for its values is refused with nothing
+/// written, and so is a type other than the frame's, even one of the same
+/// size, or a code that is no type at all. A bigger buffer is fine, and only
+/// the frame's values are written.
+#[test]
+fn exact_reads_refuse_a_wrong_buffer_with_nothing_written() {
+    let n = 8;
+    // Room for `n + 1` doubles from any of the eight bytes past an 8-byte
+    // boundary.
+    let mut raw = vec![0xa5u8; 8 * (n + 1) + 16];
+    let boundary = raw.as_mut_ptr().align_offset(8);
+    let base = unsafe { raw.as_mut_ptr().add(boundary) };
+    let untouched = |raw: &[u8]| raw.iter().all(|&b| b == 0xa5);
+
+    for (t, code) in TYPES {
+        let what = format!("{t:?}");
+        let s = open_c_bytes(&one_typed_frame(
+            t,
+            &vec![0x11; n * t.bytes()],
+            Compression::Lzw,
+            false,
+        ));
+        for off in 0..8 {
+            raw.fill(0xa5);
+            let status = unsafe { ftl_read_stored(s, 0, code, base.add(off).cast(), n) };
+            if off % align_of_type(t) == 0 {
+                assert_eq!(status, FTL_OK, "{what} at +{off}: {}", last_error());
+            } else {
+                refused(status, FTL_INVALID_ARGUMENT);
+                assert!(last_error().contains("aligned"), "{}", last_error());
+                assert!(untouched(&raw), "{what} at +{off}: a refused read wrote");
+            }
+            raw.fill(0xa5);
+            let status = unsafe { ftl_read_f64(s, 0, base.add(off).cast(), n) };
+            if off % std::mem::align_of::<f64>() == 0 {
+                assert_eq!(status, FTL_OK, "{what} as f64 at +{off}: {}", last_error());
+            } else {
+                refused(status, FTL_INVALID_ARGUMENT);
+                assert!(last_error().contains("aligned"), "{}", last_error());
+                assert!(
+                    untouched(&raw),
+                    "{what} as f64 at +{off}: a refused read wrote"
+                );
+            }
+        }
+
+        // One value short, and NULL.
+        raw.fill(0xa5);
+        refused(
+            unsafe { ftl_read_stored(s, 0, code, base.cast(), n - 1) },
+            FTL_INVALID_ARGUMENT,
+        );
+        assert!(last_error().contains(&n.to_string()), "{}", last_error());
+        refused(
+            unsafe { ftl_read_f64(s, 0, base.cast(), n - 1) },
+            FTL_INVALID_ARGUMENT,
+        );
+        assert!(untouched(&raw), "{what}: a refused read wrote");
+        refused(
+            unsafe { ftl_read_stored(s, 0, code, null_mut(), n) },
+            FTL_INVALID_ARGUMENT,
+        );
+        refused(
+            unsafe { ftl_read_f64(s, 0, null_mut(), n) },
+            FTL_INVALID_ARGUMENT,
+        );
+
+        // A value longer: the frame's share written, the rest left alone.
+        raw.fill(0xa5);
+        let status = unsafe { ftl_read_stored(s, 0, code, base.cast(), n + 1) };
+        assert_eq!(status, FTL_OK, "{what}: {}", last_error());
+        let written = unsafe { std::slice::from_raw_parts(base, (n + 1) * t.bytes()) };
+        assert!(
+            written[..n * t.bytes()].iter().all(|&b| b == 0x11),
+            "{what}"
+        );
+        assert!(
+            untouched(&written[n * t.bytes()..]),
+            "{what}: wrote past the frame"
+        );
+        raw.fill(0xa5);
+        let status = unsafe { ftl_read_f64(s, 0, base.cast(), n + 1) };
+        assert_eq!(status, FTL_OK, "{what}: {}", last_error());
+        assert!(
+            untouched(&raw[boundary + 8 * n..]),
+            "{what}: f64 wrote past the frame"
+        );
+
+        // Every other type, before anything is decoded: the one the frame
+        // has and the one asked for, by name.
+        for (other, other_code) in TYPES.into_iter().filter(|&(o, _)| o != t) {
+            raw.fill(0xa5);
+            refused(
+                unsafe { ftl_read_stored(s, 0, other_code, base.cast(), n) },
+                FTL_INVALID_ARGUMENT,
+            );
+            let why = last_error();
+            assert!(
+                why.contains(&format!("FTL_TYPE_{t:?}"))
+                    && why.contains(&format!("FTL_TYPE_{other:?}")),
+                "{why}"
+            );
+            assert!(untouched(&raw), "{what} as {other:?}: a refused read wrote");
+        }
+        unsafe { ftl_stack_free(s) };
+    }
+
+    // Codes that are no type, NULL handles and outputs, indices past the end.
+    let s = open_c_bytes(&one_typed_frame(
+        SampleType::I32,
+        &[0; 32],
+        Compression::None,
+        false,
+    ));
+    raw.fill(0xa5);
+    for bad in [-1, 11, 42] {
+        refused(
+            unsafe { ftl_read_stored(s, 0, bad, base.cast(), n) },
+            FTL_INVALID_ARGUMENT,
+        );
+        assert!(last_error().contains("FTL_TYPE_"), "{}", last_error());
+    }
+    assert!(untouched(&raw), "a refused read wrote");
+    let mut code = -1;
+    refused(
+        unsafe { ftl_sample_type(null(), 0, &mut code) },
+        FTL_INVALID_ARGUMENT,
+    );
+    refused(
+        unsafe { ftl_sample_type(s, 1, &mut code) },
+        FTL_INVALID_ARGUMENT,
+    );
+    refused(
+        unsafe { ftl_sample_type(s, 0, null_mut()) },
+        FTL_INVALID_ARGUMENT,
+    );
+    assert_eq!(code, -1);
+    refused(
+        unsafe { ftl_read_stored(null(), 0, FTL_TYPE_I32, base.cast(), n) },
+        FTL_INVALID_ARGUMENT,
+    );
+    refused(
+        unsafe { ftl_read_stored(s, 1, FTL_TYPE_I32, base.cast(), n) },
+        FTL_INVALID_ARGUMENT,
+    );
+    refused(
+        unsafe { ftl_read_f64(null(), 0, base.cast(), n) },
+        FTL_INVALID_ARGUMENT,
+    );
+    refused(
+        unsafe { ftl_read_f64(s, 1, base.cast(), n) },
+        FTL_INVALID_ARGUMENT,
+    );
+    assert!(untouched(&raw), "a refused read wrote");
+    unsafe { ftl_stack_free(s) };
+}
+
+/// A frame of 8-bit floats has no sample type, which has no one meaning: a
+/// TIFF this library cannot read, `FTL_FORMAT`, from the call that asks its
+/// type and from every reader of its values.
+#[test]
+fn a_frame_with_no_sample_type_is_one_it_cannot_read() {
+    // SampleFormat rewritten from 1 (unsigned) to 3 (float).
+    let bytes = with_short(
+        one_frame(SampleType::U8, |w| w.write_frame_u8(&[1; 8])),
+        339,
+        1,
+        3,
+    );
+    let s = open_c_bytes(&bytes);
+    refused(sample_type_c(s, 0).unwrap_err(), FTL_FORMAT);
+    for (t, _) in TYPES {
+        refused(stored_c(s, 0, t, 8).unwrap_err(), FTL_FORMAT);
+    }
+    refused(
+        read_c(|o, l| unsafe { ftl_read_f64(s, 0, o, l) }, 8).unwrap_err(),
+        FTL_FORMAT,
+    );
+    refused(
+        read_c(|o, l| unsafe { ftl_read_f32(s, 0, o, l) }, 8).unwrap_err(),
+        FTL_FORMAT,
+    );
+    unsafe { ftl_stack_free(s) };
+}
+
+/// The header is written by hand: its `FTL_TYPE_*` codes are held against
+/// this module's, and every function this module exports has to be declared
+/// in it.
+#[test]
+fn the_header_declares_every_type_and_function() {
+    let header = include_str!("../include/fast_tiff_lib.h");
+    let defined: Vec<(&str, c_int)> = header
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix("#define FTL_TYPE_"))
+        .filter_map(|l| {
+            let mut it = l.split_whitespace();
+            Some((it.next()?, it.next()?.parse().ok()?))
+        })
+        .collect();
+    let module = [
+        ("U8", FTL_TYPE_U8),
+        ("I8", FTL_TYPE_I8),
+        ("U16", FTL_TYPE_U16),
+        ("I16", FTL_TYPE_I16),
+        ("U32", FTL_TYPE_U32),
+        ("I32", FTL_TYPE_I32),
+        ("F32", FTL_TYPE_F32),
+        ("U64", FTL_TYPE_U64),
+        ("I64", FTL_TYPE_I64),
+        ("F64", FTL_TYPE_F64),
+        ("F16", FTL_TYPE_F16),
+    ];
+    assert_eq!(defined, module);
+    for ((name, code), (t, want)) in module.iter().zip(TYPES) {
+        assert_eq!((*name, *code), (format!("{t:?}").as_str(), want));
+    }
+
+    let exported: Vec<&str> = include_str!("capi.rs")
+        .lines()
+        .filter_map(|l| l.split_once("extern \"C\" fn "))
+        .filter(|(before, _)| before.trim_start().starts_with("pub "))
+        .filter_map(|(_, rest)| rest.split_once('('))
+        .map(|(name, _)| name)
+        .collect();
+    assert!(exported.len() > 30, "{exported:?}");
+    for name in exported {
+        let call = format!("{name}(");
+        assert!(
+            header.lines().any(|l| {
+                let l = l.trim();
+                !l.starts_with('*')
+                    && !l.starts_with("/*")
+                    && l.contains(&call)
+                    && l.ends_with(");")
+            }),
+            "{name} is not declared in the header"
+        );
+    }
 }
