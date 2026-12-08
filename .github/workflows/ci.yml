@@ -168,11 +168,9 @@ jobs:
       # over scivis-render's traits, and the frontend hands it its renderer and
       # its built-in plugins), so what this step adds to the one above is the
       # plugins crate with every plugin off: `register` with nothing in it, and
-      # nothing outside a plugin's own module that still refers to it. The
-      # step keeps its name, `viewer-no-backend`, from when the viewer had
-      # backend features.
+      # nothing outside a plugin's own module that still refers to it.
       - name: Check core and plugins with no plugins and no threads
-        run: bash scripts/ci-local.sh viewer-no-backend
+        run: bash scripts/ci-local.sh viewer-no-plugins
 
   # macOS compiles the `#[cfg(target_os = "macos")]` code no other job sees —
   # the macos_open.rs "Open With" FFI — and runs its unit tests. arm64, which is
@@ -398,24 +396,50 @@ jobs:
   # ordinary test, reading whatever lies next to it. Miri fails it, and nothing
   # else in CI does. Like the fuzzers, it needs nightly, so it is a job of its
   # own.
+  #
+  # A dated nightly, not `@nightly`: Miri gains checks, and a nightly can
+  # break, and with the current nightly either would turn this job red on a
+  # push that changed nothing it covers. Pinned, it changes only when the
+  # `MIRI_TOOLCHAIN` line below does, on purpose and in a commit of its own,
+  # as rust-toolchain.toml does for stable. The script runs Miri on whatever
+  # MIRI_TOOLCHAIN names, so the pin is set once, for the install and the
+  # steps alike; a bare `+nightly` would have rustup fetch the current
+  # nightly, without Miri, beside the pinned one. nightly-2026-12-07 (rustc
+  # 1.102.0-nightly d25cb0721) was the newest nightly when the pin went in;
+  # its manifest has Miri for this runner's x86_64-unknown-linux-gnu, and the
+  # step passed on it (on Windows). To move it: pick a date whose nightly has
+  # Miri for that target (rustup-components-history lists them), install it
+  # (`rustup toolchain install nightly-<date> --component miri,rust-src`), run
+  # `MIRI_TOOLCHAIN=nightly-<date> scripts/ci-local.sh plugin-abi-miri`, and
+  # change the line.
+  #
+  # Locally the step takes two to three minutes, the standard library's build
+  # included. 30 is a ceiling for a run that hangs (a test that loops under
+  # Miri, a stuck download), which would otherwise hold the runner for
+  # GitHub's default of six hours.
   miri:
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      MIRI_TOOLCHAIN: nightly-2026-12-07
     steps:
       - name: Checkout
         uses: actions/checkout@v6
 
       # rust-src is what Miri builds its own standard library from.
       - name: Install Rust nightly with Miri
-        uses: dtolnay/rust-toolchain@nightly
+        uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: ${{ env.MIRI_TOOLCHAIN }}
           components: miri, rust-src
 
-      # No build cache: nightly moves daily, and cargo rebuilds whatever an
-      # earlier nightly built. The standard library is built in a step of its
-      # own, so the check's time does not include it; the step's own
-      # `cargo miri setup` then finds it built.
+      # No build cache. With the nightly pinned one would now be reused, but
+      # the job has not been timed with and without one, so it stays out until
+      # a run shows the build is worth caching. The standard library is built
+      # in a step of its own, so the check's time does not include it; the
+      # step's own `cargo miri setup` then finds it built.
       - name: Build Miri's standard library
-        run: cargo +nightly miri setup
+        run: cargo "+$MIRI_TOOLCHAIN" miri setup
 
       - name: Miri on both sides of the plugin ABI
         run: bash scripts/ci-local.sh plugin-abi-miri

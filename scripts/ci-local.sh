@@ -239,8 +239,44 @@ web_bundle() {
     in_dir FastTIFF-web wasm-pack build --target web --out-dir pkg --release -- --locked
 }
 
+# On Windows a fuzz binary links MSVC's AddressSanitizer runtime, a DLL that
+# sits beside the compiler in VC\Tools\MSVC\<version>\bin\Hostx64\x64, and it
+# exits at once with STATUS_DLL_NOT_FOUND where that directory is not on PATH:
+# a Developer prompt has it there, Git Bash does not. So where the DLL is not
+# found on PATH, this puts the directory a Developer prompt would in front:
+# vswhere, which every Visual Studio installer since 2017 puts in one fixed
+# place (ASan came with VS 2019), names the newest install with the C++
+# tools, and that install names its default tools version. Elsewhere it does
+# nothing, and it only changes the PATH of this step's subshell.
+asan_runtime_on_path() {
+    case "$(uname -s)" in MINGW* | MSYS* | CYGWIN*) ;; *) return 0 ;; esac
+    local dll=clang_rt.asan_dynamic-x86_64.dll dir pf86 vswhere="" vs="" ver
+    while IFS= read -r dir; do
+        [ -n "$dir" ] && [ -f "$dir/$dll" ] && return 0
+    done <<<"${PATH//:/$'\n'}"
+    pf86=$(printenv 'ProgramFiles(x86)')
+    [ -n "$pf86" ] && vswhere="$(cygpath -u "$pf86")/Microsoft Visual Studio/Installer/vswhere.exe"
+    [ -n "$vswhere" ] && [ -x "$vswhere" ] &&
+        vs=$("$vswhere" -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 \
+                 -property installationPath | tr -d '\r')
+    dir=""
+    if [ -n "$vs" ]; then
+        vs=$(cygpath -u "$vs")
+        ver="$vs/VC/Auxiliary/Build/Microsoft.VCToolsVersion.default.txt"
+        [ -f "$ver" ] && dir="$vs/VC/Tools/MSVC/$(tr -d '\r\n' <"$ver")/bin/Hostx64/x64"
+    fi
+    if [ -n "$dir" ] && [ -f "$dir/$dll" ]; then
+        echo "ASan runtime added to PATH: $dir"
+        PATH="$dir:$PATH"
+    else
+        echo "$dll is not on PATH, and vswhere found no Visual Studio install with it;"
+        echo "the fuzz binary will not start (see fast-tiff-lib/fuzz/README.md)."
+    fi
+}
+
 fuzz() {
     local target=$1 seconds=$2
+    asan_runtime_on_path
     mkdir -p "fast-tiff-lib/fuzz/corpus/$target"
     cargo +nightly fetch --locked --manifest-path fast-tiff-lib/fuzz/Cargo.toml || return
     in_dir fast-tiff-lib cargo +nightly fuzz run "$target" "fuzz/corpus/$target" fuzz/seeds -- \
@@ -269,12 +305,16 @@ fuzz() {
 #
 # It needs nightly with its miri component, which the workflow installs (with
 # rust-src), as it does the fuzz jobs' nightly; so locally it runs only with
-# --miri or by name.
+# --miri or by name. The nightly is `nightly` unless MIRI_TOOLCHAIN names
+# another: the workflow's `miri` job sets it to the dated nightly it pins and
+# installs, so CI's Miri changes only when that line does. Set it to the same
+# to run what CI runs.
+MIRI_TOOLCHAIN=${MIRI_TOOLCHAIN:-nightly}
 plugin_abi_miri() {
-    cargo +nightly miri setup || return
-    cargo +nightly miri test -p fasttiff-plugin-abi -p fasttiff-plugin --lib || return
+    cargo "+$MIRI_TOOLCHAIN" miri setup || return
+    cargo "+$MIRI_TOOLCHAIN" miri test -p fasttiff-plugin-abi -p fasttiff-plugin --lib || return
     local seen="$LOGS/plugin-abi-miri-host.txt" rc
-    cargo +nightly miri test -p fast-tiff-viewer --lib plugins::library 2>&1 | tee "$seen"
+    cargo "+$MIRI_TOOLCHAIN" miri test -p fast-tiff-viewer --lib plugins::library 2>&1 | tee "$seen"
     rc=${PIPESTATUS[0]}
     [ "$rc" -eq 0 ] || return "$rc"
     grep -qE '^test result: ok\. [1-9]' "$seen" ||
@@ -312,7 +352,7 @@ step published-package slow -- package -p fast-tiff-c-api-support -p image-regis
 step web-check           -- cargo clippy --locked -p fasttiff-web-egui --target wasm32-unknown-unknown -- -D warnings
 step viewer-no-threads   -- cargo test --locked -p fast-tiff-viewer --no-default-features
 step plugins-no-threads  -- cargo test --locked -p fasttiff-builtin-plugins --no-default-features --features builtin-plugins
-step viewer-no-backend   -- cargo check --locked -p fast-tiff-viewer -p fasttiff-builtin-plugins --no-default-features
+step viewer-no-plugins   -- cargo check --locked -p fast-tiff-viewer -p fasttiff-builtin-plugins --no-default-features
 step macos-intel explicit -- env MACOSX_DEPLOYMENT_TARGET=11.0 cargo check --locked --release --target x86_64-apple-darwin -p FastTIFF --no-default-features --features renderer-wgpu,builtin-plugins
 step web-bundle slow     -- web_bundle
 step fmt                 -- cargo fmt --all --check

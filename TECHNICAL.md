@@ -117,7 +117,14 @@ It runs every step even after a failure, writes each one's output to
 jobs (nightly and `cargo-fuzz` needed). `--miri` runs the plugin ABI's tests
 under Miri, which any change to the plugin boundary needs; it wants nightly
 with Miri and the standard library's source
-(`rustup toolchain install nightly --component miri,rust-src`).
+(`rustup toolchain install nightly --component miri,rust-src`). CI's Miri job
+uses a dated nightly instead, the `MIRI_TOOLCHAIN` set in
+[`ci.yml`](.github/workflows/ci.yml). To run exactly what CI runs, install
+that one the same way and name it, with the date `ci.yml` has:
+```sh
+rustup toolchain install nightly-<date> --component miri,rust-src
+MIRI_TOOLCHAIN=nightly-<date> scripts/ci-local.sh plugin-abi-miri
+```
 
 Unit Test:
 ```sh

@@ -68,7 +68,9 @@ cargo +nightly fuzz tmin tiff_decode fuzz/artifacts/tiff_decode/<file>
 ### On Windows
 
 The linked binary needs the ASan runtime on `PATH`, or it exits immediately with
-`STATUS_DLL_NOT_FOUND`:
+`STATUS_DLL_NOT_FOUND`. `scripts/ci-local.sh --fuzz` (or its `fuzz-open` and
+`fuzz-decode` steps by name) adds the directory itself when it is missing,
+finding it with `vswhere`. By hand:
 
 ```powershell
 $env:PATH = "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Tools\MSVC\<version>\bin\Hostx64\x64;$env:PATH"
