@@ -316,3 +316,523 @@ fn growth_reaches_every_neighbour_in_three_dimensions() {
     let occ = occupancy(&b, &vis(VolumeRender::Mip, &[(0.5, 1.0)], &[true]));
     assert!(occ.iter().all(|&o| o == 255));
 }
+
+/// The packing as it was before its loops were made generic over the texel
+/// format, a `match` per component per voxel: the oracle the generic loops
+/// are held to, bit for bit.
+mod reference {
+    use super::*;
+
+    fn unorm(v: f32, scale: f32) -> f32 {
+        if v.is_nan() {
+            return 0.0;
+        }
+        (v.clamp(0.0, 1.0) * scale).round()
+    }
+
+    pub fn encode(format: TexelFormat, v: f32, dst: &mut [u8]) {
+        match format {
+            TexelFormat::Unorm8 => dst[0] = unorm(v, 255.0) as u8,
+            TexelFormat::Unorm16 => {
+                dst[..2].copy_from_slice(&(unorm(v, 65535.0) as u16).to_ne_bytes())
+            }
+            TexelFormat::Float16 => {
+                dst[..2].copy_from_slice(&half::f16::from_f32(v).to_bits().to_ne_bytes())
+            }
+            TexelFormat::Float32 => dst[..4].copy_from_slice(&v.to_ne_bytes()),
+        }
+    }
+
+    pub fn decode(format: TexelFormat, src: &[u8]) -> f32 {
+        match format {
+            TexelFormat::Unorm8 => src[0] as f32 / 255.0,
+            TexelFormat::Unorm16 => u16::from_ne_bytes([src[0], src[1]]) as f32 / 65535.0,
+            TexelFormat::Float16 => {
+                half::f16::from_bits(u16::from_ne_bytes([src[0], src[1]])).to_f32()
+            }
+            TexelFormat::Float32 => f32::from_ne_bytes([src[0], src[1], src[2], src[3]]),
+        }
+    }
+
+    fn max_reduce(
+        src: &[u8],
+        (sw, sh, sd): (u32, u32, u32),
+        (dw, dh, dd): (u32, u32, u32),
+        components: usize,
+        format: TexelFormat,
+    ) -> Vec<u8> {
+        let fb = format.bytes();
+        let texel = components * fb;
+        let mut out = vec![0u8; dw as usize * dh as usize * dd as usize * texel];
+        for z in 0..dd {
+            let zs = cover(z, dd, sd);
+            for y in 0..dh {
+                let ys = cover(y, dh, sh);
+                for x in 0..dw {
+                    let xs = cover(x, dw, sw);
+                    for k in 0..components {
+                        let mut best = f32::NEG_INFINITY;
+                        for sz in zs.clone() {
+                            for sy in ys.clone() {
+                                let row = (sz as usize * sh as usize + sy as usize) * sw as usize;
+                                for sx in xs.clone() {
+                                    let at = (row + sx as usize) * texel + k * fb;
+                                    let v = decode(format, &src[at..at + fb]);
+                                    if v > best {
+                                        best = v;
+                                    }
+                                }
+                            }
+                        }
+                        if best == f32::NEG_INFINITY {
+                            best = format.lowest();
+                        }
+                        let at =
+                            (((z * dh + y) as usize) * dw as usize + x as usize) * texel + k * fb;
+                        encode(format, best, &mut out[at..at + fb]);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn brick_maxima(layout: &VolumeLayout, levels: &[Vec<Vec<u8>>]) -> BrickMaxima {
+        let grid = BrickMaxima::grid(layout.dims);
+        let (w, h, d) = layout.dims;
+        let (bx, by, bz) = grid;
+        let fb = layout.format.bytes();
+        let cells = bx as usize * by as usize * bz as usize;
+        let mut max = vec![vec![f32::NEG_INFINITY; cells]; layout.channels];
+        for z in 0..d {
+            let layer = (z / BRICK) as usize * bx as usize * by as usize;
+            for y in 0..h {
+                let row = layer + (y / BRICK) as usize * bx as usize;
+                let base = (z as usize * h as usize + y as usize) * w as usize;
+                for (c, max_c) in max.iter_mut().enumerate() {
+                    let (t, k) = layout.place(c);
+                    let texel = layout.texel_bytes(t);
+                    for x in 0..w {
+                        let at = (base + x as usize) * texel + k * fb;
+                        let v = decode(layout.format, &levels[t][0][at..at + fb]);
+                        let slot = &mut max_c[row + (x / BRICK) as usize];
+                        if v > *slot {
+                            *slot = v;
+                        }
+                    }
+                }
+            }
+        }
+        BrickMaxima { dims: grid, max }
+    }
+
+    /// `PackedVolume::from_channels`, as it was.
+    pub fn pack(
+        dims: (u32, u32, u32),
+        channels: &[(VolumeKind, &[u8])],
+        format: TexelFormat,
+    ) -> PackedVolume {
+        let layout = VolumeLayout::new(dims, channels.len(), format);
+        let mut levels: Vec<Vec<Vec<u8>>> = (0..layout.textures.len())
+            .map(|t| vec![vec![0u8; layout.level_bytes(t, 0)]])
+            .collect();
+        let voxels = dims.0 as usize * dims.1 as usize * dims.2 as usize;
+        let fb = format.bytes();
+        for (c, (kind, bytes)) in channels.iter().enumerate().take(layout.channels) {
+            let (t, k) = layout.place(c);
+            let texel = layout.texel_bytes(t);
+            for i in 0..voxels {
+                let at = i * texel + k * fb;
+                encode(
+                    format,
+                    read_sample(*kind, bytes, i),
+                    &mut levels[t][0][at..at + fb],
+                );
+            }
+        }
+        for (t, tex) in layout.textures.iter().enumerate() {
+            for level in 1..layout.levels {
+                let next = max_reduce(
+                    &levels[t][level as usize - 1],
+                    layout.level_dims(level - 1),
+                    layout.level_dims(level),
+                    tex.components,
+                    format,
+                );
+                levels[t].push(next);
+            }
+        }
+        let bricks = brick_maxima(&layout, &levels);
+        PackedVolume {
+            layout,
+            levels,
+            bricks,
+        }
+    }
+}
+
+/// A small fast generator for test volumes.
+struct XorShift(u32);
+
+impl XorShift {
+    fn next(&mut self) -> u32 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        self.0 = x;
+        x
+    }
+}
+
+/// A channel of `voxels` random samples of `kind`, native-endian. Float ones
+/// are mostly in `-0.5..1.5`, with NaN, both infinities, both zeros, values
+/// past the half-float range and half-float subnormals mixed in, and with
+/// `nan_from` set, nothing but NaN from that voxel on.
+fn random_channel(
+    kind: VolumeKind,
+    voxels: usize,
+    rng: &mut XorShift,
+    nan_from: Option<usize>,
+) -> Vec<u8> {
+    match kind {
+        VolumeKind::U8 => (0..voxels).map(|_| rng.next() as u8).collect(),
+        VolumeKind::U16 => (0..voxels)
+            .flat_map(|_| (rng.next() as u16).to_ne_bytes())
+            .collect(),
+        VolumeKind::F32 => (0..voxels)
+            .flat_map(|i| {
+                let r = rng.next();
+                let v = if nan_from.is_some_and(|from| i >= from) {
+                    f32::NAN
+                } else {
+                    match r % 64 {
+                        0 => f32::NAN,
+                        1 => f32::INFINITY,
+                        2 => f32::NEG_INFINITY,
+                        3 => 0.0,
+                        4 => -0.0,
+                        5 => 70_000.0 * (r >> 8) as f32 / (1 << 24) as f32,
+                        6 => -70_000.0 * (r >> 8) as f32 / (1 << 24) as f32,
+                        7 => 1e-6 * (r >> 8) as f32 / (1 << 24) as f32,
+                        _ => (r >> 8) as f32 / (1 << 23) as f32 - 0.5,
+                    }
+                };
+                v.to_ne_bytes()
+            })
+            .collect(),
+    }
+}
+
+/// Every byte of every level, and every brick maximum, of `a` and `b` agree.
+fn assert_same_volume(a: &PackedVolume, b: &PackedVolume, what: &str) {
+    assert_eq!(a.layout, b.layout, "{what}: layout");
+    for (t, (la, lb)) in a.levels.iter().zip(&b.levels).enumerate() {
+        assert_eq!(la.len(), lb.len(), "{what}: levels of texture {t}");
+        for (level, (da, db)) in la.iter().zip(lb).enumerate() {
+            if let Some(i) = da.iter().zip(db).position(|(x, y)| x != y) {
+                panic!("{what}: texture {t}, level {level} differs first at byte {i}");
+            }
+            assert_eq!(da.len(), db.len(), "{what}: texture {t}, level {level}");
+        }
+    }
+    assert_eq!(a.bricks, b.bricks, "{what}: brick maxima");
+}
+
+/// Packing a volume, its mip chain and its brick maxima give, bit for bit,
+/// what they gave when every component of every voxel went through a
+/// `match` on the format: for every format, one to six channels (one, two
+/// and four components a texture), odd sizes, and float data with NaN, the
+/// infinities, both zeros, values a half float cannot hold, and boxes of
+/// nothing but NaN.
+#[test]
+fn packing_is_bit_identical_to_the_per_voxel_packer() {
+    let mut rng = XorShift(0x1234_5678);
+    let formats = [
+        TexelFormat::Unorm8,
+        TexelFormat::Unorm16,
+        TexelFormat::Float16,
+        TexelFormat::Float32,
+    ];
+    let sizes = [(1, 1, 1), (2, 1, 1), (7, 5, 3), (33, 17, 19), (40, 20, 9)];
+    for format in formats {
+        for kind in [VolumeKind::U8, VolumeKind::U16, VolumeKind::F32] {
+            for &dims in &sizes {
+                for channels in [1usize, 2, 3, 5, 6] {
+                    let voxels = (dims.0 * dims.1 * dims.2) as usize;
+                    // The last channel's second half NaN, for all-NaN boxes.
+                    let data: Vec<Vec<u8>> = (0..channels)
+                        .map(|c| {
+                            let nan_from = (c + 1 == channels).then_some(voxels / 2);
+                            random_channel(kind, voxels, &mut rng, nan_from)
+                        })
+                        .collect();
+                    let input: Vec<(VolumeKind, &[u8])> =
+                        data.iter().map(|d| (kind, d.as_slice())).collect();
+                    let got = PackedVolume::from_channels(dims, &input, format);
+                    let want = reference::pack(dims, &input, format);
+                    assert_same_volume(
+                        &got,
+                        &want,
+                        &format!("{format:?}, {kind:?}, {dims:?}, {channels} channels"),
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// The values every encoding is checked on: every half float there is, a
+/// sweep through every kind of `f32` (a pattern in every 8191, NaNs and
+/// subnormals among them), the special values, and for the normalized
+/// formats each code's rounding midpoint with its nearest neighbours, which
+/// is where a rounding shortcut would show.
+fn texel_inputs<T: Texel>() -> Vec<f32> {
+    let mut v: Vec<f32> = (0..=u16::MAX)
+        .map(|b| half::f16::from_bits(b).to_f32())
+        .collect();
+    v.extend((0..=u32::MAX).step_by(8191).map(f32::from_bits));
+    v.extend([
+        f32::NAN,
+        -f32::NAN,
+        f32::from_bits(0x7f80_0001),
+        f32::from_bits(0xffc0_1234),
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        0.0,
+        -0.0,
+        f32::MIN,
+        f32::MAX,
+        f32::MIN_POSITIVE,
+        f32::from_bits(1),
+        f32::EPSILON,
+        65504.0,
+        65520.0,
+        -65520.0,
+    ]);
+    let scale = match T::FORMAT {
+        TexelFormat::Unorm8 => 255u32,
+        TexelFormat::Unorm16 => 65535,
+        _ => 0,
+    };
+    for code in 0..=scale {
+        for at in [
+            code as f32 / scale as f32,
+            (code as f32 + 0.5) / scale as f32,
+        ] {
+            let bits = at.to_bits();
+            v.extend((bits.saturating_sub(3)..=bits + 3).map(f32::from_bits));
+        }
+    }
+    v
+}
+
+/// One format's [`Texel`] type, value by value and a row at a time, alone in
+/// its texels and as one component of two or four (the strides the row loops
+/// are compiled for), of three, and of texels whose size is no multiple of a
+/// component's, stores and reads back exactly what the per-voxel `match` did,
+/// and touches no other byte; a row stored and read back in one go leaves the
+/// values it reads back.
+fn texel_agrees_with_the_reference<T: Texel>() {
+    let f = T::FORMAT;
+    let b = T::BYTES;
+    assert_eq!(b, f.bytes());
+    assert_eq!(T::LOWEST.to_bits(), f.lowest().to_bits());
+    let inputs = texel_inputs::<T>();
+    for &v in &inputs {
+        let (mut got, mut via_format, mut want) = ([0u8; 4], [0u8; 4], [0u8; 4]);
+        T::encode(v, &mut got);
+        f.encode(v, &mut via_format);
+        reference::encode(f, v, &mut want);
+        assert_eq!(got, want, "{f:?}: {v:e} ({:#010x})", v.to_bits());
+        assert_eq!(via_format, want, "{f:?} through TexelFormat: {v:e}");
+        let back = T::decode(&got);
+        assert_eq!(back.to_bits(), reference::decode(f, &want).to_bits());
+        assert_eq!(f.decode(&got).to_bits(), back.to_bits());
+    }
+    for (texel, k) in [
+        (b, 0),
+        (4 * b, 0),
+        (4 * b, 3),
+        (2 * b, 1),
+        (3 * b, 2),
+        (b + 1, 0),
+    ] {
+        let n = inputs.len();
+        let mut want = vec![0xA5u8; n * texel];
+        for (i, &v) in inputs.iter().enumerate() {
+            reference::encode(f, v, &mut want[i * texel + k * b..]);
+        }
+        let mut got = vec![0xA5u8; n * texel];
+        T::encode_row(&inputs, &mut got, texel, k);
+        assert!(
+            got == want,
+            "{f:?} encode_row, component {k} of {texel}-byte texels"
+        );
+        let mut via_format = vec![0xA5u8; n * texel];
+        f.encode_row(&inputs, &mut via_format, texel, k);
+        assert!(via_format == want, "{f:?} TexelFormat::encode_row");
+        let mut out = vec![0.0f32; n];
+        T::decode_row(&got, texel, k, &mut out);
+        let mut via_format = vec![0.0f32; n];
+        f.decode_row(&got, texel, k, &mut via_format);
+        let mut read_back = inputs.clone();
+        let mut stored = vec![0xA5u8; n * texel];
+        T::encode_row_read_back(&mut read_back, &mut stored, texel, k);
+        assert!(stored == want, "{f:?} encode_row_read_back stores");
+        let mut via_format_back = inputs.clone();
+        let mut via_format_stored = vec![0xA5u8; n * texel];
+        f.encode_row_read_back(&mut via_format_back, &mut via_format_stored, texel, k);
+        assert!(via_format_stored == want);
+        for i in 0..n {
+            let at = i * texel + k * b;
+            let want = reference::decode(f, &got[at..at + b]).to_bits();
+            assert_eq!(out[i].to_bits(), want, "{f:?} decode_row, texel {i}");
+            assert_eq!(via_format[i].to_bits(), want);
+            assert_eq!(read_back[i].to_bits(), want, "{f:?} read back, texel {i}");
+            assert_eq!(via_format_back[i].to_bits(), want);
+        }
+    }
+    // Every stored pattern of a 16-bit format reads back as it did.
+    if b == 2 {
+        let all: Vec<u8> = (0..=u16::MAX).flat_map(u16::to_ne_bytes).collect();
+        let mut out = vec![0.0f32; 1 << 16];
+        T::decode_row(&all, 2, 0, &mut out);
+        for (i, o) in out.iter().enumerate() {
+            let want = reference::decode(f, &all[2 * i..]).to_bits();
+            assert_eq!(o.to_bits(), want, "{f:?} decodes {i:#06x}");
+        }
+    }
+}
+
+/// Each format's generic encoding and decoding, the ones the volume build's
+/// loops are compiled with, is the per-voxel `match` it replaced, bit for
+/// bit: over every half float, a dense sweep of `f32` with NaN and the
+/// infinities, and every rounding midpoint of the normalized formats.
+#[test]
+fn every_texel_type_encodes_and_decodes_as_its_format_did() {
+    texel_agrees_with_the_reference::<Unorm8>();
+    texel_agrees_with_the_reference::<Unorm16>();
+    texel_agrees_with_the_reference::<Float16>();
+    texel_agrees_with_the_reference::<Float32>();
+}
+
+/// Brick maxima folded a row at a time, in any order and split across any
+/// number of partial grids merged after, are the ones the finished volume's
+/// level 0 has: odd sizes, and boxes of nothing but NaN, which keep negative
+/// infinity.
+#[test]
+fn folded_brick_maxima_are_the_finished_volumes() {
+    let mut rng = XorShift(0xC0FF_EE11);
+    for format in [
+        TexelFormat::Unorm16,
+        TexelFormat::Float16,
+        TexelFormat::Float32,
+    ] {
+        for dims in [(17, 33, 18), (40, 3, 35), (1, 1, 1)] {
+            let channels = 3;
+            let voxels = (dims.0 * dims.1 * dims.2) as usize;
+            let data: Vec<Vec<u8>> = (0..channels)
+                .map(|c| {
+                    let nan_from = (c == 2).then_some(voxels / 3);
+                    random_channel(VolumeKind::F32, voxels, &mut rng, nan_from)
+                })
+                .collect();
+            let input: Vec<(VolumeKind, &[u8])> = data
+                .iter()
+                .map(|d| (VolumeKind::F32, d.as_slice()))
+                .collect();
+            let finished = PackedVolume::from_channels(dims, &input, format);
+            let layout = &finished.layout;
+            let (w, h, d) = dims;
+            // Three partial grids, the slices dealt out among them backwards.
+            let mut parts = vec![BrickMaxima::empty(dims, channels); 3];
+            let mut row = vec![0.0f32; w as usize];
+            for z in (0..d).rev() {
+                for y in 0..h {
+                    for c in 0..channels {
+                        let (t, k) = layout.place(c);
+                        let texel = layout.texel_bytes(t);
+                        let at = ((z * h + y) * w) as usize * texel;
+                        format.decode_row(&finished.levels[t][0][at..], texel, k, &mut row);
+                        parts[(z % 3) as usize].fold_row(c, y, z, &row);
+                    }
+                }
+            }
+            let mut folded = parts.pop().unwrap();
+            for part in &parts {
+                folded.merge(part);
+            }
+            assert_eq!(folded, finished.bricks, "{format:?} {dims:?}");
+            // A normalized format stores NaN as 0; a float one keeps it.
+            if !format.is_unorm() && voxels > 4096 {
+                assert!(
+                    finished.bricks.max[2].contains(&f32::NEG_INFINITY),
+                    "{format:?} {dims:?}: a brick of nothing but NaN"
+                );
+            }
+            let mut with = PackedVolume::new(layout.clone());
+            with.levels
+                .iter_mut()
+                .zip(&finished.levels)
+                .for_each(|(a, b)| a[0] = b[0].clone());
+            with.finish_with(folded);
+            assert_same_volume(
+                &with,
+                &finished,
+                &format!("finish_with {format:?} {dims:?}"),
+            );
+        }
+    }
+}
+
+/// A brick whose largest samples are zeros holds +0.0 when the volume is
+/// finished, whichever zero its samples meet first and whichever order its
+/// rows are folded in: the maxima are the same bits from one build to the
+/// next, however a builder's threads share the slices out.
+#[test]
+fn a_zero_maximum_is_always_positive_zero() {
+    // 20 x 2 x 2: bricks of 16 make a 2 x 1 x 1 grid. Brick 0 meets -0.0
+    // first, brick 1 meets 0.0 first; both hold nothing larger.
+    let (w, h, d) = (20u32, 2u32, 2u32);
+    let mut v = vec![-1.0f32; (w * h * d) as usize];
+    for (i, x) in v.iter_mut().enumerate() {
+        let (x_at, first) = (i as u32 % w, i < w as usize);
+        if x_at % 4 == 1 {
+            *x = if (x_at < 16) == first { -0.0 } else { 0.0 };
+        }
+    }
+    for format in [TexelFormat::Float16, TexelFormat::Float32] {
+        let p =
+            PackedVolume::from_channels((w, h, d), &[(VolumeKind::F32, &f32_bytes(&v))], format);
+        let bits: Vec<u32> = p.bricks.max[0].iter().map(|m| m.to_bits()).collect();
+        assert_eq!(bits, [0, 0], "{format:?}: finish");
+        // Folded forwards into one grid and backwards into another: each
+        // keeps the zero it met first, and finish_with settles both.
+        let mut row = vec![0.0f32; w as usize];
+        for backwards in [false, true] {
+            let mut grid = BrickMaxima::empty((w, h, d), 1);
+            let mut fold = |z: u32, y: u32| {
+                let at = ((z * h + y) * w) as usize * format.bytes();
+                format.decode_row(&p.levels[0][0][at..], format.bytes(), 0, &mut row);
+                grid.fold_row(0, y, z, &row);
+            };
+            for i in 0..h * d {
+                let i = if backwards { h * d - 1 - i } else { i };
+                fold(i / h, i % h);
+            }
+            assert!(grid.max[0]
+                .iter()
+                .any(|m| m.to_bits() == (-0.0f32).to_bits()));
+            let mut with = PackedVolume::new(p.layout.clone());
+            with.levels[0][0] = p.levels[0][0].clone();
+            with.finish_with(grid);
+            let bits: Vec<u32> = with.bricks.max[0].iter().map(|m| m.to_bits()).collect();
+            assert_eq!(
+                bits,
+                [0, 0],
+                "{format:?}: finish_with, backwards {backwards}"
+            );
+        }
+    }
+}

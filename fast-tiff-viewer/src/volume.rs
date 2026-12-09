@@ -9,7 +9,10 @@
 //! the source planes behind one output slice (RGB planes share a single
 //! decompression), averages them down, and writes its slab of every packed
 //! texture, which are disjoint `chunks_mut` of the final buffers — no locking,
-//! no reassembly pass.
+//! no reassembly pass. It writes a row at a time, through the texel format's
+//! own loops ([`pack::Texel`]), and folds each row it stores into its
+//! thread's brick maxima while the row is at hand, so the volume is not read
+//! back for them after: only the mip chain is a pass of its own.
 //!
 //! A source plane the file already holds as its texture wants it — an
 //! uncompressed plane in the host's byte order — is read where it lies, in
@@ -50,7 +53,7 @@ use crate::worker::{CancelToken, Cancelled, LatestWorker, Unclaimed};
 use fast_tiff_lib::TiffStack;
 #[cfg(feature = "threads")]
 use rayon::prelude::*;
-use scivis_render::pack::{self, PackedVolume, TexelFormat, VolumeLayout};
+use scivis_render::pack::{self, BrickMaxima, PackedVolume, TexelFormat, VolumeLayout};
 use scivis_render::{ChannelKind, MAX_CHANNELS};
 use std::sync::Arc;
 
@@ -118,12 +121,13 @@ pub struct Phases {
     /// ([`BuildStats::bytes_borrowed`]) costs nothing here: the read hands
     /// it over untouched.
     pub decode: std::time::Duration,
-    /// Averaging the planes down (when reduced) and encoding them as texels;
-    /// and for a borrowed plane, reading it off the file too, its pages
-    /// being first touched here — from the OS's cache, or from the disk.
+    /// Averaging the planes down (when reduced), encoding them as texels,
+    /// and folding each row stored into the brick maxima; and for a borrowed
+    /// plane, reading it off the file too, its pages being first touched
+    /// here — from the OS's cache, or from the disk.
     pub reduce_encode: std::time::Duration,
-    /// The mip chain and the brick maxima: a pass over the whole volume,
-    /// after the rest. Wall time.
+    /// The mip chain, a pass over the whole volume after the rest, and
+    /// merging the brick maxima each thread folded. Wall time.
     pub finish: std::time::Duration,
 }
 
@@ -336,6 +340,8 @@ pub(crate) fn build_volume(
         scratch: ReadScratch::default(),
         jobs: Vec::with_capacity(n),
         boxes: SliceBoxes::new(summed, (w, h), (sx, sy), (ow, oh)),
+        row: Vec::with_capacity(ow as usize),
+        bricks: BrickMaxima::empty(layout.dims, n),
         tally: Tally::default(),
     };
     let slice =
@@ -348,8 +354,17 @@ pub(crate) fn build_volume(
                 scratch,
                 jobs,
                 boxes,
+                row,
+                bricks,
                 tally,
             } = work;
+            let mut out = SliceOut {
+                layout: &layout,
+                slabs: &mut slabs,
+                z: oz,
+                row,
+                bricks,
+            };
             // Read once at each change of phase: before and after each
             // plane's decode, and after the slice is written.
             let mut lap = Lap::start();
@@ -404,7 +419,7 @@ pub(crate) fn build_volume(
                 tally.bytes_borrowed += planes.borrowed_bytes() as u64;
                 for (c, samples) in planes.views(bufs).enumerate() {
                     if direct {
-                        encode_slice(&layout, &mut slabs, c, samples, affines[c]);
+                        encode_slice(&mut out, c, samples, affines[c]);
                     } else {
                         boxes.add(c, samples);
                     }
@@ -412,7 +427,7 @@ pub(crate) fn build_volume(
                 tally.reduce_encode += lap.lap();
             }
             if !direct {
-                boxes.write(&layout, &mut slabs, z_to - z_from, &affines);
+                boxes.write(&mut out, z_to - z_from, &affines);
                 tally.reduce_encode += lap.lap();
             }
             Ok(())
@@ -449,11 +464,17 @@ pub(crate) fn build_volume(
         return Ok(None);
     }
     let tally = works.iter().fold(Tally::default(), |sum, w| sum + w.tally);
-    drop(works);
-    // The mip chain and brick maxima are a pass over the whole volume.
+    // The mip chain is a pass over the whole volume; the brick maxima were
+    // folded as the slices were written, a grid a thread, merged here in
+    // whatever order the threads gave their grids back (`finish_with` makes
+    // the result the same bits whatever the order).
     cancel.check()?;
     let mut lap = Lap::start();
-    packed.finish();
+    let mut bricks = BrickMaxima::empty(layout.dims, n);
+    for work in works {
+        bricks.merge(&work.bricks);
+    }
+    packed.finish_with(bricks);
     let finish = lap.lap();
     Ok(Some(BuiltVolume {
         packed,
@@ -540,45 +561,73 @@ impl Lap {
     }
 }
 
+/// One output slice being written: its slab of every packed texture, which
+/// slice it is, and what the worker writing it keeps from slice to slice — a
+/// row of values to store, and the brick maxima it folds every stored row
+/// into ([`BrickMaxima::fold_row`]), while the row is at hand, instead of the
+/// whole volume being read back for them after.
+struct SliceOut<'a, 's> {
+    layout: &'a VolumeLayout,
+    slabs: &'a mut [&'s mut [u8]],
+    z: u32,
+    row: &'a mut Vec<f32>,
+    bricks: &'a mut BrickMaxima,
+}
+
+impl SliceOut<'_, '_> {
+    /// Store [`row`](Self::row) into the first texels of row `y` of channel
+    /// `c` — a value a texel, in texture units — leaving in it what they
+    /// read back as, read the rest of the row (left as it was, by a short
+    /// decode) after them, and fold the whole row into the brick maxima: the
+    /// values the GPU will hold, as [`PackedVolume::finish`] would have
+    /// found them (to the bit once [`PackedVolume::finish_with`] has made
+    /// every zero maximum +0.0, see [`SliceWork::bricks`]).
+    fn store_row(&mut self, c: usize, y: u32) {
+        let layout = self.layout;
+        let (t, k) = layout.place(c);
+        let texel = layout.texel_bytes(t);
+        let width = layout.dims.0 as usize;
+        let line = width * texel;
+        let at = y as usize * line;
+        let dst = &mut self.slabs[t][at..at + line];
+        let stored = self.row.len().min(width);
+        layout
+            .format
+            .encode_row_read_back(&mut self.row[..stored], dst, texel, k);
+        if stored < width {
+            self.row.resize(width, 0.0);
+            let rest = &dst[stored * texel..];
+            layout
+                .format
+                .decode_row(rest, texel, k, &mut self.row[stored..]);
+        }
+        self.bricks.fold_row(c, y, self.z, &self.row[..width]);
+    }
+}
+
 /// Store one source slice of channel `c`, at full size, into its slab of the
-/// packed texture that holds it. A short decode leaves the rest zero.
+/// packed texture that holds it, a row at a time. A short decode leaves the
+/// rest zero.
 ///
 /// Samples go through the channel's `(scale, offset)`
 /// ([`SampleUnits::volume_affine`]), the map
 /// [`SampleUnits::to_unorm`](crate::units::SampleUnits::to_unorm) puts the
 /// channel's window on the same scale with.
-fn encode_slice(
-    layout: &VolumeLayout,
-    slabs: &mut [&mut [u8]],
-    c: usize,
-    samples: Samples<'_>,
-    (scale, offset): (f32, f32),
-) {
-    let (t, k) = layout.place(c);
-    let texel = layout.texel_bytes(t);
-    let fb = layout.format.bytes();
-    let slab = &mut slabs[t];
-    let voxels = slab.len() / texel;
-    let mut put = |i: usize, v: f32| {
-        let at = i * texel + k * fb;
-        layout.format.encode(v, &mut slab[at..at + fb]);
-    };
+fn encode_slice(out: &mut SliceOut, c: usize, samples: Samples<'_>, (scale, offset): (f32, f32)) {
+    fn rows<T: Copy>(out: &mut SliceOut, c: usize, src: &[T], unit: impl Fn(T) -> f32) {
+        let (w, h) = (out.layout.dims.0 as usize, out.layout.dims.1);
+        for y in 0..h {
+            let from = (y as usize * w).min(src.len());
+            let to = (from + w).min(src.len());
+            out.row.clear();
+            out.row.extend(src[from..to].iter().map(|&x| unit(x)));
+            out.store_row(c, y);
+        }
+    }
     match samples {
-        Samples::U8(v) => v
-            .iter()
-            .take(voxels)
-            .enumerate()
-            .for_each(|(i, &x)| put(i, x as f32 * scale + offset)),
-        Samples::U16(v) => v
-            .iter()
-            .take(voxels)
-            .enumerate()
-            .for_each(|(i, &x)| put(i, x as f32 * scale + offset)),
-        Samples::F32(v) => v
-            .iter()
-            .take(voxels)
-            .enumerate()
-            .for_each(|(i, &x)| put(i, x * scale + offset)),
+        Samples::U8(v) => rows(out, c, v, |x| x as f32 * scale + offset),
+        Samples::U16(v) => rows(out, c, v, |x| x as f32 * scale + offset),
+        Samples::F32(v) => rows(out, c, v, |x| x * scale + offset),
     }
 }
 
@@ -592,6 +641,16 @@ struct SliceWork {
     scratch: ReadScratch,
     jobs: Vec<ChannelJob>,
     boxes: SliceBoxes,
+    /// A row of values on its way into a slab ([`SliceOut::row`]).
+    row: Vec<f32>,
+    /// The brick maxima of every row this thread stored: a grid of the whole
+    /// volume, a 4096th of its voxels per channel, merged with the other
+    /// threads' at the end of the build. Which slices a thread gets, and the
+    /// order the grids are merged in, change from build to build; that can
+    /// change only which zero a brick whose maximum is zero keeps (0.0 and
+    /// -0.0 compare equal, and the first stays), and
+    /// [`PackedVolume::finish_with`] stores every zero maximum as +0.0.
+    bricks: BrickMaxima,
     tally: Tally,
 }
 
@@ -710,15 +769,19 @@ impl SliceBoxes {
         let rows = (src.len() / w.max(1) as usize).min(h as usize);
         for y in 0..rows {
             let o = (y / sy as usize) * ow as usize;
-            for (x, &v) in src[y * w as usize..(y + 1) * w as usize].iter().enumerate() {
-                let i = o + x / sx as usize;
-                if v.is_finite() {
-                    sums[i] += v;
-                    counts[i] += 1;
-                } else if v == f32::INFINITY {
-                    seen[i] |= 1;
-                } else if v == f32::NEG_INFINITY {
-                    seen[i] |= 2;
+            let row = &src[y * w as usize..(y + 1) * w as usize];
+            // Output voxel `o + i` takes the `i`th run of `sx` samples.
+            for (i, run) in row.chunks(sx as usize).enumerate() {
+                let i = o + i;
+                for &v in run {
+                    if v.is_finite() {
+                        sums[i] += v;
+                        counts[i] += 1;
+                    } else if v == f32::INFINITY {
+                        seen[i] |= 1;
+                    } else if v == f32::NEG_INFINITY {
+                        seen[i] |= 2;
+                    }
                 }
             }
         }
@@ -735,13 +798,21 @@ impl SliceBoxes {
             let oy = y / sy as usize;
             let row = &src[y * w as usize..(y + 1) * w as usize];
             let out_row = &mut sums[oy * ow as usize..(oy + 1) * ow as usize];
-            if sx == 1 {
-                for (o, &v) in out_row.iter_mut().zip(row) {
-                    *o += unit(v);
+            match sx {
+                1 => {
+                    for (o, &v) in out_row.iter_mut().zip(row) {
+                        *o += unit(v);
+                    }
                 }
-            } else {
-                for (x, &v) in row.iter().enumerate() {
-                    out_row[x / sx as usize] += unit(v);
+                2 => add_runs::<2, T>(out_row, row, &unit),
+                3 => add_runs::<3, T>(out_row, row, &unit),
+                4 => add_runs::<4, T>(out_row, row, &unit),
+                _ => {
+                    for (o, run) in out_row.iter_mut().zip(row.chunks(sx as usize)) {
+                        for &v in run {
+                            *o += unit(v);
+                        }
+                    }
                 }
             }
         }
@@ -749,44 +820,67 @@ impl SliceBoxes {
 
     /// Divide every sum by the number of source voxels behind it (`slices`
     /// source slices deep, the box clipped at the far edges), normalize it by
-    /// its channel's `affines` entry, and store it into this output slice's
-    /// slab of every packed texture.
-    fn write(
-        &self,
-        layout: &VolumeLayout,
-        slabs: &mut [&mut [u8]],
-        slices: u32,
-        affines: &[(f32, f32)],
-    ) {
+    /// its channel's `affines` entry, and store it into `out`, the output
+    /// slice's slab of every packed texture, a row at a time.
+    fn write(&self, out: &mut SliceOut, slices: u32, affines: &[(f32, f32)]) {
         let (w, h) = self.src;
         let (sx, sy) = self.stride;
         let (ow, oh) = self.out;
-        let fb = layout.format.bytes();
         let count = |o: u32, s: u32, n: u32| (n - o * s).min(s);
         for (c, sums) in self.sums.iter().enumerate() {
             let (scale, offset) = affines[c];
-            let (t, k) = layout.place(c);
-            let texel = layout.texel_bytes(t);
-            let slab = &mut slabs[t];
             let numbers = self.counts[c].as_ref();
             for oy in 0..oh {
                 let ny = count(oy, sy, h);
-                for ox in 0..ow {
-                    let nx = count(ox, sx, w);
-                    let i = oy as usize * ow as usize + ox as usize;
-                    let v = match numbers {
-                        Some((n, _)) if n[i] > 0 => sums[i] / n[i] as f32,
-                        Some((_, seen)) if seen[i] & 1 != 0 => f32::INFINITY,
-                        Some((_, seen)) if seen[i] & 2 != 0 => f32::NEG_INFINITY,
-                        Some(_) => f32::NAN,
-                        None => sums[i] / (nx * ny * slices.max(1)) as f32,
-                    };
-                    let at = i * texel + k * fb;
-                    layout
-                        .format
-                        .encode(v * scale + offset, &mut slab[at..at + fb]);
+                let at = oy as usize * ow as usize;
+                let sums = &sums[at..at + ow as usize];
+                out.row.clear();
+                match numbers {
+                    Some((n, seen)) => {
+                        let (n, seen) = (&n[at..], &seen[at..]);
+                        out.row.extend(sums.iter().enumerate().map(|(x, &sum)| {
+                            let v = if n[x] > 0 {
+                                sum / n[x] as f32
+                            } else if seen[x] & 1 != 0 {
+                                f32::INFINITY
+                            } else if seen[x] & 2 != 0 {
+                                f32::NEG_INFINITY
+                            } else {
+                                f32::NAN
+                            };
+                            v * scale + offset
+                        }));
+                    }
+                    None => out.row.extend(sums.iter().enumerate().map(|(ox, &sum)| {
+                        let nx = count(ox as u32, sx, w);
+                        sum / (nx * ny * slices.max(1)) as f32 * scale + offset
+                    })),
                 }
+                out.store_row(c, oy);
             }
+        }
+    }
+}
+
+/// Add each run of `S` samples of `row` to its output voxel's sum, the last
+/// voxel taking what is left over: [`SliceBoxes::add_samples`] at the
+/// strides that come up most, compiled for the run length as a constant.
+/// Each sum takes its samples one at a time in order, as it always did, so
+/// the sums are the same to the bit; with no division a sample to find the
+/// voxel, the compiler is free to vectorize the runs.
+#[inline]
+fn add_runs<const S: usize, T: Copy>(out_row: &mut [f32], row: &[T], unit: impl Fn(T) -> f32) {
+    let (runs, rest) = row.as_chunks::<S>();
+    for (o, run) in out_row.iter_mut().zip(runs) {
+        let mut sum = *o;
+        for &v in run {
+            sum += unit(v);
+        }
+        *o = sum;
+    }
+    if let Some(o) = out_row.get_mut(row.len() / S) {
+        for &v in rest {
+            *o += unit(v);
         }
     }
 }

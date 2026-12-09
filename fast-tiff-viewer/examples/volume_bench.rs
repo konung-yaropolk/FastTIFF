@@ -1,6 +1,7 @@
 //! How long the 3D view takes to build its volume, and where the time goes:
-//! reading and decoding the planes, averaging and encoding them, or the mip
-//! chain and brick maxima after.
+//! reading and decoding the planes, averaging and encoding them (the brick
+//! maxima are folded in as each row is stored), or the mip chain after, with
+//! the merging of each thread's maxima.
 //!
 //! Run it release; a debug build is many times slower in the pixel loops,
 //! which changes which phase dominates:
@@ -32,6 +33,12 @@
 //! is averaged and encoded: for those stacks, "reduce+encode" includes
 //! reading the file, and "MiB borrowed" says how much of it that was.
 //!
+//! `--digest true` hashes every volume built, every level of every texture and
+//! the brick maxima, and prints the first round's hash per stack (every
+//! timepoint of a 4D one): equal hashes before and after a change to the build
+//! say it packs the same bytes. A build that disagrees with the same
+//! timepoint's first is reported. The hashing is outside the timed build.
+//!
 //! Uploading the volume to the GPU is not measured here: this crate builds no
 //! GPU backend. scivis-render's ignored test `volume_upload_timings`
 //! (`cargo test --release -p scivis-render --test it volume_upload_timings
@@ -50,7 +57,7 @@ fn main() {
 #[cfg(feature = "mmap")]
 mod bench {
     use fast_tiff_lib::{Compression, SampleType, StackMetaWrite, TiffWriter, WriterOptions};
-    use fast_tiff_viewer::scivis_render::pack::VolumeLayout;
+    use fast_tiff_viewer::scivis_render::pack::{PackedVolume, VolumeLayout};
     use fast_tiff_viewer::scivis_render::VolumeCaps;
     use fast_tiff_viewer::testing::{build_volume, BuildStats, BuiltVolume, Phases};
     use fast_tiff_viewer::{Document, PhysicalPx};
@@ -62,7 +69,7 @@ mod bench {
     const HELP: &str = "\
 volume_bench [options]
   --only NAMES        comma-separated stacks to run (default: all of
-                      u16-none,u16-lzw,u16-zstd,4d-lzw,f32-none)
+                      u8-none,u16-none,u16-lzw,u16-zstd,4d-lzw,f32-none)
   --rounds N          builds of each stack (default 3; a 4D stack builds every
                       timepoint each round)
   --budget-mib N      GPU bytes the volume may take, MiB (default 768: the
@@ -72,10 +79,13 @@ volume_bench [options]
   --float32 BOOL      the device filters 32-bit float (default false, as wgpu)
   --screen WxH        the screen, for the detail cap (default 1920x1080; 0x0
                       for none)
+  --u8 WxHxZ          the 8-bit stack (default 2048x2048x256: 1 GiB)
   --u16 WxHxZ         the 16-bit stacks (default 2048x2048x256: 2 GiB)
   --4d WxHxZxTxC      the 4D stack, 16-bit (default 1024x1024x64x8x2: 2 GiB)
   --f32 WxHxZ         the float stack (default 1024x1024x256: 1 GiB)
-  --dir PATH          where the stacks are written (default: the OS temp dir)";
+  --dir PATH          where the stacks are written (default: the OS temp dir)
+  --digest BOOL       hash every volume built and print the first's per stack
+                      (default false)";
 
     /// A synthetic stack: `c` channels by `z` slices by `t` timepoints of
     /// `w` x `h` samples of `ty`, stored with `compression`.
@@ -117,10 +127,12 @@ volume_bench [options]
         budget: usize,
         caps: VolumeCaps,
         screen: PhysicalPx,
+        u8: (u32, u32, u32),
         u16: (u32, u32, u32),
         four_d: (u32, u32, u32, u32, u32),
         f32: (u32, u32, u32),
         dir: PathBuf,
+        digest: bool,
     }
 
     fn dims<const N: usize>(text: &str) -> [u32; N] {
@@ -144,10 +156,12 @@ volume_bench [options]
                 float32: false,
             },
             screen: PhysicalPx::new(1920.0, 1080.0),
+            u8: (2048, 2048, 256),
             u16: (2048, 2048, 256),
             four_d: (1024, 1024, 64, 8, 2),
             f32: (1024, 1024, 256),
             dir: std::env::temp_dir(),
+            digest: false,
         };
         let mut it = std::env::args().skip(1);
         while let Some(flag) = it.next() {
@@ -171,6 +185,10 @@ volume_bench [options]
                     let [w, h] = dims::<2>(&value);
                     args.screen = PhysicalPx::new(w as f32, h as f32);
                 }
+                "--u8" => {
+                    let [w, h, z] = dims::<3>(&value);
+                    args.u8 = (w, h, z);
+                }
                 "--u16" => {
                     let [w, h, z] = dims::<3>(&value);
                     args.u16 = (w, h, z);
@@ -184,6 +202,7 @@ volume_bench [options]
                     args.f32 = (w, h, z);
                 }
                 "--dir" => args.dir = PathBuf::from(value),
+                "--digest" => args.digest = truth(),
                 _ => panic!("unknown option {flag}\n{HELP}"),
             }
         }
@@ -204,7 +223,18 @@ volume_bench [options]
         };
         let (fw, fh, fz, ft, fc) = args.four_d;
         let (pw, ph, pz) = args.f32;
+        let (bw, bh, bz) = args.u8;
         let mut all = vec![
+            Stack {
+                name: "u8-none",
+                w: bw,
+                h: bh,
+                z: bz,
+                t: 1,
+                c: 1,
+                ty: SampleType::U8,
+                compression: Compression::None,
+            },
             u16("u16-none", Compression::None),
             u16("u16-lzw", Compression::Lzw),
         ];
@@ -300,6 +330,12 @@ volume_bench [options]
         for p in 0..stack.planes() {
             let samples = plane(&field, stack.w, stack.h, p, &mut rng);
             match stack.ty {
+                // The field peaks a little over 3200: a sixteenth of it
+                // stays in a byte.
+                SampleType::U8 => {
+                    let samples: Vec<u8> = samples.iter().map(|&v| (v / 16.0) as u8).collect();
+                    writer.write_frame_u8(&samples)?;
+                }
                 SampleType::U16 => {
                     let samples: Vec<u16> = samples.iter().map(|&v| v as u16).collect();
                     writer.write_frame_u16(&samples)?;
@@ -323,11 +359,34 @@ volume_bench [options]
         }
     }
 
-    /// One build: its wall time and what it reported. Not the volume: a
-    /// stack's builds would hold gigabytes of them by the last round.
+    /// One build: its wall time and what it reported, and with `--digest`
+    /// the hash of what it built. Not the volume: a stack's builds would hold
+    /// gigabytes of them by the last round.
     struct Run {
         wall: Duration,
         stats: BuildStats,
+        digest: Option<u64>,
+    }
+
+    /// A hash of everything a build hands the upload: every level of every
+    /// texture, and the brick maxima. A maximum of -0.0 hashes as 0.0: the
+    /// two compare equal, a build now stores every zero maximum as +0.0,
+    /// and builds from before that kept whichever zero a brick met first,
+    /// so their hashes still compare with today's.
+    fn digest(packed: &PackedVolume) -> u64 {
+        use std::hash::Hasher;
+        let mut h = std::hash::DefaultHasher::new();
+        for levels in &packed.levels {
+            for level in levels {
+                h.write(level);
+            }
+        }
+        for channel in &packed.bricks.max {
+            for &m in channel {
+                h.write_u32(if m == 0.0 { 0 } else { m.to_bits() });
+            }
+        }
+        h.finish()
     }
 
     fn median(mut v: Vec<Duration>) -> Duration {
@@ -381,7 +440,7 @@ volume_bench [options]
         );
         let mut table = vec![
             "| stack | builds | wall ms | decode ms (Σ threads) | reduce+encode ms (Σ threads) \
-             | mips+maxima ms | slice pass ms | slice pass: decode / reduce+encode |"
+             | finish ms (mips + merge) | slice pass ms | slice pass: decode / reduce+encode |"
                 .to_string(),
             "|---|---|---|---|---|---|---|---|".to_string(),
         ];
@@ -419,11 +478,16 @@ volume_bench [options]
                         .expect("a volume");
                     let wall = started.elapsed();
                     let BuiltVolume { packed, stats } = built;
+                    let digest = args.digest.then(|| digest(&packed));
                     // The shape is all that is kept of a volume, and only
                     // the first's: every build of a stack is the same size.
                     layout.get_or_insert_with(|| packed.layout.clone());
                     drop(packed);
-                    runs.push(Run { wall, stats });
+                    runs.push(Run {
+                        wall,
+                        stats,
+                        digest,
+                    });
                 }
             }
             // The mapping goes before the file can.
@@ -462,6 +526,29 @@ volume_bench [options]
                 layout.dims,
                 layout.total_bytes() as f64 / MIB
             ));
+            if args.digest {
+                // A round builds every timepoint of a 4D stack, each its own
+                // volume: each build is held to the first round's build of
+                // its timepoint, and the first round's are hashed together.
+                let per_round = stack.times().len();
+                let differ = (0..runs.len())
+                    .filter(|&i| runs[i].digest != runs[i % per_round].digest)
+                    .count();
+                let mut h = std::hash::DefaultHasher::new();
+                for run in &runs[..per_round] {
+                    std::hash::Hasher::write_u64(&mut h, run.digest.unwrap_or(0));
+                }
+                println!(
+                    "{}: digest {:016x}{}",
+                    stack.name,
+                    std::hash::Hasher::finish(&h),
+                    if differ == 0 {
+                        String::new()
+                    } else {
+                        format!(" ({differ} of {} builds differ)", runs.len())
+                    }
+                );
+            }
             table.push(row(stack.name, "first", &[first]));
             let again: Vec<&Run> = runs.iter().skip(1).collect();
             if !again.is_empty() {

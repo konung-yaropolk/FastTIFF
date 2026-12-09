@@ -345,6 +345,21 @@ fn a_reduced_volume_averages_each_box() {
     }
 }
 
+/// Run `f` on a [`SliceOut`] over `slab`, the slab of z-slice 0 of
+/// `layout`'s one texture, with a row and brick maxima of its own.
+fn into_slab(layout: &VolumeLayout, slab: &mut [u8], f: impl FnOnce(&mut SliceOut)) {
+    let mut row = Vec::new();
+    let mut bricks = BrickMaxima::empty(layout.dims, layout.channels);
+    let mut slabs = [slab];
+    f(&mut SliceOut {
+        layout,
+        slabs: &mut slabs,
+        z: 0,
+        row: &mut row,
+        bricks: &mut bricks,
+    });
+}
+
 /// A stack masked with NaN (ImageJ's "NaN background") keeps its edges: a
 /// NaN is left out of a box's average instead of turning all of it NaN.
 #[test]
@@ -358,7 +373,7 @@ fn a_nan_is_left_out_of_an_average() {
     boxes.add(0, Samples::F32(&[1.0, nan, nan, nan, 3.0, 5.0, nan, nan]));
     boxes.add(0, Samples::F32(&[nan, nan, nan, nan, nan, nan, nan, nan]));
     let mut slab = vec![0u8; layout.slice_bytes(0)];
-    boxes.write(&layout, &mut [&mut slab[..]], 2, &[(1.0, 0.0)]);
+    into_slab(&layout, &mut slab, |out| boxes.write(out, 2, &[(1.0, 0.0)]));
     let got: Vec<f32> = slab
         .as_chunks::<4>()
         .0
@@ -375,7 +390,7 @@ fn a_nan_is_left_out_of_an_average() {
     let mut boxes = SliceBoxes::new(1, (6, 1), (2, 1), (3, 1));
     boxes.add(0, Samples::F32(&[2.0, ninf, inf, ninf, ninf, nan]));
     let mut slab = vec![0u8; layout.slice_bytes(0)];
-    boxes.write(&layout, &mut [&mut slab[..]], 1, &[(1.0, 0.0)]);
+    into_slab(&layout, &mut slab, |out| boxes.write(out, 1, &[(1.0, 0.0)]));
     let got: Vec<f32> = slab
         .as_chunks::<4>()
         .0
@@ -394,12 +409,9 @@ fn a_nan_is_left_out_of_an_average() {
     boxes.add(0, Samples::U16(&[0, 65535]));
     let mut slab = vec![0u8; layout.slice_bytes(0)];
     let identity16 = SampleUnits::display(fast_tiff_lib::DisplayMap::Identity);
-    boxes.write(
-        &layout,
-        &mut [&mut slab[..]],
-        1,
-        &[identity16.volume_affine()],
-    );
+    into_slab(&layout, &mut slab, |out| {
+        boxes.write(out, 1, &[identity16.volume_affine()])
+    });
     assert_eq!(TexelFormat::Unorm16.decode(&slab), 32768.0 / 65535.0);
 }
 
@@ -423,7 +435,7 @@ fn cleared_box_sums_forget_the_slice_before() {
     let mut slice = |boxes: &mut SliceBoxes, samples: &[f32]| {
         boxes.clear();
         boxes.add(0, Samples::F32(samples));
-        boxes.write(&layout, &mut [&mut slab[..]], 1, &[(1.0, 0.0)]);
+        into_slab(&layout, &mut slab, |out| boxes.write(out, 1, &[(1.0, 0.0)]));
         decode(format, &slab)
     };
     assert_eq!(
@@ -450,12 +462,9 @@ fn cleared_box_sums_forget_the_slice_before() {
     for (samples, want) in [([65535u16, 65535], 1.0), ([0, 0], 0.0)] {
         boxes.clear();
         boxes.add(0, Samples::U16(&samples));
-        boxes.write(
-            &layout,
-            &mut [&mut slab[..]],
-            1,
-            &[identity16.volume_affine()],
-        );
+        into_slab(&layout, &mut slab, |out| {
+            boxes.write(out, 1, &[identity16.volume_affine()])
+        });
         assert_eq!(decode(format, &slab), vec![want], "{samples:?}");
     }
 }
@@ -473,13 +482,9 @@ fn a_float_volume_past_the_half_float_range_stays_finite() {
     let units = SampleUnits::float(span);
     let values = vec![0.0f32, 100_000.0, 250_000.0, 400_000.0];
     let mut slab = vec![0u8; layout.slice_bytes(0)];
-    encode_slice(
-        &layout,
-        &mut [&mut slab[..]],
-        0,
-        Samples::F32(&values),
-        units.volume_affine(),
-    );
+    into_slab(&layout, &mut slab, |out| {
+        encode_slice(out, 0, Samples::F32(&values), units.volume_affine())
+    });
     let got: Vec<f32> = slab
         .as_chunks::<2>()
         .0
@@ -636,4 +641,236 @@ fn the_detail_cap_follows_the_screen_with_a_floor() {
 fn the_budget_bounds_are_ordered() {
     const { assert!(MIN_VOLUME_BUDGET < DEFAULT_VOLUME_BUDGET) };
     const { assert!(DEFAULT_VOLUME_BUDGET < MAX_VOLUME_BUDGET) };
+}
+
+// ------------------------------------------------------- the packing, exactly
+
+/// An in-memory stack of `frames` x `channels` planes (channel fastest) of
+/// `w` x `h` samples of `ty`, sample `i` of channel `c` of frame `f` holding
+/// `value(f, c, i)`, which for an integer type is a whole number in range.
+fn stack_of(
+    ty: fast_tiff_lib::SampleType,
+    (w, h): (u32, u32),
+    frames: u32,
+    channels: u32,
+    value: &dyn Fn(u32, u32, u32) -> f32,
+) -> TiffStack {
+    use fast_tiff_lib::{SampleType, TiffWriter, WriterOptions};
+    let mut wr = TiffWriter::new(
+        std::io::Cursor::new(Vec::new()),
+        WriterOptions::new(w, h, ty),
+    )
+    .expect("writer");
+    for f in 0..frames {
+        for c in 0..channels {
+            let bytes: Vec<u8> = (0..w * h)
+                .flat_map(|i| {
+                    let v = value(f, c, i);
+                    match ty {
+                        SampleType::U8 => vec![v as u8],
+                        SampleType::U16 => (v as u16).to_ne_bytes().to_vec(),
+                        _ => v.to_ne_bytes().to_vec(),
+                    }
+                })
+                .collect();
+            wr.write_frame_bytes(&bytes).expect("frame");
+        }
+    }
+    TiffStack::from_bytes(wr.finish().expect("finish").into_inner()).expect("parse")
+}
+
+/// Level 0 of every texture as the build made it before its loops were made
+/// generic over the texel format, a value and an encode per voxel: the oracle
+/// the build is held to, bit for bit. `value` gives each source sample as the
+/// build reads it (an integer's value, as a float), `float` says whether the
+/// samples are floats, whose boxes leave out NaN and the infinities.
+#[allow(clippy::too_many_arguments)]
+fn reference_level0(
+    layout: &VolumeLayout,
+    (w, h, depth): (u32, u32, u32),
+    (sx, sy, sz): (u32, u32, u32),
+    float: bool,
+    affines: &[(f32, f32)],
+    value: &dyn Fn(u32, u32, u32) -> f32,
+) -> Vec<Vec<u8>> {
+    let mut levels: Vec<Vec<u8>> = (0..layout.textures.len())
+        .map(|t| vec![0u8; layout.level_bytes(t, 0)])
+        .collect();
+    let (ow, oh, od) = layout.dims;
+    let fb = layout.format.bytes();
+    let direct = (sx, sy, sz) == (1, 1, 1);
+    for (c, &(scale, offset)) in affines.iter().enumerate() {
+        let (t, k) = layout.place(c);
+        let texel = layout.texel_bytes(t);
+        for oz in 0..od {
+            for oy in 0..oh {
+                for ox in 0..ow {
+                    let v = if direct {
+                        value(oz, c as u32, oy * w + ox) * scale + offset
+                    } else {
+                        let (mut sum, mut n, mut seen) = (0.0f32, 0u32, 0u8);
+                        let (z_to, y_to, x_to) = (
+                            ((oz + 1) * sz).min(depth),
+                            ((oy + 1) * sy).min(h),
+                            ((ox + 1) * sx).min(w),
+                        );
+                        for z in oz * sz..z_to {
+                            for y in oy * sy..y_to {
+                                for x in ox * sx..x_to {
+                                    let v = value(z, c as u32, y * w + x);
+                                    if !float || v.is_finite() {
+                                        sum += v;
+                                        n += 1;
+                                    } else if v == f32::INFINITY {
+                                        seen |= 1;
+                                    } else if v == f32::NEG_INFINITY {
+                                        seen |= 2;
+                                    }
+                                }
+                            }
+                        }
+                        let mean = if !float {
+                            let count = (x_to - ox * sx) * (y_to - oy * sy) * (z_to - oz * sz);
+                            sum / count as f32
+                        } else if n > 0 {
+                            sum / n as f32
+                        } else if seen & 1 != 0 {
+                            f32::INFINITY
+                        } else if seen & 2 != 0 {
+                            f32::NEG_INFINITY
+                        } else {
+                            f32::NAN
+                        };
+                        mean * scale + offset
+                    };
+                    let i = (oz as usize * oh as usize + oy as usize) * ow as usize + ox as usize;
+                    let at = i * texel + k * fb;
+                    layout.format.encode(v, &mut levels[t][at..at + fb]);
+                }
+            }
+        }
+    }
+    levels
+}
+
+/// A build packs, bit for bit, what it packed voxel by voxel, at full size
+/// and reduced along every axis and none, for 8-bit, 16-bit and float
+/// stacks in every texel format, one to six channels, odd sizes, and float
+/// samples with NaN, the infinities and boxes of nothing but NaN. Its brick
+/// maxima, folded as the slices are written, are the ones the finished
+/// volume's level 0 has, and its mip chain the one `finish` builds.
+///
+/// Deep enough for the output to span several layers of bricks (three at
+/// z-stride 1, two at 2), and wide and, unreduced, tall enough for several
+/// along x and y, so that each stored row lands in the brick of its output
+/// slice and row, not of its source plane or of the first layer.
+#[test]
+fn a_build_packs_exactly_what_it_packed_voxel_by_voxel() {
+    use fast_tiff_lib::SampleType;
+    let (w, h, depth) = (37u32, 21u32, 37u32);
+    let hash = |f: u32, c: u32, i: u32| {
+        let mut x = f.wrapping_mul(7919) ^ c.wrapping_mul(104_729) ^ i.wrapping_mul(2_654_435_761);
+        x ^= 0x9E37_79B9;
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        x
+    };
+    let int8 = move |f, c, i| (hash(f, c, i) % 256) as f32;
+    let int16 = move |f, c, i| (hash(f, c, i) % 65536) as f32;
+    // A float channel's samples, mostly in 0..1000 with NaN and the
+    // infinities mixed in; channel 1 is NaN through the left half of every
+    // plane, so its boxes there hold nothing else.
+    let float = move |f, c, i: u32| {
+        let r = hash(f, c, i);
+        if c == 1 && i % w < w / 2 {
+            return f32::NAN;
+        }
+        match r % 41 {
+            0 => f32::NAN,
+            1 => f32::INFINITY,
+            2 => f32::NEG_INFINITY,
+            3 => -0.0,
+            _ => (r >> 8) as f32 / (1 << 14) as f32,
+        }
+    };
+    let formats = [
+        TexelFormat::Unorm8,
+        TexelFormat::Unorm16,
+        TexelFormat::Float16,
+        TexelFormat::Float32,
+    ];
+    // Every run length the box sums are compiled for (1 to 4), and one past.
+    let strides = [
+        (1, 1, 1),
+        (2, 2, 1),
+        (3, 2, 2),
+        (1, 3, 1),
+        (2, 1, 4),
+        (4, 1, 3),
+        (5, 2, 1),
+    ];
+    let span = crate::units::Window::new(-10.0, 1000.0);
+    type Value = Box<dyn Fn(u32, u32, u32) -> f32>;
+    let kinds: [(SampleType, SampleUnits, bool, Value); 3] = [
+        (SampleType::U8, SampleUnits::RAW8, false, Box::new(int8)),
+        (
+            SampleType::U16,
+            SampleUnits::display(fast_tiff_lib::DisplayMap::Identity),
+            false,
+            Box::new(int16),
+        ),
+        (
+            SampleType::F32,
+            SampleUnits::float(span),
+            true,
+            Box::new(float),
+        ),
+    ];
+    for (ty, units, is_float, value) in &kinds {
+        for channels in [1u32, 3, 6] {
+            let tiff = stack_of(*ty, (w, h), depth, channels, value.as_ref());
+            for format in formats {
+                for strides in strides {
+                    let plan = VolumePlan {
+                        units: vec![*units; channels as usize],
+                        channels: channels as usize,
+                        frames: depth as usize,
+                        format,
+                        strides,
+                        ..plan()
+                    };
+                    let what = format!("{ty:?} as {format:?}, {channels} channels, {strides:?}");
+                    let p = build_volume(&tiff, &plan, &CancelToken::never())
+                        .expect("not cancelled")
+                        .expect("built")
+                        .packed;
+                    let affines: Vec<(f32, f32)> =
+                        plan.units.iter().map(|u| u.volume_affine()).collect();
+                    let want = reference_level0(
+                        &p.layout,
+                        (w, h, depth),
+                        strides,
+                        *is_float,
+                        &affines,
+                        value.as_ref(),
+                    );
+                    for (t, want) in want.iter().enumerate() {
+                        let got = &p.levels[t][0];
+                        if let Some(i) = got.iter().zip(want).position(|(a, b)| a != b) {
+                            panic!("{what}: texture {t} differs first at byte {i}");
+                        }
+                    }
+                    let mut again = p.clone();
+                    again.finish();
+                    assert_eq!(again.bricks, p.bricks, "{what}: brick maxima");
+                    let bits = |b: &BrickMaxima| -> Vec<u32> {
+                        b.max.iter().flatten().map(|m| m.to_bits()).collect()
+                    };
+                    assert_eq!(bits(&again.bricks), bits(&p.bricks), "{what}: maxima bits");
+                    assert_eq!(again.levels, p.levels, "{what}: mip chain");
+                }
+            }
+        }
+    }
 }

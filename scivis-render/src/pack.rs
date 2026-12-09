@@ -21,6 +21,14 @@
 //! Values are in **texture units** throughout: normalized `0..=1` for integer
 //! sources (`raw/255`, `raw/65535`), the raw value for float sources, which is
 //! what the shaders' per-channel window is expressed in.
+//!
+//! Every loop over a volume's texels is compiled once per format, through the
+//! format's [`Texel`] type, a row at a time, rather than matching on the
+//! format at each component; half floats are converted a row at a time by
+//! the CPU's own conversion instructions where it has them. A builder that
+//! writes level 0 a slice at a time can fold the brick maxima as it goes
+//! ([`BrickMaxima::fold_row`], [`PackedVolume::finish_with`]) and save a
+//! pass over the whole volume.
 
 use crate::{VolumeKind, VolumeRender, MAX_CHANNELS};
 
@@ -71,19 +79,12 @@ impl TexelFormat {
         matches!(self, TexelFormat::Unorm8 | TexelFormat::Unorm16)
     }
 
-    /// Store `v` (texture units) into `dst`, which is [`bytes`](Self::bytes) long.
+    /// Store `v` (texture units) into `dst`, which is [`bytes`](Self::bytes)
+    /// long. One value; a loop over many wants [`encode_row`](Self::encode_row)
+    /// or the format's [`Texel`] type.
     #[inline]
     pub fn encode(self, v: f32, dst: &mut [u8]) {
-        match self {
-            TexelFormat::Unorm8 => dst[0] = unorm(v, 255.0) as u8,
-            TexelFormat::Unorm16 => {
-                dst[..2].copy_from_slice(&(unorm(v, 65535.0) as u16).to_ne_bytes())
-            }
-            TexelFormat::Float16 => {
-                dst[..2].copy_from_slice(&half::f16::from_f32(v).to_bits().to_ne_bytes())
-            }
-            TexelFormat::Float32 => dst[..4].copy_from_slice(&v.to_ne_bytes()),
-        }
+        with_texel!(self, T => T::encode(v, dst))
     }
 
     /// The lowest finite value this format stores, in texture units: what a
@@ -91,34 +92,343 @@ impl TexelFormat {
     /// Finite, so filtering never multiplies it into a NaN, and below any
     /// window, so it shows as nothing — as the NaN it stands for does.
     pub fn lowest(self) -> f32 {
-        match self {
-            TexelFormat::Unorm8 | TexelFormat::Unorm16 => 0.0,
-            TexelFormat::Float16 => half::f16::MIN.to_f32(),
-            TexelFormat::Float32 => f32::MIN,
-        }
+        with_texel!(self, T => T::LOWEST)
     }
 
     /// Read back what [`encode`](Self::encode) stored.
     #[inline]
     pub fn decode(self, src: &[u8]) -> f32 {
-        match self {
-            TexelFormat::Unorm8 => src[0] as f32 / 255.0,
-            TexelFormat::Unorm16 => u16::from_ne_bytes([src[0], src[1]]) as f32 / 65535.0,
-            TexelFormat::Float16 => {
-                half::f16::from_bits(u16::from_ne_bytes([src[0], src[1]])).to_f32()
+        with_texel!(self, T => T::decode(src))
+    }
+
+    /// [`Texel::encode_row`] for this format, one `match` a row: `values`
+    /// into component `k` of the `texel`-byte texels of `row`.
+    #[inline]
+    pub fn encode_row(self, values: &[f32], row: &mut [u8], texel: usize, k: usize) {
+        with_texel!(self, T => T::encode_row(values, row, texel, k))
+    }
+
+    /// [`Texel::decode_row`] for this format, one `match` a row: component
+    /// `k` of the `texel`-byte texels of `row` into `out`.
+    #[inline]
+    pub fn decode_row(self, row: &[u8], texel: usize, k: usize, out: &mut [f32]) {
+        with_texel!(self, T => T::decode_row(row, texel, k, out))
+    }
+
+    /// [`Texel::encode_row_read_back`] for this format, one `match` a row:
+    /// [`encode_row`](Self::encode_row), leaving in `values` what each now
+    /// reads back as.
+    #[inline]
+    pub fn encode_row_read_back(self, values: &mut [f32], row: &mut [u8], texel: usize, k: usize) {
+        with_texel!(self, T => T::encode_row_read_back(values, row, texel, k))
+    }
+}
+
+/// `$body` with `$T` the [`Texel`] type of the [`TexelFormat`] `$format`:
+/// one `match`, and `$body` compiled once per format, its encoding inlined.
+macro_rules! with_texel {
+    ($format:expr, $T:ident => $body:expr) => {
+        match $format {
+            TexelFormat::Unorm8 => {
+                type $T = Unorm8;
+                $body
             }
-            TexelFormat::Float32 => f32::from_ne_bytes([src[0], src[1], src[2], src[3]]),
+            TexelFormat::Unorm16 => {
+                type $T = Unorm16;
+                $body
+            }
+            TexelFormat::Float16 => {
+                type $T = Float16;
+                $body
+            }
+            TexelFormat::Float32 => {
+                type $T = Float32;
+                $body
+            }
+        }
+    };
+}
+use with_texel;
+
+mod sealed {
+    pub trait Sealed {}
+}
+
+/// A [`TexelFormat`] as a type, so that a loop over a volume's components is
+/// compiled once per format, with the format's encoding inlined into it,
+/// rather than matching on the format at every component.
+///
+/// Sealed: the formats are the ones both backends upload, and
+/// [`TexelFormat`] names them all.
+pub trait Texel: sealed::Sealed {
+    /// The format this type is.
+    const FORMAT: TexelFormat;
+    /// Bytes one component takes: [`TexelFormat::bytes`].
+    const BYTES: usize;
+    /// [`TexelFormat::lowest`].
+    const LOWEST: f32;
+
+    /// Store `v` (texture units) into `dst`, which is at least
+    /// [`BYTES`](Self::BYTES) long.
+    fn encode(v: f32, dst: &mut [u8]);
+
+    /// Read back what [`encode`](Self::encode) stored.
+    fn decode(src: &[u8]) -> f32;
+
+    /// Store `values` into component `k` of the texels of `row`, `texel`
+    /// bytes each: value `i` at `row[i * texel + k * BYTES..]`, as many as
+    /// `row` has texels. Exactly what [`encode`](Self::encode) stores for
+    /// each; the other components are left as they are.
+    #[inline]
+    fn encode_row(values: &[f32], row: &mut [u8], texel: usize, k: usize) {
+        each_component_mut(row, (texel, k, Self::BYTES), values.iter(), |d, &v| {
+            Self::encode(v, d)
+        });
+    }
+
+    /// Read component `k` of the texels of `row`, `texel` bytes each, into
+    /// `out`, as many as both have. Exactly what [`decode`](Self::decode)
+    /// reads.
+    #[inline]
+    fn decode_row(row: &[u8], texel: usize, k: usize, out: &mut [f32]) {
+        each_component(row, (texel, k, Self::BYTES), out.iter_mut(), |s, o| {
+            *o = Self::decode(s)
+        });
+    }
+
+    /// [`encode_row`](Self::encode_row), leaving in `values` what each value
+    /// now reads back as — what [`decode_row`](Self::decode_row) would read
+    /// from `row` — without reading `row` again: the values the GPU will
+    /// hold, for whoever needs them as they are stored (the brick maxima).
+    #[inline]
+    fn encode_row_read_back(values: &mut [f32], row: &mut [u8], texel: usize, k: usize) {
+        each_component_mut(row, (texel, k, Self::BYTES), values.iter_mut(), |d, v| {
+            Self::encode(*v, d);
+            *v = Self::decode(d);
+        });
+    }
+}
+
+/// `f` on the `bytes` bytes of component `k` of each `texel`-byte texel of
+/// `row`, with the matching item of `items`, as many as both have.
+///
+/// For the one, two and four components a [`VolumeLayout`] gives a texture,
+/// the loop is compiled for its stride as a constant (`bytes` is one, too,
+/// wherever this is inlined into a [`Texel`]'s), which leaves the compiler
+/// free to vectorize what `f` does rather than work out where each
+/// component is. Any other `texel`, a multiple of `bytes` or not, takes the
+/// loop that works the stride out.
+#[inline(always)]
+fn each_component_mut<I: Iterator>(
+    row: &mut [u8],
+    (texel, k, bytes): (usize, usize, usize),
+    items: I,
+    mut f: impl FnMut(&mut [u8], I::Item),
+) {
+    #[inline(always)]
+    fn run<const C: usize, I: Iterator>(
+        row: &mut [u8],
+        (k, bytes): (usize, usize),
+        items: I,
+        f: &mut impl FnMut(&mut [u8], I::Item),
+    ) {
+        for (t, item) in row.chunks_exact_mut(C * bytes).zip(items) {
+            f(&mut t[k * bytes..(k + 1) * bytes], item);
+        }
+    }
+    match texel {
+        t if t == bytes => run::<1, I>(row, (k, bytes), items, &mut f),
+        t if t == 2 * bytes => run::<2, I>(row, (k, bytes), items, &mut f),
+        t if t == 4 * bytes => run::<4, I>(row, (k, bytes), items, &mut f),
+        _ => {
+            for (t, item) in row.chunks_exact_mut(texel).zip(items) {
+                f(&mut t[k * bytes..(k + 1) * bytes], item);
+            }
         }
     }
 }
 
-/// `v` in `0..=1` as an integer of `0..=scale`, rounded. NaN stores as 0.
-#[inline]
-fn unorm(v: f32, scale: f32) -> f32 {
-    if v.is_nan() {
-        return 0.0;
+/// [`each_component_mut`], reading.
+#[inline(always)]
+fn each_component<I: Iterator>(
+    row: &[u8],
+    (texel, k, bytes): (usize, usize, usize),
+    items: I,
+    mut f: impl FnMut(&[u8], I::Item),
+) {
+    #[inline(always)]
+    fn run<const C: usize, I: Iterator>(
+        row: &[u8],
+        (k, bytes): (usize, usize),
+        items: I,
+        f: &mut impl FnMut(&[u8], I::Item),
+    ) {
+        for (t, item) in row.chunks_exact(C * bytes).zip(items) {
+            f(&t[k * bytes..(k + 1) * bytes], item);
+        }
     }
-    (v.clamp(0.0, 1.0) * scale).round()
+    match texel {
+        t if t == bytes => run::<1, I>(row, (k, bytes), items, &mut f),
+        t if t == 2 * bytes => run::<2, I>(row, (k, bytes), items, &mut f),
+        t if t == 4 * bytes => run::<4, I>(row, (k, bytes), items, &mut f),
+        _ => {
+            for (t, item) in row.chunks_exact(texel).zip(items) {
+                f(&t[k * bytes..(k + 1) * bytes], item);
+            }
+        }
+    }
+}
+
+/// [`TexelFormat::Unorm8`].
+pub enum Unorm8 {}
+/// [`TexelFormat::Unorm16`].
+pub enum Unorm16 {}
+/// [`TexelFormat::Float16`].
+pub enum Float16 {}
+/// [`TexelFormat::Float32`].
+pub enum Float32 {}
+
+impl sealed::Sealed for Unorm8 {}
+impl sealed::Sealed for Unorm16 {}
+impl sealed::Sealed for Float16 {}
+impl sealed::Sealed for Float32 {}
+
+/// `v` in `0..=1` as an integer of `0..=scale`, rounded half away from zero
+/// (as [`f32::round`]). NaN stores as 0.
+///
+/// Not `(v.clamp(0.0, 1.0) * scale).round()`, which is the same number: on
+/// x86-64's baseline (no SSE4.1 `roundps`) `round` is a call into libm for
+/// each value, and keeps the loops around it from being vectorized. For
+/// `0 <= x < 2^24` the truncation and the fraction it leaves are exact, so
+/// the fraction decides the rounding as `round` does.
+#[inline(always)]
+fn unorm(v: f32, scale: f32) -> u32 {
+    let x = if v.is_nan() { 0.0 } else { v.clamp(0.0, 1.0) } * scale;
+    let whole = x as i32;
+    (whole + (x - whole as f32 >= 0.5) as i32) as u32
+}
+
+impl Texel for Unorm8 {
+    const FORMAT: TexelFormat = TexelFormat::Unorm8;
+    const BYTES: usize = 1;
+    const LOWEST: f32 = 0.0;
+
+    #[inline(always)]
+    fn encode(v: f32, dst: &mut [u8]) {
+        dst[0] = unorm(v, 255.0) as u8;
+    }
+
+    #[inline(always)]
+    fn decode(src: &[u8]) -> f32 {
+        src[0] as f32 / 255.0
+    }
+}
+
+impl Texel for Unorm16 {
+    const FORMAT: TexelFormat = TexelFormat::Unorm16;
+    const BYTES: usize = 2;
+    const LOWEST: f32 = 0.0;
+
+    #[inline(always)]
+    fn encode(v: f32, dst: &mut [u8]) {
+        dst[..2].copy_from_slice(&(unorm(v, 65535.0) as u16).to_ne_bytes());
+    }
+
+    #[inline(always)]
+    fn decode(src: &[u8]) -> f32 {
+        u16::from_ne_bytes([src[0], src[1]]) as f32 / 65535.0
+    }
+}
+
+/// Values a half-float row is converted in at a time, on the stack.
+const HALF_CHUNK: usize = 256;
+
+impl Texel for Float16 {
+    const FORMAT: TexelFormat = TexelFormat::Float16;
+    const BYTES: usize = 2;
+    const LOWEST: f32 = half::f16::MIN.to_f32_const();
+
+    #[inline]
+    fn encode(v: f32, dst: &mut [u8]) {
+        dst[..2].copy_from_slice(&half::f16::from_f32(v).to_bits().to_ne_bytes());
+    }
+
+    #[inline]
+    fn decode(src: &[u8]) -> f32 {
+        half::f16::from_bits(u16::from_ne_bytes([src[0], src[1]])).to_f32()
+    }
+
+    /// A chunk at a time through `half`'s slice conversion, which uses the
+    /// CPU's own half-float conversion (F16C on x86-64, found at run time)
+    /// eight values to an instruction, rather than a call per value. The
+    /// same rounding, so the same bits.
+    fn encode_row(values: &[f32], row: &mut [u8], texel: usize, k: usize) {
+        use half::slice::HalfFloatSliceExt;
+        let mut halves = [half::f16::ZERO; HALF_CHUNK];
+        for (values, row) in values
+            .chunks(HALF_CHUNK)
+            .zip(row.chunks_mut(HALF_CHUNK * texel))
+        {
+            let n = values.len().min(row.len() / texel);
+            let halves = &mut halves[..n];
+            halves.convert_from_f32_slice(&values[..n]);
+            each_component_mut(row, (texel, k, 2), halves.iter(), |d, h| {
+                d.copy_from_slice(&h.to_bits().to_ne_bytes())
+            });
+        }
+    }
+
+    /// As [`encode_row`](Self::encode_row), the other way.
+    fn decode_row(row: &[u8], texel: usize, k: usize, out: &mut [f32]) {
+        use half::slice::HalfFloatSliceExt;
+        let mut halves = [half::f16::ZERO; HALF_CHUNK];
+        for (out, row) in out
+            .chunks_mut(HALF_CHUNK)
+            .zip(row.chunks(HALF_CHUNK * texel))
+        {
+            let n = out.len().min(row.len() / texel);
+            let halves = &mut halves[..n];
+            each_component(row, (texel, k, 2), halves.iter_mut(), |s, h| {
+                *h = half::f16::from_bits(u16::from_ne_bytes([s[0], s[1]]))
+            });
+            halves.convert_to_f32_slice(&mut out[..n]);
+        }
+    }
+
+    /// Both conversions a chunk at a time, the stored halves read back
+    /// without reading the row again.
+    fn encode_row_read_back(values: &mut [f32], row: &mut [u8], texel: usize, k: usize) {
+        use half::slice::HalfFloatSliceExt;
+        let mut halves = [half::f16::ZERO; HALF_CHUNK];
+        for (values, row) in values
+            .chunks_mut(HALF_CHUNK)
+            .zip(row.chunks_mut(HALF_CHUNK * texel))
+        {
+            let n = values.len().min(row.len() / texel);
+            let halves = &mut halves[..n];
+            halves.convert_from_f32_slice(&values[..n]);
+            each_component_mut(row, (texel, k, 2), halves.iter(), |d, h| {
+                d.copy_from_slice(&h.to_bits().to_ne_bytes())
+            });
+            halves.convert_to_f32_slice(&mut values[..n]);
+        }
+    }
+}
+
+impl Texel for Float32 {
+    const FORMAT: TexelFormat = TexelFormat::Float32;
+    const BYTES: usize = 4;
+    const LOWEST: f32 = f32::MIN;
+
+    #[inline(always)]
+    fn encode(v: f32, dst: &mut [u8]) {
+        dst[..4].copy_from_slice(&v.to_ne_bytes());
+    }
+
+    #[inline(always)]
+    fn decode(src: &[u8]) -> f32 {
+        f32::from_ne_bytes([src[0], src[1], src[2], src[3]])
+    }
 }
 
 /// The kind every channel of a volume is stored as: float if any channel is,
@@ -259,7 +569,11 @@ pub struct BrickMaxima {
     /// Bricks per axis.
     pub dims: (u32, u32, u32),
     /// Per channel, `dims.0 * dims.1 * dims.2` maxima, x fastest. A brick
-    /// whose samples are all NaN holds negative infinity.
+    /// whose samples are all NaN holds negative infinity. In a finished
+    /// volume ([`PackedVolume::finish`], [`finish_with`]) a brick whose
+    /// largest sample is a zero holds `+0.0`, whichever zeros it has.
+    ///
+    /// [`finish_with`]: PackedVolume::finish_with
     pub max: Vec<Vec<f32>>,
 }
 
@@ -271,6 +585,65 @@ impl BrickMaxima {
             dims.1.div_ceil(BRICK).max(1),
             dims.2.div_ceil(BRICK).max(1),
         )
+    }
+
+    /// The maxima of `channels` channels of a level-0 volume of `dims`
+    /// before anything is folded in: negative infinity in every brick, which
+    /// is also what a brick of nothing but NaN keeps.
+    pub fn empty(dims: (u32, u32, u32), channels: usize) -> BrickMaxima {
+        let grid = Self::grid(dims);
+        let cells = grid.0 as usize * grid.1 as usize * grid.2 as usize;
+        BrickMaxima {
+            dims: grid,
+            max: vec![vec![f32::NEG_INFINITY; cells]; channels],
+        }
+    }
+
+    /// Fold in row `y` of z-slice `z` of channel `c`: `values` from `x = 0`,
+    /// in texture units as stored, that is decoded from the texels. A
+    /// builder writing level 0 a slice at a time folds each row it writes,
+    /// while the row is at hand, instead of reading the whole volume back
+    /// after ([`PackedVolume::finish_with`]). NaN never wins.
+    #[inline]
+    pub fn fold_row(&mut self, c: usize, y: u32, z: u32, values: &[f32]) {
+        let (bx, by, _) = self.dims;
+        let at = ((z / BRICK) as usize * by as usize + (y / BRICK) as usize) * bx as usize;
+        let row = &mut self.max[c][at..at + bx as usize];
+        for (slot, brick) in row.iter_mut().zip(values.chunks(BRICK as usize)) {
+            for &v in brick {
+                if v > *slot {
+                    *slot = v;
+                }
+            }
+        }
+    }
+
+    /// Fold in `other`, the maxima of another part of the same volume.
+    ///
+    /// Folding and merging keep the first of equal values, so a brick whose
+    /// largest samples are `0.0` and `-0.0` keeps whichever came first: the
+    /// same number, but not the same bits, from one order of rows and grids
+    /// to the next. [`PackedVolume::finish_with`] settles it.
+    pub fn merge(&mut self, other: &BrickMaxima) {
+        debug_assert_eq!(self.dims, other.dims);
+        for (a, b) in self.max.iter_mut().zip(&other.max) {
+            for (a, &b) in a.iter_mut().zip(b) {
+                if b > *a {
+                    *a = b;
+                }
+            }
+        }
+    }
+
+    /// Every zero maximum as `+0.0`, so that the maxima are the same bits
+    /// whatever order their rows were folded in and their grids merged.
+    fn positive_zeros(mut self) -> BrickMaxima {
+        for m in self.max.iter_mut().flatten() {
+            if *m == 0.0 {
+                *m = 0.0;
+            }
+        }
+        self
     }
 }
 
@@ -327,16 +700,19 @@ impl PackedVolume {
     ) -> PackedVolume {
         let layout = VolumeLayout::new(dims, channels.len(), format);
         let mut packed = PackedVolume::new(layout.clone());
-        let voxels = dims.0 as usize * dims.1 as usize * dims.2 as usize;
+        let width = layout.dims.0 as usize;
+        let rows = layout.dims.1 as usize * layout.dims.2 as usize;
+        let mut values = vec![0.0f32; width];
         for (c, (kind, bytes)) in channels.iter().enumerate().take(layout.channels) {
             let (t, k) = layout.place(c);
-            let stride = layout.texel_bytes(t);
-            let fb = format.bytes();
+            let texel = layout.texel_bytes(t);
+            let line = width * texel;
             let dst = &mut packed.levels[t][0];
-            for i in 0..voxels {
-                let v = read_sample(*kind, bytes, i);
-                let at = i * stride + k * fb;
-                format.encode(v, &mut dst[at..at + fb]);
+            for r in 0..rows {
+                for (x, v) in values.iter_mut().enumerate() {
+                    *v = read_sample(*kind, bytes, r * width + x);
+                }
+                format.encode_row(&values, &mut dst[r * line..(r + 1) * line], texel, k);
             }
         }
         packed.finish();
@@ -403,25 +779,40 @@ impl PackedVolume {
 
     /// Build the mip chain and the brick maxima from level 0.
     pub fn finish(&mut self) {
+        self.build_mips();
+        self.bricks = with_texel!(self.layout.format, T => {
+            brick_maxima::<T>(&self.layout, &self.levels)
+        })
+        .positive_zeros();
+    }
+
+    /// Build the mip chain from level 0, and take `bricks` as its brick
+    /// maxima: for a builder that folded them as it wrote level 0
+    /// ([`BrickMaxima::fold_row`]), which saves [`finish`](Self::finish)'s
+    /// pass over the whole volume to find them. Its zero maxima are stored
+    /// as `+0.0`, as `finish` stores them, so a builder whose threads fold
+    /// rows in whatever order they get them still ends with the same bits.
+    pub fn finish_with(&mut self, bricks: BrickMaxima) {
+        debug_assert_eq!(bricks.dims, BrickMaxima::grid(self.layout.dims));
+        self.build_mips();
+        self.bricks = bricks.positive_zeros();
+    }
+
+    fn build_mips(&mut self) {
         let layout = &self.layout;
-        let format = layout.format;
         for (t, tex) in layout.textures.iter().enumerate() {
             let levels = &mut self.levels[t];
             levels.truncate(1);
             for level in 1..layout.levels {
                 let src_dims = layout.level_dims(level - 1);
                 let dst_dims = layout.level_dims(level);
-                let next = max_reduce(
-                    &levels[level as usize - 1],
-                    src_dims,
-                    dst_dims,
-                    tex.components,
-                    format,
-                );
+                let src = &levels[level as usize - 1];
+                let next = with_texel!(layout.format, T => {
+                    max_reduce::<T>(src, src_dims, dst_dims, tex.components)
+                });
                 levels.push(next);
             }
         }
-        self.bricks = brick_maxima(layout, &self.levels);
     }
 }
 
@@ -456,46 +847,53 @@ fn cover(i: u32, dst: u32, src: u32) -> std::ops::Range<u32> {
 /// The next mip level down: each texel the maximum of the ones it covers,
 /// component by component. NaN never wins; a texel over nothing but NaN and
 /// minus infinity holds [`TexelFormat::lowest`].
-fn max_reduce(
+///
+/// A row at a time: each source row the output row covers is decoded once,
+/// all its components, then folded into the output row's maxima, which are
+/// encoded together. Each output component still compares the components it
+/// covers in the order it always did — source z, then y, then x — so even a
+/// tie between `0.0` and `-0.0` keeps the same one.
+fn max_reduce<T: Texel>(
     src: &[u8],
     src_dims: (u32, u32, u32),
     dst_dims: (u32, u32, u32),
     components: usize,
-    format: TexelFormat,
 ) -> Vec<u8> {
-    let fb = format.bytes();
-    let texel = components * fb;
     let (sw, sh, sd) = src_dims;
     let (dw, dh, dd) = dst_dims;
-    let mut out = vec![0u8; dw as usize * dh as usize * dd as usize * texel];
-    let slab = dw as usize * dh as usize * texel;
-    let fill = |z: u32, dst: &mut [u8]| {
+    let src_line = sw as usize * components * T::BYTES;
+    let dst_line = dw as usize * components * T::BYTES;
+    let mut out = vec![0u8; dst_line * dh as usize * dd as usize];
+    let slab = dst_line * dh as usize;
+    // `row` is one source row decoded, `best` the output row's maxima: kept
+    // from one output slice to the next a thread builds.
+    let fill = |(row, best): &mut (Vec<f32>, Vec<f32>), z: u32, dst: &mut [u8]| {
+        row.resize(sw as usize * components, 0.0);
+        best.resize(dw as usize * components, 0.0);
         let zs = cover(z, dd, sd);
-        for y in 0..dh {
-            let ys = cover(y, dh, sh);
-            for x in 0..dw {
-                let xs = cover(x, dw, sw);
-                for k in 0..components {
-                    let mut best = f32::NEG_INFINITY;
-                    for sz in zs.clone() {
-                        for sy in ys.clone() {
-                            let row = (sz as usize * sh as usize + sy as usize) * sw as usize;
-                            for sx in xs.clone() {
-                                let at = (row + sx as usize) * texel + k * fb;
-                                let v = format.decode(&src[at..at + fb]);
-                                if v > best {
-                                    best = v;
-                                }
-                            }
-                        }
+        for (y, dst) in dst.chunks_exact_mut(dst_line).enumerate() {
+            let ys = cover(y as u32, dh, sh);
+            best.fill(f32::NEG_INFINITY);
+            for sz in zs.clone() {
+                for sy in ys.clone() {
+                    let at = (sz as usize * sh as usize + sy as usize) * src_line;
+                    // The components of a texel are consecutive, so a row of
+                    // texels is a row of components one `BYTES` apart.
+                    T::decode_row(&src[at..at + src_line], T::BYTES, 0, row);
+                    match components {
+                        1 => fold_row_pairs::<1>(best, row),
+                        2 => fold_row_pairs::<2>(best, row),
+                        4 => fold_row_pairs::<4>(best, row),
+                        _ => fold_row_covers(best, row, components, (dw, sw)),
                     }
-                    if best == f32::NEG_INFINITY {
-                        best = format.lowest();
-                    }
-                    let at = (y as usize * dw as usize + x as usize) * texel + k * fb;
-                    format.encode(best, &mut dst[at..at + fb]);
                 }
             }
+            for b in best.iter_mut() {
+                if *b == f32::NEG_INFINITY {
+                    *b = T::LOWEST;
+                }
+            }
+            T::encode_row(best, dst, T::BYTES, 0);
         }
     };
     #[cfg(feature = "rayon")]
@@ -503,71 +901,109 @@ fn max_reduce(
         use rayon::prelude::*;
         out.par_chunks_mut(slab)
             .enumerate()
-            .for_each(|(z, dst)| fill(z as u32, dst));
+            .for_each_init(Default::default, |scratch, (z, dst)| {
+                fill(scratch, z as u32, dst)
+            });
     }
     #[cfg(not(feature = "rayon"))]
-    for (z, dst) in out.chunks_mut(slab).enumerate() {
-        fill(z as u32, dst);
+    {
+        let mut scratch = Default::default();
+        for (z, dst) in out.chunks_mut(slab).enumerate() {
+            fill(&mut scratch, z as u32, dst);
+        }
     }
     out
 }
 
-/// The largest value of every channel in every brick of level 0.
-fn brick_maxima(layout: &VolumeLayout, levels: &[Vec<Vec<u8>>]) -> BrickMaxima {
-    let grid = BrickMaxima::grid(layout.dims);
+/// Fold a decoded source row into `best`, the maxima of the output row it
+/// belongs to, `C` components a texel: along x each output texel covers
+/// source texels `2x` and `2x + 1`, in that order, and on an odd-sized row
+/// the last one also the texel left over — [`cover`]'s rule, for the sizes
+/// [`level_dims`] gives (`dw = max(sw / 2, 1)`), written so that the
+/// compiler can keep it in vector registers.
+#[inline]
+fn fold_row_pairs<const C: usize>(best: &mut [f32], row: &[f32]) {
+    for (best, pair) in best
+        .as_chunks_mut::<C>()
+        .0
+        .iter_mut()
+        .zip(row.chunks_exact(2 * C))
+    {
+        for k in 0..C {
+            let mut m = best[k];
+            if pair[k] > m {
+                m = pair[k];
+            }
+            if pair[C + k] > m {
+                m = pair[C + k];
+            }
+            best[k] = m;
+        }
+    }
+    let sw = row.len() / C;
+    if sw % 2 == 1 {
+        let (last, odd) = (best.len() - C, (sw - 1) * C);
+        for k in 0..C {
+            if row[odd + k] > best[last + k] {
+                best[last + k] = row[odd + k];
+            }
+        }
+    }
+}
+
+/// [`fold_row_pairs`] for any number of components, through [`cover`].
+fn fold_row_covers(best: &mut [f32], row: &[f32], components: usize, (dw, sw): (u32, u32)) {
+    for (x, best) in best.chunks_exact_mut(components).enumerate() {
+        for sx in cover(x as u32, dw, sw) {
+            let texel = &row[sx as usize * components..][..components];
+            for (b, &v) in best.iter_mut().zip(texel) {
+                if v > *b {
+                    *b = v;
+                }
+            }
+        }
+    }
+}
+
+/// The largest value of every channel in every brick of level 0: each row
+/// decoded and folded in ([`BrickMaxima::fold_row`]), as a builder that
+/// folds them while it writes level 0 does.
+fn brick_maxima<T: Texel>(layout: &VolumeLayout, levels: &[Vec<Vec<u8>>]) -> BrickMaxima {
     let (w, h, d) = layout.dims;
-    let (bx, by, bz) = grid;
-    let fb = layout.format.bytes();
-    let cells = bx as usize * by as usize * bz as usize;
-    let empty = || vec![vec![f32::NEG_INFINITY; cells]; layout.channels];
+    let empty = || BrickMaxima::empty(layout.dims, layout.channels);
     // Fold one z-slice of level 0 into a grid of maxima. Each thread keeps a
     // whole (small) grid of its own and the grids are merged at the end, so the
     // work splits by slice however few brick layers there are.
-    let slice = |mut grid: Vec<Vec<f32>>, z: u32| -> Vec<Vec<f32>> {
-        let layer = (z / BRICK) as usize * bx as usize * by as usize;
+    let slice = |(mut grid, mut row): (BrickMaxima, Vec<f32>), z: u32| {
+        row.resize(w as usize, 0.0);
         for y in 0..h {
-            let row = layer + (y / BRICK) as usize * bx as usize;
-            let base = (z as usize * h as usize + y as usize) * w as usize;
-            for (c, grid_c) in grid.iter_mut().enumerate() {
+            for c in 0..layout.channels {
                 let (t, k) = layout.place(c);
                 let texel = layout.texel_bytes(t);
-                let data = &levels[t][0];
-                for x in 0..w {
-                    let at = (base + x as usize) * texel + k * fb;
-                    let v = layout.format.decode(&data[at..at + fb]);
-                    let slot = &mut grid_c[row + (x / BRICK) as usize];
-                    if v > *slot {
-                        *slot = v;
-                    }
-                }
+                let line = w as usize * texel;
+                let at = (z as usize * h as usize + y as usize) * line;
+                T::decode_row(&levels[t][0][at..at + line], texel, k, &mut row);
+                grid.fold_row(c, y, z, &row);
             }
         }
-        grid
-    };
-    let merge = |mut a: Vec<Vec<f32>>, b: Vec<Vec<f32>>| -> Vec<Vec<f32>> {
-        for (a_c, b_c) in a.iter_mut().zip(b) {
-            for (x, y) in a_c.iter_mut().zip(b_c) {
-                if y > *x {
-                    *x = y;
-                }
-            }
-        }
-        a
+        (grid, row)
     };
     #[cfg(feature = "rayon")]
-    let max = {
+    {
         use rayon::prelude::*;
         (0..d)
             .into_par_iter()
-            .fold(empty, slice)
-            .reduce(empty, merge)
-    };
+            .fold(|| (empty(), Vec::new()), slice)
+            .map(|(grid, _)| grid)
+            .reduce(empty, |mut a, b| {
+                a.merge(&b);
+                a
+            })
+    }
     #[cfg(not(feature = "rayon"))]
-    let max = {
-        let _ = merge;
-        (0..d).fold(empty(), slice)
-    };
-    BrickMaxima { dims: grid, max }
+    {
+        (0..d).fold((empty(), Vec::new()), slice).0
+    }
 }
 
 /// What decides whether a part of the volume can be seen: the per-channel
