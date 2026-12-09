@@ -46,9 +46,10 @@
 //! [`Document::overlay`]: fast_tiff_viewer::Document::overlay
 
 use egui::{Color32, Pos2, RichText, Stroke, Vec2};
-use fast_tiff_lib::PointRoi;
+use fast_tiff_lib::{PointRoi, SampleType};
 use fast_tiff_viewer::point_counter::{CountedPoint, PointCounter};
 pub(super) use fast_tiff_viewer::point_counter::{Gesture, Session};
+use fast_tiff_viewer::save::ImageJOverlay;
 use fast_tiff_viewer::Document;
 
 use super::canvas_tool::{
@@ -306,16 +307,16 @@ pub(super) enum CounterAction {
 ///
 /// `frames` is the open stack's frame count; with one, "Show only current
 /// frame's tags" has no other frame to hide points on and is greyed.
-/// `imagej_reads_overlay` is whether ImageJ will read an overlay back from a
-/// save of the stack ([`overlay_readable_by_imagej`](fast_tiff_viewer::save::overlay_readable_by_imagej)),
-/// which the button's description has to tell the truth about. The copy is done here,
+/// `imagej` is what ImageJ will make of an overlay in a save of the stack
+/// ([`imagej_overlay`](fast_tiff_viewer::save::imagej_overlay)), which the
+/// button's description has to tell the truth about. The copy is done here,
 /// in the viewport the button was clicked in, whose clipboard output the
 /// dialog converts to the system's line endings.
 pub(super) fn counter_window(
     ctx: &egui::Context,
     tool: &mut Session,
     frames: usize,
-    imagej_reads_overlay: bool,
+    imagej: ImageJOverlay,
 ) -> CounterAction {
     let mut action = CounterAction::None;
     let mut open = true;
@@ -388,18 +389,9 @@ pub(super) fn counter_window(
             {
                 ui.ctx().copy_text(counter.table_text());
             }
-            let about = if imagej_reads_overlay {
-                "Attach the points to this image as an ImageJ overlay. The next save writes \
-                 them into the TIFF, uncompressed, and ImageJ shows them when it opens it."
-            } else {
-                "Attach the points to this image as an ImageJ overlay. The next save writes \
-                 them into the TIFF, but this stack is too big to save uncompressed (over \
-                 4 GiB), which is the only way ImageJ reads an overlay: use \
-                 \u{201c}Save ImageJ overlay\u{2026}\u{201d} for ImageJ."
-            };
             if ui
                 .button("Add into TIFF's overlay")
-                .on_hover_text(about)
+                .on_hover_text(add_button_about(imagej))
                 .clicked()
             {
                 action = CounterAction::AddToTiff;
@@ -413,6 +405,61 @@ pub(super) fn counter_window(
         return CounterAction::Close;
     }
     action
+}
+
+/// The "Add into TIFF's overlay" button's description: what the next save
+/// does with the points, and whether ImageJ will show them.
+fn add_button_about(imagej: ImageJOverlay) -> String {
+    const ATTACH: &str = "Attach the points to this image as an ImageJ overlay.";
+    match imagej {
+        ImageJOverlay::Shown => format!(
+            "{ATTACH} The next save writes them into the TIFF, uncompressed, and ImageJ \
+             shows them when it opens it."
+        ),
+        ImageJOverlay::TooBigForClassic => format!(
+            "{ATTACH} The next save writes them into the TIFF, but this stack is too big to \
+             save uncompressed (over 4 GiB), which is the only way ImageJ reads an overlay: \
+             use {SAVE_ROIS} for ImageJ."
+        ),
+        ImageJOverlay::SamplesNotOpened(sample) => format!(
+            "{ATTACH} The next save writes them into the TIFF, but ImageJ does not open {} \
+             images, so it will not show them: use {SAVE_ROIS} for ImageJ.",
+            samples_named(sample)
+        ),
+    }
+}
+
+/// The status line once `what` has been added to the overlay.
+fn added_message(what: &str, imagej: ImageJOverlay) -> String {
+    match imagej {
+        ImageJOverlay::Shown => format!(
+            "Added {what} to the overlay. Save the file to write it (saved uncompressed, so \
+             ImageJ can read it)."
+        ),
+        ImageJOverlay::TooBigForClassic => format!(
+            "Added {what} to the overlay. Saving writes it into the file, but this stack is \
+             too big to save uncompressed, so ImageJ will not show it: use {SAVE_ROIS} for \
+             ImageJ."
+        ),
+        ImageJOverlay::SamplesNotOpened(sample) => format!(
+            "Added {what} to the overlay. Saving writes it into the file, but ImageJ does not \
+             open {} images, so it will not show it: use {SAVE_ROIS} for ImageJ.",
+            samples_named(sample)
+        ),
+    }
+}
+
+/// The other export, quoted, for the messages that point to it.
+const SAVE_ROIS: &str = "\u{201c}Save ImageJ overlay\u{2026}\u{201d}";
+
+/// `sample` in words: "16-bit float", "64-bit unsigned integer".
+fn samples_named(sample: SampleType) -> String {
+    let kind = match sample {
+        SampleType::U8 | SampleType::U16 | SampleType::U32 | SampleType::U64 => "unsigned integer",
+        SampleType::I8 | SampleType::I16 | SampleType::I32 | SampleType::I64 => "signed integer",
+        SampleType::F16 | SampleType::F32 | SampleType::F64 => "float",
+    };
+    format!("{}-bit {kind}", sample.bits())
 }
 
 /// The table: a row per group — its colour, its name to edit, its count — and
@@ -550,13 +597,8 @@ impl super::ViewerApp {
             self.tools.point_counter = None;
             return;
         };
-        let imagej_reads_overlay = fast_tiff_viewer::save::overlay_readable_by_imagej(stack);
-        match counter_window(
-            ctx,
-            tool,
-            stack.display().dims().frames,
-            imagej_reads_overlay,
-        ) {
+        let imagej = fast_tiff_viewer::save::imagej_overlay(stack);
+        match counter_window(ctx, tool, stack.display().dims().frames, imagej) {
             CounterAction::None => {}
             CounterAction::Close => self.tools.point_counter = None,
             CounterAction::SaveRois => self.save_point_rois(),
@@ -668,20 +710,10 @@ impl super::ViewerApp {
             }
             return;
         }
-        let message = if fast_tiff_viewer::save::overlay_readable_by_imagej(&stack) {
-            format!(
-                "Added {} to the overlay. Save the file to write it (saved uncompressed, so \
-                 ImageJ can read it).",
-                summary(&rois)
-            )
-        } else {
-            format!(
-                "Added {} to the overlay. Saving writes it into the file, but this stack is \
-                 too big to save uncompressed, so ImageJ will not show it: use \
-                 \u{201c}Save ImageJ overlay\u{2026}\u{201d} for ImageJ.",
-                summary(&rois)
-            )
-        };
+        let message = added_message(
+            &summary(&rois),
+            fast_tiff_viewer::save::imagej_overlay(&stack),
+        );
         stack.set_overlay(rois);
         self.report_done(message);
     }

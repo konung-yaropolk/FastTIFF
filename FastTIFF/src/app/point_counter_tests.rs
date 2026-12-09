@@ -165,12 +165,47 @@ fn the_window_text_has_glyphs() {
     let ctx = egui::Context::default();
     let _ = ctx.run_ui(egui::RawInput::default(), |_| {});
     let id = egui::FontId::proportional(12.0);
-    for text in [HINT, super::super::ICON_COPY, "Save ImageJ overlay…"] {
+    for text in [
+        HINT,
+        super::super::ICON_COPY,
+        "Save ImageJ overlay…",
+        SAVE_ROIS,
+    ] {
         assert!(
             ctx.fonts_mut(|f| f.has_glyphs(&id, text)),
             "{text:?} has a character the font lacks"
         );
     }
+}
+
+/// The button and the status line say what ImageJ will make of the overlay,
+/// and why it will not show it when it will not: a stack too big to save
+/// uncompressed, or samples ImageJ does not open at all, which is not a size.
+#[test]
+fn the_overlay_texts_say_why_imagej_will_not_show_it() {
+    let shown = ImageJOverlay::Shown;
+    assert!(add_button_about(shown).contains("ImageJ shows them"));
+    assert!(added_message("2 points", shown).contains("ImageJ can read it"));
+
+    let big = ImageJOverlay::TooBigForClassic;
+    for text in [add_button_about(big), added_message("2 points", big)] {
+        assert!(text.contains("too big"), "{text}");
+        assert!(!text.contains("ImageJ shows") && !text.contains("can read"));
+    }
+
+    let half = ImageJOverlay::SamplesNotOpened(SampleType::F16);
+    for text in [add_button_about(half), added_message("2 points", half)] {
+        assert!(text.contains("does not open 16-bit float images"), "{text}");
+        assert!(
+            !text.contains("too big") && !text.contains("uncompressed"),
+            "{text}"
+        );
+        assert!(!text.contains("ImageJ shows") && !text.contains("can read"));
+    }
+    let wide = ImageJOverlay::SamplesNotOpened(SampleType::U64);
+    assert!(add_button_about(wide).contains("64-bit unsigned integer images"));
+    assert_eq!(samples_named(SampleType::I64), "64-bit signed integer");
+    assert_eq!(samples_named(SampleType::F64), "64-bit float");
 }
 
 /// The window draws, with its table and buttons, and asks for nothing when
@@ -185,7 +220,7 @@ fn the_window_draws_and_asks_for_nothing_by_itself() {
     for _ in 0..3 {
         let mut action = CounterAction::Close;
         let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
-            action = counter_window(ui.ctx(), &mut t, 10, true);
+            action = counter_window(ui.ctx(), &mut t, 10, ImageJOverlay::Shown);
         });
         assert_eq!(action, CounterAction::None);
     }
@@ -327,7 +362,12 @@ fn loaded_points_start_shown_on_every_frame() {
     let ctx = egui::Context::default();
     for _ in 0..3 {
         let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
-            counter_window(ui.ctx(), &mut t, stack.display().dims().frames, true);
+            counter_window(
+                ui.ctx(),
+                &mut t,
+                stack.display().dims().frames,
+                ImageJOverlay::Shown,
+            );
         });
     }
     assert!(!t.counter.per_frame, "the window leaves it as it is");

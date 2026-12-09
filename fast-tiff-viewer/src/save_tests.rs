@@ -952,7 +952,65 @@ fn the_overlay_is_readable_by_imagej_below_4_gib() {
     let mut w = TiffWriter::new(Cursor::new(Vec::new()), opts).unwrap();
     w.write_frame_u8(&[0; 16]).unwrap();
     let s = Document::from_bytes(w.finish().unwrap().into_inner(), "x.tif".into(), false).unwrap();
-    assert!(overlay_readable_by_imagej(&s));
+    assert_eq!(imagej_overlay(&s), ImageJOverlay::Shown);
+}
+
+/// Past 4 GiB uncompressed, ImageJ would get a BigTIFF, which it does not
+/// open: decided on the frames' own width.
+#[test]
+fn the_overlay_is_not_readable_by_imagej_past_4_gib() {
+    // 1,100 frames of 1024x1024 are about 1.1 GiB as u8 and 4.3 GiB as u32.
+    let pixels = 1 << 20;
+    for (sample, frames, verdict) in [
+        (SampleType::U8, 1100, ImageJOverlay::Shown),
+        (SampleType::U32, 1100, ImageJOverlay::TooBigForClassic),
+        (SampleType::I32, 4096, ImageJOverlay::TooBigForClassic),
+    ] {
+        let got = imagej_overlay_of(sample, frames, pixels * sample.bytes());
+        assert_eq!(got, verdict, "{sample:?} x {frames}");
+    }
+    // A header's size is the file's word, and a frame of it past `usize`
+    // saturates rather than wrapping small (or panicking in a debug build).
+    let mut huge = TiffStack::from_bytes(source(SampleType::U8, 1, 1, 1))
+        .unwrap()
+        .frames
+        .swap_remove(0);
+    (huge.width, huge.height, huge.samples_per_pixel) = (u32::MAX, u32::MAX, 3);
+    assert_eq!(frame_bytes(&huge, SampleType::F64), usize::MAX);
+}
+
+/// A stack ImageJ does not open at all — a half float, a double, a 64-bit
+/// integer (module docs) — does not show its overlay in ImageJ however small
+/// it is, and so is saved compressed with the overlay in it, where a stack
+/// ImageJ opens, `i32` and `u32` included, goes uncompressed.
+#[test]
+fn the_overlay_of_samples_imagej_does_not_open_is_saved_compressed() {
+    use fast_tiff_lib::Compression;
+    for sample in EVERY_TYPE {
+        let mut stack = open(edge_source(sample, Compression::None));
+        stack.overlay = two_rois();
+        let refused = matches!(
+            sample,
+            SampleType::F16 | SampleType::F64 | SampleType::I64 | SampleType::U64
+        );
+        let (verdict, written) = if refused {
+            (
+                ImageJOverlay::SamplesNotOpened(sample),
+                Compression::Deflate,
+            )
+        } else {
+            (ImageJOverlay::Shown, Compression::None)
+        };
+        assert_eq!(imagej_overlay(&stack), verdict, "{sample:?}");
+        let bytes = save_to_bytes(&SaveSource::of(&stack), &mut |_| true).unwrap();
+        let back = TiffStack::from_bytes(bytes).unwrap();
+        assert_eq!(back.frames[0].compression, written, "{sample:?}");
+        assert_eq!(
+            back.meta.overlay,
+            two_rois(),
+            "{sample:?}: the overlay is kept"
+        );
+    }
 }
 
 #[test]
@@ -1280,4 +1338,317 @@ fn a_save_of_a_frame_claiming_more_than_its_strips_hold_fails() {
     let err = save_to_bytes(&SaveSource::of(&stack), &mut |_| true)
         .expect_err("a frame that cannot be read cannot be saved");
     assert!(format!("{err:#}").contains("frame 0"), "{err:#}");
+}
+
+// ------------------------------------------------------- every sample type
+
+/// Every sample type a TIFF can hold, and so a save can write.
+const EVERY_TYPE: [SampleType; 11] = [
+    SampleType::U8,
+    SampleType::I8,
+    SampleType::U16,
+    SampleType::I16,
+    SampleType::F16,
+    SampleType::U32,
+    SampleType::I32,
+    SampleType::F32,
+    SampleType::U64,
+    SampleType::I64,
+    SampleType::F64,
+];
+
+/// The values a narrowing would change, as the little-endian bytes the file
+/// stores: an `i32` past 2^24, a `u64` past 2^53, the integers' extremes, a
+/// double that no `f32` holds, NaN payloads, signed zeros, infinities and
+/// subnormals. Sample `i` of plane `p` is value `i + p`, wrapping, so planes
+/// differ.
+fn edge_frame(sample: SampleType, p: usize) -> Vec<u8> {
+    fn le<T: Copy, const N: usize>(values: &[T], to: fn(T) -> [u8; N], p: usize) -> Vec<u8> {
+        (0..(W * H) as usize)
+            .flat_map(|i| to(values[(i + p) % values.len()]))
+            .collect()
+    }
+    match sample {
+        SampleType::U8 => le(&[0u8, 1, 127, 128, 255], u8::to_le_bytes, p),
+        SampleType::I8 => le(&[0i8, -1, i8::MIN, i8::MAX, 5], i8::to_le_bytes, p),
+        SampleType::U16 => le(&[0u16, 1, 0x8000, u16::MAX], u16::to_le_bytes, p),
+        SampleType::I16 => le(&[0i16, -5, i16::MIN, i16::MAX], i16::to_le_bytes, p),
+        // 1.0, 65504 (the largest half), -0.0, -inf, a NaN with a payload,
+        // the smallest subnormal, -5.0.
+        SampleType::F16 => le(
+            &[0x3c00u16, 0x7bff, 0x8000, 0xfc00, 0x7e01, 0x0001, 0xc500],
+            u16::to_le_bytes,
+            p,
+        ),
+        SampleType::U32 => le(&[16_777_217u32, u32::MAX, 0, 1], u32::to_le_bytes, p),
+        SampleType::I32 => le(
+            &[16_777_217i32, -5, i32::MIN, i32::MAX, -16_777_217],
+            i32::to_le_bytes,
+            p,
+        ),
+        SampleType::F32 => le(
+            &[
+                0.1f32,
+                -0.0,
+                f32::from_bits(0x7fc0_0001),
+                f32::MIN_POSITIVE / 2.0,
+            ],
+            f32::to_le_bytes,
+            p,
+        ),
+        SampleType::U64 => le(&[(1u64 << 53) + 1, u64::MAX, 0], u64::to_le_bytes, p),
+        SampleType::I64 => le(
+            &[-(1i64 << 53) - 1, i64::MIN, i64::MAX, -5],
+            i64::to_le_bytes,
+            p,
+        ),
+        SampleType::F64 => le(
+            &[
+                0.1f64,
+                1e300,
+                -0.0,
+                f64::from_bits(0x7ff8_0000_0000_0001),
+                f64::NEG_INFINITY,
+                f64::from_bits(1),
+                f64::MAX,
+            ],
+            f64::to_le_bytes,
+            p,
+        ),
+    }
+}
+
+/// A 2-channel, 3-frame stack of [`edge_frame`]s, compressed as asked.
+fn edge_source(sample: SampleType, compression: fast_tiff_lib::Compression) -> Vec<u8> {
+    let opts = WriterOptions::new(W, H, sample)
+        .compression(compression)
+        .predictor(compression != fast_tiff_lib::Compression::None)
+        .rows_per_strip(3)
+        .metadata(StackMetaWrite::new(2, 1));
+    let mut w = TiffWriter::new(Cursor::new(Vec::new()), opts).expect("writer");
+    for p in 0..6 {
+        w.write_frame_bytes(&edge_frame(sample, p)).expect("frame");
+    }
+    w.finish().expect("finish").into_inner()
+}
+
+/// Every sample type saves, and reopens holding exactly the values it was
+/// made of, in its own type: a 32-bit integer past 2^24, a 64-bit one past
+/// 2^53, a double and a half float, each with its NaN payloads and signed
+/// zeros, none narrowed, rescaled or refused. Compressed (Deflate, as every
+/// save is) and with an overlay (uncompressed, for ImageJ, where ImageJ opens
+/// the type), from a source stored uncompressed, LZW with a predictor, and
+/// Deflate with one. The source is checked against the values too, so a
+/// predictor the writer and the reader got wrong the same way would show.
+#[test]
+fn every_sample_type_saves_to_exactly_its_stored_bytes() {
+    use fast_tiff_lib::Compression;
+    for sample in EVERY_TYPE {
+        let made: Vec<Vec<u8>> = (0..6).map(|p| edge_frame(sample, p)).collect();
+        for stored in [Compression::None, Compression::Lzw, Compression::Deflate] {
+            for overlay in [false, true] {
+                let what = format!("{sample:?} from {stored:?}, overlay {overlay}");
+                let mut stack = open(edge_source(sample, stored));
+                assert_eq!(stored_frames(&stack.tiff), made, "{what}: the source");
+                if overlay {
+                    stack.overlay = two_rois();
+                }
+                let bytes = save_to_bytes(&SaveSource::of(&stack), &mut |_| true)
+                    .unwrap_or_else(|e| panic!("{what}: {e:#}"));
+                let back = TiffStack::from_bytes(bytes).expect("the saved file should open");
+                assert_eq!(back.frames.len(), 6, "{what}");
+                let written = if overlay && imagej_overlay(&stack) == ImageJOverlay::Shown {
+                    Compression::None
+                } else {
+                    Compression::Deflate
+                };
+                for (i, f) in back.frames.iter().enumerate() {
+                    assert_eq!(f.sample_type().unwrap(), sample, "{what}: frame {i}");
+                    assert_eq!(f.compression, written, "{what}: frame {i}");
+                }
+                assert_eq!(stored_frames(&back), made, "{what}");
+                assert_eq!(back.meta.channels, 2, "{what}");
+                if overlay {
+                    assert_eq!(back.meta.overlay, two_rois(), "{what}");
+                }
+            }
+        }
+    }
+}
+
+/// The values the narrowing reads lose, read back from a saved file as what
+/// they are: 16_777_217 and -5 in an `i32`, 2^32 - 1 in a `u32`, 2^53 + 1 in
+/// a `u64`, and a double's and a half float's bits.
+#[test]
+fn saved_wide_samples_read_back_exactly() {
+    use fast_tiff_lib::units::Native;
+    fn saved(sample: SampleType) -> TiffStack {
+        let stack = open(edge_source(sample, fast_tiff_lib::Compression::Lzw));
+        let path = temp(&format!("exact-{sample:?}"));
+        save_stack(&stack, &path).expect("save");
+        let back = reopen(&path);
+        let _ = std::fs::remove_file(&path);
+        back
+    }
+    let back = saved(SampleType::I32);
+    let got = plane0(&back, &back.frames[0], Native::<i32>::new());
+    assert_eq!(&got[..2], [16_777_217, -5]);
+    let back = saved(SampleType::U32);
+    let got = plane0(&back, &back.frames[0], Native::<u32>::new());
+    assert_eq!(&got[..2], [16_777_217, u32::MAX]);
+    let back = saved(SampleType::U64);
+    let got = plane0(&back, &back.frames[0], Native::<u64>::new());
+    assert_eq!(&got[..2], [(1 << 53) + 1, u64::MAX]);
+    let back = saved(SampleType::I64);
+    let got = plane0(&back, &back.frames[0], Native::<i64>::new());
+    assert_eq!(&got[..2], [-(1 << 53) - 1, i64::MIN]);
+    let back = saved(SampleType::F64);
+    let got = plane0(&back, &back.frames[0], Native::<f64>::new());
+    assert_eq!(got[0], 0.1);
+    assert_eq!(got[3].to_bits(), 0x7ff8_0000_0000_0001, "the NaN payload");
+    let back = saved(SampleType::F16);
+    let got = plane0(&back, &back.frames[0], File);
+    assert_eq!(&got[..2], [1.0, 65504.0]);
+    assert_eq!(got[2].to_bits(), (-0.0f32).to_bits());
+}
+
+/// Every fixture the library is tested on, of whatever type, byte order,
+/// codec, predictor, tiling and planar layout, saves to exactly its stored
+/// samples, in its own type and layout.
+#[test]
+fn every_fixture_saves_to_exactly_its_stored_bytes() {
+    let dir =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../fast-tiff-lib/tests/fixtures");
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        // The fixtures live in fast-tiff-lib and are not published.
+        return;
+    };
+    let mut seen = std::collections::BTreeSet::new();
+    for path in entries.filter_map(|e| e.ok().map(|e| e.path())) {
+        if path.extension().is_none_or(|x| x != "tif") {
+            continue;
+        }
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        let stack = open(std::fs::read(&path).unwrap());
+        let bytes = save_to_bytes(&SaveSource::of(&stack), &mut |_| true)
+            .unwrap_or_else(|e| panic!("{name}: {e:#}"));
+        let back = TiffStack::from_bytes(bytes).expect("the saved file should open");
+        assert_eq!(stored_frames(&back), stored_frames(&stack.tiff), "{name}");
+        for (a, b) in stack.tiff.frames.iter().zip(&back.frames) {
+            assert_eq!(b.sample_type().unwrap(), a.sample_type().unwrap(), "{name}");
+            assert_eq!(b.samples_per_pixel, a.samples_per_pixel, "{name}");
+            assert_eq!(b.is_planar(), a.is_planar(), "{name}");
+        }
+        seen.insert(format!("{:?}", stack.tiff.frames[0].sample_type().unwrap()));
+    }
+    for sample in ["F16", "U32", "I32", "F64"] {
+        assert!(
+            seen.contains(sample),
+            "no {sample} fixture was saved: {seen:?}"
+        );
+    }
+}
+
+/// A half-float stack whose description is an OME document saves as any
+/// other: with ImageJ metadata, the OME document carried after it as text
+/// (see `carried_description`). OME-XML has no half float, so the writer
+/// would refuse OME metadata for one; a save never asks it for any.
+#[test]
+fn a_half_float_stack_from_an_ome_file_saves_with_imagej_metadata() {
+    use fast_tiff_lib::metadata::MetadataFormat;
+    // An OME document for 2 channels x 3 frames, as this crate writes one.
+    let ome = {
+        let opts = WriterOptions::new(W, H, SampleType::U16)
+            .metadata(StackMetaWrite::new(2, 1))
+            .metadata_format(MetadataFormat::Ome);
+        let mut w = TiffWriter::new(Cursor::new(Vec::new()), opts).unwrap();
+        for _ in 0..6 {
+            w.write_frame_u16(&[0; (W * H) as usize]).unwrap();
+        }
+        let tiff = TiffStack::from_bytes(w.finish().unwrap().into_inner()).unwrap();
+        tiff.description.clone().expect("an OME description")
+    };
+    assert!(ome.contains("<OME"), "{ome}");
+    let opts = WriterOptions::new(W, H, SampleType::F16).description(ome);
+    let mut w = TiffWriter::new(Cursor::new(Vec::new()), opts).unwrap();
+    for p in 0..6 {
+        w.write_frame_bytes(&edge_frame(SampleType::F16, p))
+            .unwrap();
+    }
+    let stack = open(w.finish().unwrap().into_inner());
+    assert_eq!(stack.tiff.meta.source_format, MetadataFormat::Ome);
+
+    let bytes = save_to_bytes(&SaveSource::of(&stack), &mut |_| true).expect("save");
+    let back = TiffStack::from_bytes(bytes).expect("the saved file should open");
+    let desc = back.description.as_deref().unwrap_or_default();
+    assert!(
+        desc.starts_with("ImageJ=") && desc.contains("<OME"),
+        "{desc}"
+    );
+    assert_eq!(back.frames[0].sample_type().unwrap(), SampleType::F16);
+    assert_eq!(stored_frames(&back), stored_frames(&stack.tiff));
+}
+
+/// What still cannot be saved is said so: an 8-bit float, which has no one
+/// meaning, and a stack whose frames are of different types.
+#[test]
+fn samples_with_no_one_type_are_refused_with_a_reason() {
+    // Faked on a `TiffStack` of the test's own, as in `with_odd_frame`.
+    let retyped = |bytes: Vec<u8>, frames: std::ops::Range<usize>| {
+        let mut stack = open(bytes.clone());
+        let mut tiff = TiffStack::from_bytes(bytes).expect("parse");
+        for f in &mut tiff.frames[frames] {
+            f.sample_format = if f.bits_per_sample == 8 {
+                fast_tiff_lib::SampleFormat::Float
+            } else {
+                fast_tiff_lib::SampleFormat::SignedInt
+            };
+        }
+        stack.tiff = std::sync::Arc::new(tiff);
+        stack
+    };
+    let stack = retyped(source(SampleType::U8, 1, 1, 2), 0..2);
+    let err = save_to_bytes(&SaveSource::of(&stack), &mut |_| true).expect_err("8-bit float");
+    assert!(
+        format!("{err:#}").contains("8-bit floating point"),
+        "{err:#}"
+    );
+
+    let stack = retyped(source(SampleType::U16, 1, 1, 2), 1..2);
+    let err = save_to_bytes(&SaveSource::of(&stack), &mut |_| true).expect_err("mixed types");
+    let message = format!("{err:#}");
+    assert!(
+        message.contains("frame 1 is I16 where the first is U16")
+            && message.contains("mixed sample types"),
+        "the refusal should say which frame and why: {message}"
+    );
+}
+
+/// A multi-sample stack whose frames are laid out differently — the first
+/// interleaved, a later one planar, which the reader indexes without
+/// complaint — is refused. The writer lays every frame out as the first, and
+/// the planar frame's bytes, the same length, would be written into an
+/// interleaved IFD with every pixel's samples scrambled.
+#[test]
+fn a_stack_of_mixed_sample_layouts_is_refused() {
+    let opts = WriterOptions::new(W, H, SampleType::U8).samples_per_pixel(3);
+    let mut w = TiffWriter::new(Cursor::new(Vec::new()), opts).expect("writer");
+    for f in 0..2u32 {
+        let px: Vec<u8> = (0..3 * W * H).map(|i| (f * 90 + i) as u8).collect();
+        w.write_frame_u8(&px).expect("frame");
+    }
+    let bytes = w.finish().expect("finish").into_inner();
+    // Faked on a `TiffStack` of the test's own, as in `with_odd_frame`.
+    let mut stack = open(bytes.clone());
+    let mut tiff = TiffStack::from_bytes(bytes).expect("parse");
+    assert!(!tiff.frames[0].is_planar());
+    tiff.frames[1].planar_config = 2;
+    stack.tiff = std::sync::Arc::new(tiff);
+    let err = save_to_bytes(&SaveSource::of(&stack), &mut |_| true).expect_err("mixed layouts");
+    let message = format!("{err:#}");
+    assert!(
+        message.contains("frame 1 is planar where the first is interleaved")
+            && message.contains("mixed sample layouts"),
+        "the refusal should say which frame and why: {message}"
+    );
 }

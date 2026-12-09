@@ -21,6 +21,50 @@
 //! writer straight from the file, with no copy between (see
 //! `write_frames`).
 //!
+//! # Every sample type, whoever else reads it
+//!
+//! That type is any [`FrameInfo::sample_type`] names: 8-, 16-, 32- and 64-bit
+//! unsigned and signed integers, and 16-, 32- and 64-bit floats. A 32-bit
+//! count past 2^24, a 64-bit one past 2^53 and a double are written as
+//! themselves, where an `f32` read of them would have rounded. 4-bit palette
+//! indices go out one to a byte, as `U8`, since that is how every read gives
+//! them. The values survive. The packing does not, and neither does a
+//! SampleFormat of signed or float, which a 4-bit index has no use for. What
+//! has no type is refused: an 8-bit float, which has no one meaning, and any
+//! other depth (1, 12, 24 bits). So is a stack whose frames are of different
+//! types, or interleaved in some and planar in others.
+//!
+//! Not every reader takes every type back. Measured on stacks this module
+//! saved, with Fiji's ImageJ 1.54p and the Bio-Formats it bundles, called
+//! directly (2026-12-08):
+//!
+//! ```text
+//!              ImageJ's own reader              Bio-Formats
+//!   i32        32-bit float image, values       the same
+//!              past 2^24 rounded
+//!   u32        read as signed: 2^32-1 is -1     the same
+//!   f16        refused: "ImageJ cannot open     32-bit float, every value
+//!              16-bit float TIFFs"              exact
+//!   f64        refused: "Unsupported            narrowed to 32-bit float:
+//!              BitsPerSample: 64"               1e300 is inf, subnormals 0
+//!   i64, u64   refused, as f64                  refused: "64-bit int data
+//!                                               not supported"
+//! ```
+//!
+//! tifffile reads every one of them back exactly, as does this viewer. The
+//! file holds what was open; converting it for one reader would make it
+//! something else, so nothing here works around them. The refusals change
+//! one thing only: a stack ImageJ does not open is not saved uncompressed for
+//! an overlay ImageJ would never show (below, and [`imagej_overlay`]).
+//!
+//! The display range a half-float stack is saved with (`min=`/`max=`) is in
+//! the units its window is in, which until the viewer shows a half-float
+//! channel as float (step B7 of the analysis design) are its stored bits
+//! under Identity: tifffile reads `min=1 max=64512` from a stack running from
+//! 1.0 to -inf. Once B7 puts that window in float units the save writes float
+//! units with no change here, and a file saved before then reopens with a
+//! window of two bit patterns read as floats.
+//!
 //! # Compressed: Deflate, level 1, no predictor
 //!
 //! Lossless, and read by everything that reads TIFF — ImageJ and Fiji,
@@ -63,6 +107,12 @@
 //! read back, and ImageJ — when the compressed file is small enough for it to
 //! open — shows the image without it.
 //!
+//! And unless ImageJ does not open the samples at all: a half float, a double
+//! or a 64-bit integer (the table above). Uncompressed would only make that
+//! file bigger, so it too is compressed, with the overlay in it for this
+//! viewer. Bio-Formats opens the half floats and doubles, but in the probe it
+//! did not show the overlay of an uncompressed stack either.
+//!
 //! # Two destinations, one encoder
 //!
 //! [`save_source`] writes a file; [`save_to_bytes`] fills a `Vec<u8>`. They are
@@ -83,8 +133,8 @@ use crate::document::Document;
 use anyhow::{bail, Context, Result};
 use fast_tiff_lib::metadata::{self, MetadataFormat};
 use fast_tiff_lib::{
-    ByteOrder, Compression, DecodeScratch, FrameInfo, Pixels, SampleFormat, SampleType,
-    StackMetaWrite, TiffStack, TiffWriter, WriterOptions,
+    ByteOrder, Compression, DecodeScratch, FrameInfo, Pixels, SampleType, StackMetaWrite,
+    TiffStack, TiffWriter, WriterOptions,
 };
 
 /// How files are compressed. See the module docs for why these.
@@ -98,57 +148,6 @@ const COMPRESSION_LEVEL: i32 = 1;
 const BATCH_BYTES: usize = 64 << 20;
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::Path;
-
-/// How a frame's samples travel from the file to the file.
-///
-/// The frames are copied as the file's own bytes, so this only names the type
-/// they are written as — and refuses the ones the writer cannot reproduce
-/// without changing the samples.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Samples {
-    U8,
-    I8,
-    U16,
-    I16,
-    F32,
-}
-
-impl Samples {
-    fn of(frame: &FrameInfo) -> Result<Samples> {
-        Ok(match (frame.bits_per_sample, frame.sample_format) {
-            (8, SampleFormat::UnsignedInt) => Samples::U8,
-            (8, SampleFormat::SignedInt) => Samples::I8,
-            // 4-bit palette indices are read one per byte, so that is how they
-            // are written: the values survive, the packing does not.
-            (4, SampleFormat::UnsignedInt) => Samples::U8,
-            (16, SampleFormat::UnsignedInt) => Samples::U16,
-            (16, SampleFormat::SignedInt) => Samples::I16,
-            (32, SampleFormat::Float) => Samples::F32,
-            (bits, format) => bail!(
-                "this stack is {bits}-bit {format:?}, which this writer cannot reproduce \
-                 without changing the samples"
-            ),
-        })
-    }
-
-    fn sample_type(self) -> SampleType {
-        match self {
-            Samples::U8 => SampleType::U8,
-            Samples::I8 => SampleType::I8,
-            Samples::U16 => SampleType::U16,
-            Samples::I16 => SampleType::I16,
-            Samples::F32 => SampleType::F32,
-        }
-    }
-
-    fn bytes(self) -> usize {
-        match self {
-            Samples::U8 | Samples::I8 => 1,
-            Samples::U16 | Samples::I16 => 2,
-            Samples::F32 => 4,
-        }
-    }
-}
 
 /// Everything a save reads, owned.
 ///
@@ -426,7 +425,12 @@ pub(crate) fn write_all<W: std::io::Write + std::io::Seek>(
         .frames
         .first()
         .context("this stack has no frames to save")?;
-    let samples = Samples::of(first)?;
+    // The frames' own type, whatever it is: they are copied as the file's
+    // bytes, so the writer writes them as they were, a 64-bit integer or a
+    // half float as surely as a byte.
+    let sample = first
+        .sample_type()
+        .context("these samples cannot be saved")?;
     let spp = first.samples_per_pixel.max(1);
 
     // One TIFF, one shape. The reader will happily index a file whose frames
@@ -445,16 +449,35 @@ pub(crate) fn write_all<W: std::io::Write + std::io::Seek>(
                 first.height
             );
         }
-        if Samples::of(f)? != samples {
-            bail!("frame {i} does not have the same sample type as the first");
+        let theirs = f
+            .sample_type()
+            .with_context(|| format!("frame {i}'s samples cannot be saved"))?;
+        if theirs != sample {
+            bail!(
+                "frame {i} is {theirs:?} where the first is {sample:?}; a stack of mixed \
+                 sample types cannot be saved as one TIFF"
+            );
+        }
+        // The writer lays every frame out as the first is laid out, and a
+        // planar frame's bytes, the same length as an interleaved one's,
+        // would go into an interleaved IFD with their samples scrambled.
+        // The reader's own uniformity check does not look at this.
+        if f.is_planar() != first.is_planar() {
+            let layout = |planar: bool| if planar { "planar" } else { "interleaved" };
+            bail!(
+                "frame {i} is {} where the first is {}; a stack of mixed sample layouts \
+                 cannot be saved as one TIFF",
+                layout(f.is_planar()),
+                layout(first.is_planar())
+            );
         }
     }
 
-    let bytes_per_frame = frame_bytes(first, samples);
+    let bytes_per_frame = frame_bytes(first, sample);
 
     // The frames are copied as the file lays them out, so a planar source is
     // written planar.
-    let options = WriterOptions::new(first.width, first.height, samples.sample_type())
+    let options = WriterOptions::new(first.width, first.height, sample)
         .samples_per_pixel(spp)
         .planar(spp > 1 && first.is_planar())
         .metadata(metadata_of(stack));
@@ -465,11 +488,13 @@ pub(crate) fn write_all<W: std::io::Write + std::io::Seek>(
     // starts at `16 + i * frame_bytes`, which is the contiguous layout ImageJ
     // reads `images=N` frames from.
     //
-    // Not when that is past what a classic TIFF holds (module docs).
+    // Not when that is past what a classic TIFF holds, nor for samples ImageJ
+    // does not open at all (module docs).
     let uncompressed = (!stack.overlay.is_empty()
         || !stack.overlay_records.is_empty()
         || stack.tiff.meta.selection_roi.is_some())
-        && fits_classic_uncompressed(stack.tiff.frames.len(), bytes_per_frame);
+        && imagej_overlay_of(sample, stack.tiff.frames.len(), bytes_per_frame)
+            == ImageJOverlay::Shown;
     let options = if !uncompressed {
         options
             .compression(COMPRESSION)
@@ -749,25 +774,68 @@ fn place_record(
     data.into()
 }
 
-/// Whether ImageJ will read the overlay back from a save of `stack`: whether
-/// the save is uncompressed, which it is only while that fits a classic TIFF
-/// (see the module docs). Past that the overlay is still in the file, for this
-/// viewer, but ImageJ shows the image without it.
-pub fn overlay_readable_by_imagej(stack: &Document) -> bool {
-    let Some(first) = stack.tiff.frames.first() else {
-        return true;
-    };
-    let Ok(samples) = Samples::of(first) else {
-        // Not a stack this writer saves at all.
-        return true;
-    };
-    fits_classic_uncompressed(stack.tiff.frames.len(), frame_bytes(first, samples))
+/// What ImageJ makes of the overlay a save writes (see the module docs). In
+/// every case the overlay is in the file, for this viewer to read back.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImageJOverlay {
+    /// The save is uncompressed, and ImageJ shows the overlay when it opens
+    /// the file.
+    Shown,
+    /// Uncompressed would be past what a classic TIFF holds (4 GiB), so the
+    /// save is compressed, and ImageJ shows the image without the overlay.
+    TooBigForClassic,
+    /// ImageJ does not open samples of this type at all: a half float, a
+    /// double or a 64-bit integer. The save is compressed.
+    SamplesNotOpened(SampleType),
 }
 
-/// One frame's uncompressed size as the writer writes it.
-fn frame_bytes(first: &FrameInfo, samples: Samples) -> usize {
-    (first.width as usize * first.height as usize * first.samples_per_pixel.max(1) as usize)
-        .saturating_mul(samples.bytes())
+/// What ImageJ will make of the overlay of a save of `stack`: whether it
+/// shows it, and if not, why not.
+pub fn imagej_overlay(stack: &Document) -> ImageJOverlay {
+    let Some(first) = stack.tiff.frames.first() else {
+        return ImageJOverlay::Shown;
+    };
+    let Ok(sample) = first.sample_type() else {
+        // Not a stack this writer saves at all; the save says why.
+        return ImageJOverlay::Shown;
+    };
+    imagej_overlay_of(sample, stack.tiff.frames.len(), frame_bytes(first, sample))
+}
+
+/// [`imagej_overlay`] for `frames` frames of `sample`, `bytes_per_frame`
+/// each uncompressed: the one decision [`write_all`] goes uncompressed by.
+fn imagej_overlay_of(sample: SampleType, frames: usize, bytes_per_frame: usize) -> ImageJOverlay {
+    match sample {
+        // Measured with ImageJ 1.54p (module docs): "ImageJ cannot open
+        // 16-bit float TIFFs", and "Unsupported BitsPerSample: 64".
+        SampleType::F16 | SampleType::F64 | SampleType::I64 | SampleType::U64 => {
+            ImageJOverlay::SamplesNotOpened(sample)
+        }
+        SampleType::U8
+        | SampleType::I8
+        | SampleType::U16
+        | SampleType::I16
+        | SampleType::U32
+        | SampleType::I32
+        | SampleType::F32 => {
+            if fits_classic_uncompressed(frames, bytes_per_frame) {
+                ImageJOverlay::Shown
+            } else {
+                ImageJOverlay::TooBigForClassic
+            }
+        }
+    }
+}
+
+/// One frame's uncompressed size as the writer writes it: 4-bit indices one
+/// to a byte, as [`FrameInfo::sample_type`] calls them `U8`. Saturating,
+/// since every factor comes from the file and a 32-bit `usize` (wasm32)
+/// would wrap on a header claiming, say, 65536x65536.
+fn frame_bytes(first: &FrameInfo, sample: SampleType) -> usize {
+    (first.width as usize)
+        .saturating_mul(first.height as usize)
+        .saturating_mul(first.samples_per_pixel.max(1) as usize)
+        .saturating_mul(sample.bytes())
         .max(1)
 }
 
@@ -808,7 +876,8 @@ fn metadata_of(stack: &SaveSource) -> StackMetaWrite {
     // file open on auto-contrast, which is a visible change to something the
     // user did not touch. In ImageJ's units for the samples, which are the
     // file's own except for signed 16-bit (see `SampleUnits::to_imagej`), and
-    // the same definition opening a file reads the range back with.
+    // the same definition opening a file reads the range back with. A half
+    // float's window is in its stored bits until B7 (module docs).
     if let Some(first) = stack.display.settings().first() {
         let (lo, hi) = first.units.to_imagej(first.window);
         out = out.range(lo, hi);
