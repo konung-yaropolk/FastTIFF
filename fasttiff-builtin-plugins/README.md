@@ -5,7 +5,7 @@
 The plugins [FastTIFF](https://github.com/konung-yaropolk/FastTIFF) compiles
 in: Crop, Invert, Z Project, Plot third axis, the three Slice tools, 3D
 animation, Generate PSF and Deconvolve, suite2p and TurboReg stabilization, the
-PNG and JPEG importers and exporters, and the Olympus OIR, HDF5, NIfTI and DICOM importers.
+PNG, JPEG and GIF importers and exporters, and the Olympus OIR, HDF5, NIfTI and DICOM importers.
 
 ```text
   fasttiff-plugin-abi / -api / fasttiff-plugin   the plugin SDK
@@ -57,16 +57,20 @@ fasttiff_builtin_plugins::share_gpu_device(&device, &queue, &adapter_info);
 | `builtin-plugins` | on | Every plugin that ships. |
 | `plugin-image-tools` | via `builtin-plugins` | Invert, Crop, Slice Keeper, Slice Remover, Slice Order Invert, Split channels and Split Stack. |
 | `plugin-roi-overlay` | via `builtin-plugins` | ImageJ ROI files, zipped ROI Manager sets and embedded TIFF overlays. |
-| `plugin-<name>` | via `builtin-plugins` | One plugin, with whatever it alone depends on: `plugin-zproject`, `plugin-plot-axis`, `plugin-animation-3d`, `plugin-suite2p-stabilize`, `plugin-turboreg-stabilize`, `plugin-deconvolve`, `plugin-png`, `plugin-jpeg`, `plugin-oir`, `plugin-hdf5`, `plugin-nifti`, `plugin-dicom`. A plugin left out has no module, no menu entry and no dependency of its own in the build. |
+| `plugin-<name>` | via `builtin-plugins` | One plugin, with whatever it alone depends on: `plugin-zproject`, `plugin-plot-axis`, `plugin-animation-3d`, `plugin-suite2p-stabilize`, `plugin-turboreg-stabilize`, `plugin-deconvolve`, `plugin-png`, `plugin-jpeg`, `plugin-gif`, `plugin-oir`, `plugin-hdf5`, `plugin-nifti`, `plugin-dicom`. A plugin left out has no module, no menu entry and no dependency of its own in the build. |
 | `gpu-registration` | off | The registrations' GPU paths, and `share_gpu_device`. Pulls in wgpu. |
 | `threads` | on | Deconvolution across threads; off for a single-threaded host such as `wasm32-unknown-unknown`. |
 | `mmap` | on | The OIR importer memory-maps the files it reads; off, it reads them through a bounded buffer. |
 
 The OIR, HDF5, NIfTI and DICOM importers are compiled for the desktop only, whatever
-the features say: an importer is handed a path, and a browser has none. The PNG
-and JPEG plugins compile for every target. Their file dialogs run on desktop.
+the features say: an importer is handed a path, and a browser has none. The PNG,
+JPEG and GIF plugins compile for every target. Their file dialogs run on desktop.
 JPEG opens grayscale or RGB images and exports the displayed frame as 8-bit RGB
-at quality 90.
+at quality 90. GIF imports every composited frame on a black background. FastTIFF uses
+a single frame interval, so GIFs with variable delays play at their average rate.
+GIF export writes one frame for a still or a looping sequence for a stack, using
+the displayed channels, contrast and colors. For stacks with both Z and time axes,
+the sequence uses the first Z slice at each timepoint.
 
 **Analysis → ROI and Overlay** groups **Import from file…**, **Show embedded**
 and **Point counter**. Drop a `.roi` or an ROI Manager `.zip` on an open image

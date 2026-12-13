@@ -11,7 +11,7 @@
 # so the `panic = "abort"` this crate once set for itself changed nothing.
 [package]
 name = "fasttiff-web-egui"
-version = "1.28.7"
+version = "1.28.8"
 edition = "2021"
 description = "FastTIFF's egui interface, compiled to WebAssembly and drawn on a browser canvas."
 license = "GPL-3.0-only"
@@ -43,6 +43,7 @@ plugin-suite2p-stabilize = ["fasttiff/plugin-suite2p-stabilize"]
 plugin-turboreg-stabilize = ["fasttiff/plugin-turboreg-stabilize"]
 plugin-deconvolve = ["fasttiff/plugin-deconvolve"]
 plugin-jpeg = ["fasttiff/plugin-jpeg"]
+plugin-gif = ["fasttiff/plugin-gif"]
 plugin-png = ["fasttiff/plugin-png"]
 # `plugin-oir`, `plugin-nifti` and `plugin-dicom` are deliberately absent. All
 # three are importers, and the importer lane is desktop-only: an `ImportRequest`

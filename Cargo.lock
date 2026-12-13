@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "FastTIFF"
-version = "1.28.7"
+version = "1.28.8"
 dependencies = [
  "anyhow",
  "eframe",
@@ -417,6 +417,12 @@ checksum = "2ec7c5eb7a16992b1904d76c517d170ab353b0e0b3d5a0c81a8a0cd1037893cf"
 dependencies = [
  "bytemuck",
 ]
+
+[[package]]
+name = "color_quant"
+version = "1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3d7b894f5411737b7867f4827955924d7c254fc9f4d91a6aad6b097804b1018b"
 
 [[package]]
 name = "colorchoice"
@@ -902,7 +908,7 @@ dependencies = [
 
 [[package]]
 name = "fast-tiff-viewer"
-version = "0.28.5"
+version = "0.28.8"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -919,8 +925,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "fastrand"
+version = "2.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
+
+[[package]]
 name = "fasttiff-builtin-plugins"
-version = "0.28.7"
+version = "0.28.8"
 dependencies = [
  "anyhow",
  "fast-tiff-lib",
@@ -928,6 +940,7 @@ dependencies = [
  "fasttiff-plugin",
  "fasttiff-plugin-api",
  "flate2",
+ "gif",
  "hdf5-reader",
  "image",
  "image-registration-support",
@@ -938,6 +951,7 @@ dependencies = [
  "rayon",
  "rustfft",
  "suite2p-registration",
+ "tempfile",
  "turboreg-registration",
  "wgpu",
  "zip",
@@ -946,7 +960,7 @@ dependencies = [
 
 [[package]]
 name = "fasttiff-plugin"
-version = "0.28.2"
+version = "0.28.8"
 dependencies = [
  "fasttiff-plugin-abi",
  "fasttiff-plugin-api",
@@ -954,11 +968,11 @@ dependencies = [
 
 [[package]]
 name = "fasttiff-plugin-abi"
-version = "0.28.2"
+version = "0.28.8"
 
 [[package]]
 name = "fasttiff-plugin-api"
-version = "0.28.2"
+version = "0.28.8"
 
 [[package]]
 name = "fasttiff-plugin-derivatives"
@@ -971,7 +985,7 @@ dependencies = [
 
 [[package]]
 name = "fasttiff-web-egui"
-version = "1.28.7"
+version = "1.28.8"
 dependencies = [
  "FastTIFF",
  "console_error_panic_hook",
@@ -1132,6 +1146,16 @@ dependencies = [
  "libc",
  "r-efi",
  "wasip2",
+]
+
+[[package]]
+name = "gif"
+version = "0.14.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ee8cfcc411d9adbbaba82fb72661cc1bcca13e8bba98b364e62b2dba8f960159"
+dependencies = [
+ "color_quant",
+ "weezl 0.1.12",
 ]
 
 [[package]]
@@ -1475,6 +1499,8 @@ checksum = "85ab80394333c02fe689eaf900ab500fbd0c2213da414687ebf995a65d5a6104"
 dependencies = [
  "bytemuck",
  "byteorder-lite",
+ "color_quant",
+ "gif",
  "moxcms",
  "num-traits",
  "png",
@@ -3060,6 +3086,19 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.118",
+]
+
+[[package]]
+name = "tempfile"
+version = "3.27.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
+dependencies = [
+ "fastrand",
+ "getrandom",
+ "once_cell",
+ "rustix 1.1.4",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

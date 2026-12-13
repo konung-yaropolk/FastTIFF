@@ -16,32 +16,39 @@
 
 use fasttiff_plugin_api::{HostContext, ImageInfo, PixelType, Plane, PluginError};
 
+#[cfg(any(feature = "plugin-jpeg", feature = "plugin-png"))]
 pub(crate) fn displayed_rgb(
     host: &mut dyn HostContext,
     info: ImageInfo,
     format: &str,
+) -> Result<Vec<u8>, PluginError> {
+    let t = host.view().frame_index.min(info.frames.saturating_sub(1));
+    // 2D shows the first slice of a stack that has both axes — the frame
+    // slider walks time — so that is the slice this writes. Saying which
+    // beats guessing at a "current" slice the view does not have.
+    if info.frames > 1 || info.slices > 1 {
+        host.log(&format!(
+            "{format} holds one image: writing c*, z0, t{t} of a {}x{} stack",
+            info.slices, info.frames
+        ));
+    }
+
+    render_frame_rgb(host, info, t, 0.0..1.0)
+}
+
+/// Render the first Z slice of a timepoint, reporting within the export's progress range.
+pub(crate) fn render_frame_rgb(
+    host: &mut dyn HostContext,
+    info: ImageInfo,
+    t: usize,
+    progress: std::ops::Range<f32>,
 ) -> Result<Vec<u8>, PluginError> {
     let (w, h) = (info.width as usize, info.height as usize);
     if w == 0 || h == 0 {
         return Err(PluginError::unsupported("this stack has no pixels"));
     }
     let view = host.view().clone();
-    let t = view.frame_index.min(info.frames.saturating_sub(1));
-    // 2D shows the first slice of a stack that has both axes — the frame
-    // slider walks time — so that is the slice this writes. Saying which
-    // beats guessing at a "current" slice the view does not have.
-    let z = 0;
-    // Already applied by the decoder for float samples; still to be applied
-    // here for integer ones. See the module docs.
     let windowed_on_read = info.pixel_type == PixelType::F32;
-
-    if info.frames > 1 || info.slices > 1 {
-        host.log(&format!(
-            "{format} holds one image: writing c*, z{z}, t{t} of a {}x{} stack",
-            info.slices, info.frames
-        ));
-    }
-
     let len = w
         .checked_mul(h)
         .and_then(|n| n.checked_mul(3))
@@ -58,7 +65,9 @@ pub(crate) fn displayed_rgb(
         if !channel.enabled {
             continue;
         }
-        if !host.progress(c as f32 / shown.max(1) as f32) {
+        if !host
+            .progress(progress.start + (progress.end - progress.start) * c as f32 / shown as f32)
+        {
             return Err(PluginError::unsupported("cancelled"));
         }
         let lut = view.luts.get(c).copied().unwrap_or_else(grayscale_ramp);
@@ -70,11 +79,11 @@ pub(crate) fn displayed_rgb(
         };
         // Where each pixel sits in the window, 0..=1.
         if windowed_on_read {
-            host.read_plane_u16(Plane::new(c, z, t), &mut windowed)?;
+            host.read_plane_u16(Plane::new(c, 0, t), &mut windowed)?;
             let scale = f32::from(u16::MAX);
             add_channel(&mut rgb, &lut, windowed.iter().map(|&v| v as f32 / scale));
         } else {
-            host.read_plane_f32(Plane::new(c, z, t), &mut plane)?;
+            host.read_plane_f32(Plane::new(c, 0, t), &mut plane)?;
             let fractions = plane.iter().map(|&v| ((v - lo) / span).clamp(0.0, 1.0));
             add_channel(&mut rgb, &lut, fractions);
         }

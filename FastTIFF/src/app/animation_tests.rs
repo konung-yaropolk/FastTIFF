@@ -160,7 +160,10 @@ fn recording(n: usize) -> Recorder {
         a,
         &cam,
         7,
-        Some((Destination::Download("t.tif".into()), sink)),
+        Some((
+            MovieTarget::Save(Destination::Download("t.tif".into())),
+            sink,
+        )),
     );
     (r, poses, rx)
 }
@@ -373,7 +376,7 @@ fn a_recording_to_a_file_finishes_or_leaves_nothing() {
     let mut sink = FrameSink::to_file(path.clone(), 25.0);
     sink.push(vec![9u8; 2 * 2 * 3], (2, 2)).unwrap();
     sink.push(vec![7u8; 2 * 2 * 3], (2, 2)).unwrap();
-    let mut saving = sink.finish(Destination::File(path.clone()));
+    let mut saving = sink.finish(MovieTarget::Save(Destination::File(path.clone())));
     let result = loop {
         if let Some(r) = saving.poll() {
             break r;
@@ -393,6 +396,32 @@ fn a_recording_to_a_file_finishes_or_leaves_nothing() {
     sink.abandon();
     assert!(!abandoned.exists(), "a half movie was left behind");
     let _ = std::fs::remove_dir_all(dir);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn the_new_window_receives_a_complete_movie_and_owns_its_backing_file() {
+    let (target, mut sink) = MovieTarget::new_window("source", None, 30.0).unwrap();
+    sink.push(vec![1, 2, 3], (1, 1)).unwrap();
+    sink.push(vec![4, 5, 6], (1, 1)).unwrap();
+    let mut saving = sink.finish(target);
+    loop {
+        if let Some(result) = saving.poll() {
+            assert_eq!(result, Ok(2));
+            break;
+        }
+        std::thread::yield_now();
+    }
+    let MovieTarget::NewWindow { name, scratch } = saving.dest else {
+        panic!("expected a window")
+    };
+    assert_eq!(name, "source-animation");
+    let path = scratch.path().to_owned();
+    let movie = fast_tiff_lib::TiffStack::from_bytes(std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(movie.frames.len(), 2);
+    assert_eq!(movie.meta.fps, Some(30.0));
+    drop(scratch);
+    assert!(!path.exists());
 }
 
 /// A 4D stack whose movie plays on rebuilds its volume at every timepoint. A

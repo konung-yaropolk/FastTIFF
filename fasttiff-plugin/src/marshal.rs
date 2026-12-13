@@ -878,6 +878,13 @@ unsafe fn write_animation(sink: &FtSink, animation: &Animation) -> FtStatus {
         .flat_map(|p| p.rotation.iter().flatten().copied())
         .collect();
     let (output, path) = match &animation.output {
+        AnimationOutput::NewWindow => (
+            match animation.resolution {
+                MovieResolution::Window => FT_ANIMATION_NEW_WINDOW_VIEW_SIZE,
+                _ => FT_ANIMATION_NEW_WINDOW,
+            },
+            "",
+        ),
         AnimationOutput::SaveTiff { path } => (
             match animation.resolution {
                 MovieResolution::Window => FT_ANIMATION_SAVE_TIFF_WINDOW,

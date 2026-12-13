@@ -41,10 +41,7 @@
 //!
 //! On the desktop the frames go to a writer thread as they arrive, so a long
 //! recording is never held in memory whole; in the browser, which has no
-//! threads and no files, they are kept and the movie is downloaded at the end.
-//! Which is which follows from where the movie goes ([`Destination`]): a file
-//! is written by a thread, a download is built in memory — and only the
-//! desktop is ever given a file to write (see `Target::place`).
+//! threads and no files, they are encoded in memory for the new viewer tab.
 
 use super::platform::{Current, Destination, Placement, Platform as _, Purpose, TARGET};
 use fast_tiff_lib::{Compression, SampleType, StackMetaWrite, TiffWriter, WriterOptions};
@@ -153,7 +150,47 @@ impl Ended {
             Ended::Replaced => "another animation was started",
             Ended::Failed(why) => why.as_str(),
         };
-        format!("Recording stopped: {why}. Nothing was saved.")
+        format!("Recording stopped: {why}.")
+    }
+}
+
+/// A rendered movie can be a document in its own right, or a plugin-requested export.
+pub(super) enum MovieTarget {
+    Save(Destination),
+    NewWindow {
+        name: String,
+        #[cfg(not(target_arch = "wasm32"))]
+        scratch: fast_tiff_viewer::plugins::ScratchFile,
+        #[cfg(target_arch = "wasm32")]
+        bytes: Vec<u8>,
+    },
+}
+
+impl MovieTarget {
+    fn new_window(
+        stem: &str,
+        source: Option<&std::path::Path>,
+        fps: f32,
+    ) -> Result<(Self, FrameSink), String> {
+        let name = format!("{stem}-animation");
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let (file, scratch) = fast_tiff_viewer::plugins::ScratchFile::for_movie(&name, source)
+                .map_err(|e| format!("could not create the animation document: {e}"))?;
+            let sink = FrameSink::file_writer(scratch.path().to_owned(), fps, Some(file));
+            Ok((Self::NewWindow { name, scratch }, sink))
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = source;
+            Ok((
+                Self::NewWindow {
+                    name: format!("{name}.tif"),
+                    bytes: Vec::new(),
+                },
+                FrameSink::in_memory(fps),
+            ))
+        }
     }
 }
 
@@ -168,7 +205,7 @@ pub(super) struct Recording {
     frames: FrameSink,
     /// Frames rendered so far.
     pub(super) done: usize,
-    pub(super) dest: Destination,
+    pub(super) dest: MovieTarget,
     /// How large the plugin asked the frames to be.
     pub(super) resolution: MovieResolution,
 }
@@ -241,7 +278,7 @@ impl Running {
         animation: Animation,
         cam: &CameraState,
         generation: u64,
-        recording: Option<(Destination, FrameSink)>,
+        recording: Option<(MovieTarget, FrameSink)>,
     ) -> Running {
         let resolution = animation.resolution;
         Running {
@@ -502,7 +539,7 @@ enum Msg {
 
 /// A recording whose frames are all in, being written out.
 pub(super) struct Saving {
-    pub(super) dest: Destination,
+    pub(super) dest: MovieTarget,
     done: Done,
 }
 
@@ -538,14 +575,23 @@ impl FrameSink {
     /// for the whole recording, waiting on frames. Only ever asked for with a
     /// file to write, which only the desktop has.
     pub(super) fn to_file(path: std::path::PathBuf, fps: f32) -> FrameSink {
+        Self::file_writer(path, fps, None)
+    }
+
+    fn file_writer(
+        path: std::path::PathBuf,
+        fps: f32,
+        mut opened: Option<std::fs::File>,
+    ) -> FrameSink {
         let (tx, rx) = std::sync::mpsc::channel::<Msg>();
         let (done_tx, done) = std::sync::mpsc::channel();
         let queued = Arc::new(AtomicUsize::new(0));
         let written = Arc::clone(&queued);
         let writer = std::thread::spawn(move || {
             let mut movie: Option<MovieWriter<std::io::BufWriter<std::fs::File>>> = None;
+            let remove_partial = opened.is_none();
             let fail = |why: String, created: bool| {
-                if created {
+                if created && remove_partial {
                     let _ = std::fs::remove_file(&path);
                 }
                 let _ = done_tx.send(Err(why));
@@ -554,7 +600,10 @@ impl FrameSink {
                 match rx.recv() {
                     Ok(Msg::Frame(rgb, size)) => {
                         if movie.is_none() {
-                            match std::fs::File::create(&path) {
+                            match opened
+                                .take()
+                                .map_or_else(|| std::fs::File::create(&path), Ok)
+                            {
                                 Ok(f) => {
                                     movie = Some(MovieWriter::new(std::io::BufWriter::new(f), fps))
                                 }
@@ -590,7 +639,9 @@ impl FrameSink {
                     Err(_) => {
                         if let Some(m) = movie.take() {
                             drop(m);
-                            let _ = std::fs::remove_file(&path);
+                            if remove_partial {
+                                let _ = std::fs::remove_file(&path);
+                            }
                         }
                         return;
                     }
@@ -674,7 +725,7 @@ impl FrameSink {
     }
 
     /// Every frame is in: finish the movie, wherever it is going.
-    pub(super) fn finish(self, dest: Destination) -> Saving {
+    pub(super) fn finish(self, mut dest: MovieTarget) -> Saving {
         let done = match self.0 {
             Sink::Thread { tx, done, .. } => {
                 if let Some(tx) = tx {
@@ -686,7 +737,7 @@ impl FrameSink {
                 Some(m) => {
                     let n = m.frames;
                     m.finish()
-                        .and_then(|cursor| deliver(&cursor.into_inner(), &dest).map(|()| n))
+                        .and_then(|cursor| deliver(cursor.into_inner(), &mut dest).map(|()| n))
                 }
                 None => Err("the movie has already been finished".into()),
             })),
@@ -699,10 +750,23 @@ impl FrameSink {
 
 /// Hand a movie built in memory to where it is going: the browser's downloads,
 /// in practice, since a file is written by its thread as the frames come.
-fn deliver(bytes: &[u8], dest: &Destination) -> Result<(), String> {
+fn deliver(bytes: Vec<u8>, dest: &mut MovieTarget) -> Result<(), String> {
     match dest {
-        Destination::File(p) => std::fs::write(p, bytes).map_err(|e| e.to_string()),
-        Destination::Download(name) => Current::download(bytes, name, "image/tiff"),
+        MovieTarget::Save(Destination::File(p)) => {
+            std::fs::write(p, bytes).map_err(|e| e.to_string())
+        }
+        MovieTarget::Save(Destination::Download(name)) => {
+            Current::download(&bytes, name, "image/tiff")
+        }
+        #[cfg(target_arch = "wasm32")]
+        MovieTarget::NewWindow { bytes: out, .. } => {
+            *out = bytes;
+            Ok(())
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        MovieTarget::NewWindow { .. } => {
+            Err("the desktop animation writer requires a scratch document".into())
+        }
     }
 }
 
@@ -739,20 +803,33 @@ impl super::ViewerApp {
             self.say(format!("{name}: the last animation is still being written"));
             return;
         }
+        let fps = animation.fps;
+        let stem = stack
+            .path()
+            .file_stem()
+            .unwrap_or_default()
+            .to_string_lossy();
         let recording = match &animation.output {
             AnimationOutput::Play => None,
             AnimationOutput::SaveTiff { path } => {
-                let stem = stack
-                    .path()
-                    .file_stem()
-                    .map(|s| s.to_string_lossy().to_string())
-                    .unwrap_or_else(|| "stack".to_string());
                 match destination(path, &stem) {
-                    Some(dest) => Some(dest),
+                    Some(dest) => {
+                        let sink = FrameSink::for_destination(&dest, fps);
+                        Some((MovieTarget::Save(dest), sink))
+                    }
                     // The user closed the save dialog: they changed their mind,
                     // which is not a failure and not worth more than a word.
                     None => {
                         self.say(format!("{name}: not saved"));
+                        return;
+                    }
+                }
+            }
+            AnimationOutput::NewWindow => {
+                match MovieTarget::new_window(&stem, stack.original().as_deref(), fps) {
+                    Ok(recording) => Some(recording),
+                    Err(why) => {
+                        self.say(why);
                         return;
                     }
                 }
@@ -778,17 +855,12 @@ impl super::ViewerApp {
         if saving || !self.core.is_4d() {
             self.core.playback.stop();
         }
-        let fps = animation.fps;
-        let sink = recording.map(|dest| {
-            let sink = FrameSink::for_destination(&dest, fps);
-            (dest, sink)
-        });
         self.animation.running = Some(Running::new(
             plugin,
             animation,
             &self.core.volume.cam,
             self.core.volume_identity(),
-            sink,
+            recording,
         ));
         if saving {
             self.say(format!("{name}: recording…"));
@@ -816,19 +888,69 @@ impl super::ViewerApp {
         self.requery_dialog_of(run.plugin);
     }
 
+    #[cfg(target_arch = "wasm32")]
+    fn open_animation_tab(&mut self) {
+        let Some((name, bytes)) = &self.animation.pending_tab else {
+            return;
+        };
+        match crate::web_open::open_bytes_in_new_tab(bytes, name) {
+            Ok(()) => {
+                self.animation.pending_tab = None;
+                self.report_done("Opened the animation in a new tab".into());
+            }
+            Err(why) => self.say(format!("Could not open the animation: {why}")),
+        }
+    }
+
     /// One frame of the animation, if one is running: decide the pose, ask for
     /// a capture, notice the user taking the view back. Called before the 3D
     /// view is drawn, so the pose it sets is the one this frame shows.
     pub(super) fn tick_animation(&mut self, ctx: &egui::Context) {
+        // Rendering finishes well after the original click. Browsers that require a
+        // fresh user gesture can open the completed movie without rendering it again.
+        #[cfg(target_arch = "wasm32")]
+        if let Some((name, _)) = &self.animation.pending_tab {
+            let mut keep = true;
+            let mut open = false;
+            egui::Window::new("Rendered animation")
+                .open(&mut keep)
+                .show(ctx, |ui| {
+                    ui.label(name);
+                    open = ui.button("Open animation in new tab").clicked();
+                });
+            if open {
+                self.open_animation_tab();
+            } else if !keep {
+                self.animation.pending_tab = None;
+            }
+        }
         // A save whose frames are all in, finishing.
         if let Some(saving) = self.animation.saving.as_mut() {
             match saving.poll() {
                 Some(result) => {
-                    let dest = saving.dest.name();
-                    self.animation.saving = None;
+                    let target = self.animation.saving.take().expect("finishing").dest;
                     match result {
-                        Ok(n) => self.report_done(format!("Saved a {n}-frame animation: {dest}")),
-                        Err(why) => self.say(format!("Could not save the animation: {why}")),
+                        Err(why) => self.say(format!("Could not finish the animation: {why}")),
+                        Ok(n) => match target {
+                            MovieTarget::Save(dest) => self.report_done(format!(
+                                "Saved a {n}-frame animation: {}",
+                                dest.name()
+                            )),
+                            #[cfg(not(target_arch = "wasm32"))]
+                            MovieTarget::NewWindow { name, mut scratch } => match scratch
+                                .open_in_new_window()
+                            {
+                                Ok(()) => self.report_done(format!(
+                                    "Opened {name} in a new window ({n} frames)"
+                                )),
+                                Err(e) => self.say(format!("Could not open the animation: {e}")),
+                            },
+                            #[cfg(target_arch = "wasm32")]
+                            MovieTarget::NewWindow { name, bytes } => {
+                                self.animation.pending_tab = Some((name, bytes));
+                                self.open_animation_tab();
+                            }
+                        },
                     }
                 }
                 None => ctx.request_repaint_after(std::time::Duration::from_millis(100)),
@@ -928,9 +1050,8 @@ impl super::ViewerApp {
                 let run = self.animation.running.take().expect("running");
                 self.sync_inputs.volume.pose = None;
                 let rec = run.recording.expect("a recording");
-                let dest = rec.dest.clone();
-                self.say(format!("Writing animation: {}", dest.name()));
-                self.animation.saving = Some(rec.frames.finish(dest));
+                self.say("Finishing animation…".into());
+                self.animation.saving = Some(rec.frames.finish(rec.dest));
                 self.requery_dialog_of(run.plugin);
                 ctx.request_repaint();
             }
@@ -949,6 +1070,8 @@ pub(super) struct Animations {
     pub(super) running: Option<Running>,
     /// A recorded animation whose frames are all in, being written.
     pub(super) saving: Option<Saving>,
+    #[cfg(target_arch = "wasm32")]
+    pending_tab: Option<(String, Vec<u8>)>,
     /// The off-screen render of a pose a recording asked for.
     pub(super) capture: VolumeCapture,
 }

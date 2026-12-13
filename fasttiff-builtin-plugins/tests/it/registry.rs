@@ -186,10 +186,25 @@ fn no_builtin_importer_claims_a_tiff() {
 }
 
 #[test]
-fn jpeg_feature_routes_both_extensions_for_open_and_save() {
+fn image_features_route_their_extensions_for_open_and_save() {
     let reg = Registry::new(register);
-    let enabled = cfg!(feature = "plugin-jpeg");
-    for name in ["photo.JPG", "photo.jpeg"] {
+    for (name, enabled, id) in [
+        (
+            "photo.JPG",
+            cfg!(feature = "plugin-jpeg"),
+            "dev.fasttiff.jpeg",
+        ),
+        (
+            "photo.jpeg",
+            cfg!(feature = "plugin-jpeg"),
+            "dev.fasttiff.jpeg",
+        ),
+        (
+            "movie.GIF",
+            cfg!(feature = "plugin-gif"),
+            "dev.fasttiff.gif",
+        ),
+    ] {
         let path = std::path::Path::new(name);
         assert_eq!(
             reg.open_file_types().iter().any(|t| t.matches(path)),
@@ -202,6 +217,6 @@ fn jpeg_feature_routes_both_extensions_for_open_and_save() {
         let exporter = reg
             .exporter_for(path)
             .map(|i| reg.exporters()[i].info.id.as_str());
-        assert_eq!(exporter, enabled.then_some("dev.fasttiff.jpeg"));
+        assert_eq!(exporter, enabled.then_some(id));
     }
 }

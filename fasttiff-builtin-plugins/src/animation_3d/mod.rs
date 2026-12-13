@@ -1,4 +1,4 @@
-//! 3D animation: turn the volume in the 3D view, and save one turn as a movie.
+//! 3D animation: turn the volume in the 3D view, and open one turn as a movie.
 //!
 //! Three motions, all about the same point: the middle of the stretch of
 //! volume under the centre of the view, as the view is when Play is pressed.
@@ -17,7 +17,7 @@
 //!   rocking projections approximate, done continuously.
 //!
 //! The dialog is a panel rather than a form: Play (which becomes Stop while the
-//! animation runs), Save, and the settings both use. The view is the user's the
+//! animation runs), Open in new window, and the settings both use. The view is the user's the
 //! moment they want it back — a drag, the wheel, a key, or going back to 2D
 //! stops the animation, and the host does that by itself.
 //!
@@ -25,7 +25,7 @@
 //!
 //! A full cycle is cut into as many frames as the speed takes to cover it at
 //! [`FPS`] frames a second, and the cycle's end — which is its start again — is
-//! not one of them. Played, it loops without a stutter; saved, it is a movie in
+//! not one of them. Played, it loops without a stutter; recorded, it is a movie in
 //! which every frame is a different orientation and the last leads straight
 //! back into the first. See [`fasttiff_plugin_api::animation`].
 //!
@@ -41,7 +41,7 @@ use fasttiff_plugin_api::{
 };
 
 /// The frame rate the animation is computed at — on screen, and in the movie a
-/// save writes, so the two run at the same speed.
+/// recording produces, so the two run at the same speed.
 pub const FPS: f32 = 30.0;
 
 /// The motions, in the order the dialog offers them.
@@ -88,15 +88,15 @@ const DEFAULT_SPEED: f64 = 30.0;
 const SPEED: (f64, f64) = (1.0, 360.0);
 const DEFAULT_TILT: f64 = 15.0;
 const TILT: (f64, f64) = (1.0, 80.0);
-/// The sizes a saved movie can be, in the order the dialog offers them.
+/// The sizes a rendered movie can be, in the order the dialog offers them.
 const RESOLUTIONS: [(&str, MovieResolution); 2] = [
     ("Window resolution", MovieResolution::Window),
     ("Max resolution", MovieResolution::Max),
 ];
-/// Max: the most a saved movie can show, which is what saving one is for.
+/// Max: the most a rendered movie can show, the default for a new movie window.
 const DEFAULT_RESOLUTION: usize = 1;
 
-/// The size the dialog asks a saved movie to be.
+/// The size the dialog asks a rendered movie to be.
 fn resolution(params: &Params) -> MovieResolution {
     let i = params.choice("resolution", DEFAULT_RESOLUTION);
     RESOLUTIONS
@@ -107,7 +107,7 @@ fn resolution(params: &Params) -> MovieResolution {
 
 /// How many frames one cycle takes at `speed` degrees a second.
 ///
-/// At least two: a "cycle" of one frame is a still picture, and a saved movie
+/// At least two: a "cycle" of one frame is a still picture, and a rendered movie
 /// of it would be a single frame claiming to be an animation.
 pub fn frames_per_cycle(speed_deg_per_s: f64) -> usize {
     let speed = speed_deg_per_s.clamp(SPEED.0, SPEED.1);
@@ -122,7 +122,7 @@ pub fn animation(motion: Motion, speed_deg_per_s: f64, tilt_deg: f64) -> Animati
     })
 }
 
-/// Play, save, or stop an animation of the volume in the 3D view.
+/// Play, record, or stop an animation of the volume in the 3D view.
 #[derive(Default)]
 pub struct Animation3d;
 
@@ -134,7 +134,7 @@ impl Plugin for Animation3d {
             .author("FastTIFF")
             .description(
                 "Turn the volume in the 3D view about X or Y, or wobble it in a precession; \
-                 play it, or save one turn as a TIFF movie.",
+                 play it, or open one turn as a movie in a new window.",
             )
     }
 
@@ -206,7 +206,7 @@ impl Plugin for Animation3d {
         d.push(
             ParamDecl::new(
                 "resolution",
-                "Save in",
+                "Movie resolution",
                 ParamKind::Radio {
                     default: DEFAULT_RESOLUTION,
                     options: RESOLUTIONS.iter().map(|(l, _)| l.to_string()).collect(),
@@ -219,8 +219,8 @@ impl Plugin for Animation3d {
             ),
         );
         d.push(
-            ParamDecl::new("save", "Save animation as TIFF…", ParamKind::Action).help(
-                "Render one cycle, every frame once, and write it as an RGB movie at the \
+            ParamDecl::new("open", "Open animation in new window", ParamKind::Action).help(
+                "Render one cycle, every frame once, and open it as an RGB movie at the \
                  resolution chosen above.",
             ),
         );
@@ -233,7 +233,8 @@ impl Plugin for Animation3d {
         }
         // The same rule the host's 2D/3D switch follows: a volume needs at
         // least two planes to stack.
-        if host.image().frames < 2 {
+        let image = host.image();
+        if image.frames < 2 && image.slices < 2 {
             return Err(PluginError::unsupported(
                 "this stack has a single plane along its depth, so there is no volume to \
                  turn — the 3D view needs at least two",
@@ -247,8 +248,8 @@ impl Plugin for Animation3d {
         );
         // No button pressed — a test, a macro runner, a host that predates
         // buttons — plays, which is what the plugin is for.
-        Ok(Outcome::Animate(Box::new(if params.pressed("save") {
-            a.save_tiff("").resolution(resolution(params))
+        Ok(Outcome::Animate(Box::new(if params.pressed("open") {
+            a.new_window().resolution(resolution(params))
         } else {
             a
         })))

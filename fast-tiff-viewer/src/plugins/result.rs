@@ -132,6 +132,31 @@ impl ScratchFile {
         }
     }
 
+    /// Create a supervised backing file for a rendered movie.
+    pub fn for_movie(name: &str, source: Option<&Path>) -> std::io::Result<(std::fs::File, Self)> {
+        let source = source.map(std::path::absolute).transpose()?;
+        let root = source
+            .as_deref()
+            .and_then(Path::parent)
+            .map(Path::to_owned)
+            .unwrap_or_else(std::env::temp_dir);
+        create_file(&root, &file_stem(name), source.as_deref())
+    }
+
+    /// Transfer the completed scratch document to a new viewer.
+    pub fn open_in_new_window(&mut self) -> std::io::Result<()> {
+        if self.keep {
+            return Err(std::io::Error::other("result already handed off"));
+        }
+        self.guardian
+            .as_mut()
+            .ok_or_else(|| std::io::Error::other("no scratch supervisor"))?
+            .open_window()?;
+        // The supervisor now follows the receiving viewer, even if this one exits.
+        self.disarm();
+        Ok(())
+    }
+
     /// The file.
     pub fn path(&self) -> &Path {
         &self.path
@@ -550,16 +575,7 @@ impl ResultTiff {
         let ResultData::File(f) = &mut self.data else {
             return Err(std::io::Error::other("no temporary TIFF to open"));
         };
-        if f.keep {
-            return Err(std::io::Error::other("result already handed off"));
-        }
-        f.guardian
-            .as_mut()
-            .ok_or_else(|| std::io::Error::other("no scratch supervisor"))?
-            .open_window()?;
-        // The supervisor now follows the receiving viewer, even if this one exits.
-        f.disarm();
-        Ok(())
+        f.open_in_new_window()
     }
 
     /// Hand the file on to whoever opens it next — a new window's process —

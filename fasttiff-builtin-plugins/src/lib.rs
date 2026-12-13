@@ -250,6 +250,7 @@ builtins! {
     hdf5 if (all(feature = "plugin-hdf5", not(target_arch = "wasm32"))) => importers(Hdf5);
     png if (feature = "plugin-png") => importers(PngImport) exporters(Png);
     jpeg if (feature = "plugin-jpeg") => importers(JpegImport) exporters(Jpeg);
+    gif if (feature = "plugin-gif") => importers(GifImport) exporters(Gif);
 }
 
 /// What more than one of them is built from, and the reason each of them can be

@@ -175,6 +175,8 @@ pub enum AnimationOutput {
     /// Play it on the 3D view, looping, until it is stopped.
     #[default]
     Play,
+    /// Render one cycle and open the RGB movie in a new document window.
+    NewWindow,
     /// Render every pose once, in order, and write the frames to a TIFF: an
     /// RGB movie of exactly one cycle, at the animation's frame rate.
     ///
@@ -261,7 +263,13 @@ impl Animation {
         self
     }
 
-    /// Save the movie at this size. See [`MovieResolution`].
+    /// Render the movie into its own document window.
+    pub fn new_window(mut self) -> Animation {
+        self.output = AnimationOutput::NewWindow;
+        self
+    }
+
+    /// Render the movie at this size. See [`MovieResolution`].
     pub fn resolution(mut self, resolution: MovieResolution) -> Animation {
         self.resolution = resolution;
         self

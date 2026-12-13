@@ -1707,6 +1707,10 @@ unsafe extern "C" fn sink_set_animation(
             path: path.as_str().unwrap_or("").to_string(),
         };
         let (output, resolution) = match output {
+            abi::FT_ANIMATION_NEW_WINDOW => (AnimationOutput::NewWindow, MovieResolution::Max),
+            abi::FT_ANIMATION_NEW_WINDOW_VIEW_SIZE => {
+                (AnimationOutput::NewWindow, MovieResolution::Window)
+            }
             abi::FT_ANIMATION_PLAY => (AnimationOutput::Play, MovieResolution::Max),
             abi::FT_ANIMATION_SAVE_TIFF => (save(), MovieResolution::Max),
             abi::FT_ANIMATION_SAVE_TIFF_WINDOW => (save(), MovieResolution::Window),

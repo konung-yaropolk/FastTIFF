@@ -147,7 +147,8 @@ pub const ABI_MAJOR: u32 = 1;
 ///   whole per-channel table, and [`FtSink::finish_document`] closes one
 ///   result before the plugin starts the next; [`FtOutcomeKind::NewDocuments`]
 ///   then asks the host to open them all.
-pub const ABI_MINOR: u32 = 7;
+/// * **8** — render one cycle into a new viewer window at either movie resolution.
+pub const ABI_MINOR: u32 = 8;
 
 /// The one symbol a plugin library must export, NUL-terminated for `dlsym`.
 ///
@@ -921,9 +922,9 @@ pub struct FtSink {
     /// this callback: a host reads the first [`FT_POSE_FLOATS`] of each and
     /// steps over the rest, and refuses a stride shorter than that.
     ///
-    /// `output` is [`FT_ANIMATION_PLAY`] or [`FT_ANIMATION_SAVE_TIFF`]; for
-    /// the second, `path` is where to write, empty for the host to ask the
-    /// user. `fps` is the frame rate on screen and in the file.
+    /// The `FT_ANIMATION_*` output selects playback, file export or a new window.
+    /// File exports use `path` as the destination, with an empty path requesting a picker.
+    /// `fps` sets the playback rate.
     pub set_animation: unsafe extern "C" fn(
         ctx: *mut c_void,
         fps: f32,
@@ -960,6 +961,10 @@ pub const FT_ANIMATION_SAVE_TIFF: u32 = 1;
 /// [`FtSink::set_animation`]'s `output`: as [`FT_ANIMATION_SAVE_TIFF`], at the
 /// size of the 3D view on screen. Added in minor 6; an older host refuses it.
 pub const FT_ANIMATION_SAVE_TIFF_WINDOW: u32 = 2;
+/// Open the render as a new document at full detail.
+pub const FT_ANIMATION_NEW_WINDOW: u32 = 3;
+/// Open the render as a new document at the on-screen resolution.
+pub const FT_ANIMATION_NEW_WINDOW_VIEW_SIZE: u32 = 4;
 
 /// No colour of its own: let the host choose. For [`FtSink::push_series`].
 ///
@@ -1357,6 +1362,8 @@ const _: () = {
     assert!(FT_ANIMATION_PLAY == 0);
     assert!(FT_ANIMATION_SAVE_TIFF == 1);
     assert!(FT_ANIMATION_SAVE_TIFF_WINDOW == 2);
+    assert!(FT_ANIMATION_NEW_WINDOW == 3);
+    assert!(FT_ANIMATION_NEW_WINDOW_VIEW_SIZE == 4);
 
     assert!(FtSelectionKind::None.0 == 0);
     assert!(FtSelectionKind::Regions.0 == 1);

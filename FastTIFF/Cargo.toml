@@ -1,6 +1,6 @@
 [package]
 name = "FastTIFF"
-version = "1.28.7"
+version = "1.28.8"
 edition = "2021"
 description = "A lightning-fast multi-frame TIFF viewer with ImageJ-compatible rendering."
 license = "GPL-3.0-only"
@@ -49,6 +49,7 @@ builtin-plugins = [
     "plugin-deconvolve",
     "plugin-png",
     "plugin-jpeg",
+    "plugin-gif",
     "plugin-oir",
     "plugin-nifti",
     "plugin-hdf5",
@@ -70,6 +71,7 @@ plugin-suite2p-stabilize = ["fasttiff-builtin-plugins/plugin-suite2p-stabilize",
 plugin-turboreg-stabilize = ["fasttiff-builtin-plugins/plugin-turboreg-stabilize", "_any-builtin"]
 plugin-deconvolve = ["fasttiff-builtin-plugins/plugin-deconvolve", "_any-builtin"]
 plugin-jpeg = ["fasttiff-builtin-plugins/plugin-jpeg", "_any-builtin"]
+plugin-gif = ["fasttiff-builtin-plugins/plugin-gif", "_any-builtin"]
 plugin-png = ["fasttiff-builtin-plugins/plugin-png", "_any-builtin"]
 plugin-oir = ["fasttiff-builtin-plugins/plugin-oir", "_any-builtin"]
 plugin-hdf5 = ["fasttiff-builtin-plugins/plugin-hdf5", "_any-builtin"]

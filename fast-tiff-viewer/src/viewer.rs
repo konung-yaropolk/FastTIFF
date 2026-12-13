@@ -21,7 +21,7 @@ use crate::roi::Roi;
 use scivis_render::{VolumeInterp, VolumeRender};
 use std::path::PathBuf;
 
-/// Playback rate used when the file's metadata doesn't specify `fps=`.
+/// Playback rate used when the file supplies neither a playback rate nor a frame interval.
 pub const DEFAULT_FPS: f64 = 30.0;
 
 /// Which view the frontend should show: the 2D movie (scrub/play through
@@ -77,7 +77,7 @@ impl DecodeMode {
 pub struct Playback {
     /// See [`playing`](Self::playing).
     pub(crate) playing: bool,
-    /// Playback rate (frames/second). Seeded from the file's `fps=` metadata (or
+    /// Playback rate (frames/second). Seeded from the file's playback rate or frame interval (or
     /// [`DEFAULT_FPS`]) on every load.
     pub(crate) fps: f64,
     /// Frontend clock time (seconds) at the previous frame while playing.
@@ -115,7 +115,7 @@ impl Playback {
         self.playing
     }
 
-    /// Playback rate, in frames a second: the file's `fps=` (or
+    /// Playback rate, in frames a second: the file's playback rate or reciprocal frame interval (or
     /// [`DEFAULT_FPS`]) when it was opened, until [`set_fps`](Self::set_fps).
     pub fn fps(&self) -> f64 {
         self.fps
@@ -521,8 +521,13 @@ impl Viewer {
     fn adopt(&mut self, opened: anyhow::Result<Document>) -> anyhow::Result<()> {
         match opened {
             Ok(doc) => {
+                let meta = &doc.tiff.meta;
+                let interval_fps = meta
+                    .frame_interval_s
+                    .map(f64::recip)
+                    .filter(|fps| fps.is_finite() && *fps > 0.0);
                 self.playback = Playback {
-                    fps: doc.tiff.meta.fps.unwrap_or(DEFAULT_FPS),
+                    fps: meta.fps.or(interval_fps).unwrap_or(DEFAULT_FPS),
                     ..Default::default()
                 };
                 // 3D defaults for the new document: per-axis voxel scale from the

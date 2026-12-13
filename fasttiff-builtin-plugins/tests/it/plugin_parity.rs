@@ -241,20 +241,20 @@ fn every_built_in_filter_answers_the_same_through_the_boundary() {
         covered.push(same_both_ways::<builtin::Deconvolve>(&s));
     }
     // Every button of the panel, not only the run with none pressed: each is
-    // a different outcome — an animation to play, one to save, a stop — and
+    // a different outcome — an animation to play, one to open, a stop — and
     // each has its own way of being lost on the way across.
     #[cfg(feature = "plugin-animation-3d")]
     {
         covered.push(same_both_ways::<builtin::Animation3d>(&s));
-        for button in ["play", "save", "stop"] {
+        for button in ["play", "open", "stop"] {
             same_both_ways_with::<builtin::Animation3d>(&s, |p| {
                 p.set(button, ParamValue::Bool(true))
             });
         }
-        // A save at each size: the size crosses in the animation's output.
+        // A new window at each size: the size crosses in the animation's output.
         for size in [0, 1] {
             same_both_ways_with::<builtin::Animation3d>(&s, |p| {
-                p.set("save", ParamValue::Bool(true));
+                p.set("open", ParamValue::Bool(true));
                 p.set("resolution", ParamValue::Choice(size));
             });
         }
@@ -346,6 +346,66 @@ fn the_png_exporter_writes_the_same_file_through_the_boundary() {
 #[test]
 fn the_jpeg_exporter_writes_the_same_file_through_the_boundary() {
     exporter_parity(builtin::Jpeg, "jpg");
+}
+
+#[test]
+fn gif_round_trips_through_the_plugin_boundary() {
+    exporter_parity(builtin::Gif, "gif");
+    importer_parity(builtin::Gif, builtin::GifImport, "gif");
+}
+
+/// Export the same packed RGB layout produced by the 3D animation recorder.
+#[test]
+fn gif_export_keeps_the_movie_frames_in_order_at_the_recorded_rate() {
+    let colors = [[255, 0, 0], [0, 255, 0], [0, 0, 255]];
+    for count in [1, 3] {
+        let opts = WriterOptions::new(4, 3, SampleType::U8)
+            .samples_per_pixel(3)
+            .metadata(StackMetaWrite::new(1, 1).fps(30.0));
+        let mut writer = TiffWriter::new(Cursor::new(Vec::new()), opts).unwrap();
+        for color in &colors[..count] {
+            writer.write_frame_bytes(&color.repeat(12)).unwrap();
+        }
+        let mut doc = Document::from_bytes(
+            writer.finish().unwrap().into_inner(),
+            "turn-animation.tif".into(),
+            false,
+        )
+        .unwrap();
+        for c in 0..3 {
+            doc.display_mut()
+                .set_window(c, fast_tiff_viewer::Window::new(0.0, 255.0));
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("turn.gif");
+        builtin::Gif
+            .export(
+                &ExportRequest {
+                    path: path.clone(),
+                    params: Params::new(),
+                },
+                &mut host(&doc),
+            )
+            .unwrap();
+        let mut opts = gif::DecodeOptions::new();
+        opts.set_color_output(gif::ColorOutput::RGBA);
+        let mut reader = opts.read_info(std::fs::File::open(path).unwrap()).unwrap();
+        assert_eq!((reader.width(), reader.height()), (4, 3));
+        for (i, expected) in colors[..count].iter().enumerate() {
+            let frame = reader.read_next_frame().unwrap().unwrap();
+            assert_eq!(frame.delay, if count == 1 { 0 } else { [3, 4, 3][i] });
+            assert!(frame
+                .buffer
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|px| &px[..3] == expected));
+        }
+        assert!(reader.read_next_frame().unwrap().is_none());
+        if count > 1 {
+            assert_eq!(reader.repeat(), gif::Repeat::Infinite);
+        }
+    }
 }
 
 fn exporter_parity<E: Exporter + Default + 'static>(mut exporter: E, ext: &str) {

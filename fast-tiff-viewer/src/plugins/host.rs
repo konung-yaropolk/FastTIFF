@@ -528,7 +528,11 @@ pub fn describe_stack(stack: &Document) -> StackInfo {
             y: meta.pixel_height,
             z: meta.spacing,
         },
-        frame_interval_s: meta.frame_interval_s,
+        frame_interval_s: meta.frame_interval_s.or_else(|| {
+            meta.fps
+                .filter(|fps| fps.is_finite() && *fps > 0.0)
+                .map(f64::recip)
+        }),
         channel_names: Vec::new(),
         calibration: meta.calibration,
         description: stack.tiff.description.clone(),

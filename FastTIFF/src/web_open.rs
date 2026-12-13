@@ -78,8 +78,13 @@ pub fn open_bytes_in_new_tab(bytes: &[u8], name: &str) -> Result<(), String> {
     match window.open_with_url_and_target(&target, "_blank") {
         Ok(Some(_)) => Ok(()),
         // Not an exception — this is what a blocked popup looks like.
-        Ok(None) => Err("the browser blocked the new tab".to_string()),
-        Err(e) => Err(format!("the new tab could not be opened: {e:?}")),
+        refused => {
+            let _ = web_sys::Url::revoke_object_url(&url);
+            Err(match refused {
+                Err(e) => format!("the new tab could not be opened: {e:?}"),
+                _ => "the browser blocked the new tab".to_string(),
+            })
+        }
     }
 }
 

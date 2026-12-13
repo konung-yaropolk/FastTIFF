@@ -83,7 +83,7 @@ file" to get the dialog back), and the name is taken from what the window is
 showing. And the whole file is assembled in memory instead of streamed, so
 saving peaks at roughly the stack's own size on top of what is already loaded,
 against the 4 GB ceiling above — and the page freezes while it encodes, for the
-same no-threads reason the volume builder does. Plugin **exporters** (PNG, JPEG and
+same no-threads reason the volume builder does. Plugin **exporters** (PNG, JPEG, GIF and
 anything a `.dll` adds) are desktop-only: an exporter's contract is that it
 writes the file itself, given a path, and there is no path to give it.
 
@@ -547,9 +547,9 @@ with the same per-channel LUTs and contrast as the 2D view.
   turns in place about a point in the volume at the centre of the view, in
   front of the camera you set up, and
   any drag, scroll or key on the view — or going back to 2D — stops it and puts
-  the view back. **Save animation as TIFF…** renders exactly one cycle, every
+  the view back. **Open animation in new window** renders exactly one cycle, every
   frame once with no repeat where it loops, as an RGB movie at 30 frames a
-  second. **Save in** picks the size: *Window resolution* is the 3D view's size
+  second in a separate viewer window. **Movie resolution** sets the frame size. *Window resolution* is the 3D view's size
   on screen; *Max resolution* (the default) is large enough that every pixel
   of the stack in view gets at least a pixel of its own, never smaller than the
   view, up to 8192 on the long side. Either way each frame is rendered off
@@ -654,7 +654,7 @@ Some plugins ship *inside* the binary rather than as libraries, from the
 `fasttiff-builtin-plugins` crate: Crop, Invert, Z
 Project, Plot third axis, the three Slice tools, 3D animation, Generate PSF,
 Deconvolve,
-suite2p stabilization, TurboReg stabilization, the PNG and JPEG importers/exporters, the
+suite2p stabilization, TurboReg stabilization, the PNG, JPEG and GIF importers/exporters, the
 Olympus OIR reader and the two MRI importers below.
 They are written against the same contract a `.dll` is — the crate depends on
 the plugin SDK and not on the viewer, so it cannot do otherwise — and installed
@@ -950,7 +950,7 @@ this is the one-line formula to change.
 - Done: per-mode 3D brightness, auto-levelled against Density in Volume mode
 - Done: 3D settings window is mode-aware and stays on top
 - Done: OIR reader split out as the `oir-reader` crate, memory-mapped by default with a buffered fallback
-- Done: 3D animation plugin (rotate about X/Y, precession), saved as a seamless TIFF movie; plugin API for animating the 3D view and for dialog buttons
+- Done: 3D animation plugin (rotate about X/Y, precession), rendered as a looping movie in a new window; plugin API for animating the 3D view and for dialog buttons
 - Done: Crop (Plugins ▸ Image ▸ Crop): drag a rectangle, Enter to crop every channel, slice and frame in X and Y; plugin API for asking the user for a region
 - Done: result names drop the source file's extension
 - Done: 3D view for large stacks: quarter resolution while moving, empty-space skipping, packed channels, max-reduced mip levels, a per-frame work ceiling, a memory budget from the driver with out-of-memory retry, averaged reduction
