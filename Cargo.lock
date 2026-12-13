@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "FastTIFF"
-version = "1.28.8"
+version = "1.29.0"
 dependencies = [
  "anyhow",
  "eframe",
@@ -894,7 +894,7 @@ version = "0.28.2"
 
 [[package]]
 name = "fast-tiff-lib"
-version = "0.28.4"
+version = "0.29.0"
 dependencies = [
  "bytemuck",
  "fast-tiff-c-api-support",
@@ -908,7 +908,7 @@ dependencies = [
 
 [[package]]
 name = "fast-tiff-viewer"
-version = "0.28.8"
+version = "0.29.0"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -932,7 +932,7 @@ checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
 
 [[package]]
 name = "fasttiff-builtin-plugins"
-version = "0.28.8"
+version = "0.29.0"
 dependencies = [
  "anyhow",
  "fast-tiff-lib",
@@ -960,7 +960,7 @@ dependencies = [
 
 [[package]]
 name = "fasttiff-plugin"
-version = "0.28.8"
+version = "0.29.0"
 dependencies = [
  "fasttiff-plugin-abi",
  "fasttiff-plugin-api",
@@ -968,11 +968,11 @@ dependencies = [
 
 [[package]]
 name = "fasttiff-plugin-abi"
-version = "0.28.8"
+version = "0.29.0"
 
 [[package]]
 name = "fasttiff-plugin-api"
-version = "0.28.8"
+version = "0.29.0"
 
 [[package]]
 name = "fasttiff-plugin-derivatives"
@@ -985,7 +985,7 @@ dependencies = [
 
 [[package]]
 name = "fasttiff-web-egui"
-version = "1.28.8"
+version = "1.29.0"
 dependencies = [
  "FastTIFF",
  "console_error_panic_hook",
