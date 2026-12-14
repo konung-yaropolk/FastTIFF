@@ -532,6 +532,9 @@ pub(crate) struct WriteGeometry {
     pub samples_per_pixel: usize,
     /// OME `Pixels/@Type` string (`uint16`, `float`, …) for the sample type.
     pub ome_pixel_type: &'static str,
+    /// The planes hold 16-bit floats under that type, which OME's `float` is
+    /// not: the document has to say so.
+    pub half_floats: bool,
 }
 
 /// Write-side dispatch: render `meta` as `ImageDescription` text in `format`.

@@ -97,6 +97,13 @@ extern "C" {
 #define FTL_METADATA_IMAGEJ 1
 #define FTL_METADATA_OME 2
 
+/*
+ * FtlWriterOptions.ome_half_floats: how FTL_TYPE_F16 frames are stored with OME metadata, whose
+ * XML has no half float (its "float" is 32 bits). The frames go in as half floats either way.
+ */
+#define FTL_OME_HALF_WIDEN_TO_F32 0    /* as the 32-bit floats they exactly are, an ordinary OME-TIFF (the default) */
+#define FTL_OME_HALF_KEEP_F16_MARKED 1 /* as half floats, with an annotation in the XML saying so: for this library to read back exactly, not for exchange (Bio-Formats shows wrong values, with no error) */
+
 /* Display modes. */
 #define FTL_MODE_GRAYSCALE 0
 #define FTL_MODE_COMPOSITE 1
@@ -172,11 +179,15 @@ typedef struct FtlWriterOptions {
     uint32_t rows_per_strip;    /* 0 for the library's choice */
     bool planar;                /* frames go in plane after plane, not interleaved */
     bool cmyk;                  /* tag the samples as C, M, Y, K ink (unsigned 8/16-bit, 4+ samples) */
-    bool predictor;             /* horizontal (integers) or floating-point predictor */
+    bool predictor;             /* horizontal (integers) or floating-point predictor, by the type the file
+                                   stores; Bio-Formats does not read the floating-point one */
     bool bigtiff;               /* force BigTIFF; it is automatic past 4 GiB */
     const char *description;    /* a verbatim ImageDescription instead of metadata */
-    int metadata_format;        /* FTL_METADATA_*; NONE writes no structured metadata */
+    int metadata_format;        /* FTL_METADATA_*; NONE writes no structured metadata. OME has no
+                                   64-bit integer: FTL_TYPE_I64 and U64 are stored as doubles (see
+                                   ftl_writer_write_bytes), FTL_TYPE_F16 as ome_half_floats says */
     int mode;                   /* FTL_MODE_* */
+    int ome_half_floats;        /* FTL_OME_HALF_* */
     size_t channels;            /* per time point; planes go in xyczt order */
     size_t slices;              /* per time point; time points are counted at the finish */
     const char *unit;           /* e.g. "um" */
@@ -360,8 +371,7 @@ int ftl_writer_options_default(FtlWriterOptions *out);
 /*
  * Create (or truncate) `path` and a writer for it. Options it refuses leave
  * no file behind. On FTL_OK `*out` is the writer, else NULL. Options it
- * cannot take are FTL_INVALID_ARGUMENT (OME metadata of FTL_TYPE_F16 among
- * them: OME has no half float), a frame too large to address
+ * cannot take are FTL_INVALID_ARGUMENT, a frame too large to address
  * FTL_TOO_LARGE, ZSTD without `codec-zstd` or a target with no filesystem
  * FTL_UNAVAILABLE, and a file it cannot create FTL_IO.
  */
@@ -373,6 +383,13 @@ int ftl_writer_create(const char *path, const FtlWriterOptions *options, FtlWrit
  * type only; ftl_writer_write_bytes takes any, as little-endian bytes
  * (`len` = count * bytes per sample), a half float as its 16 bits. The wrong
  * type or count is FTL_INVALID_ARGUMENT, a failed write FTL_IO.
+ *
+ * With OME metadata FTL_TYPE_I64 and FTL_TYPE_U64 samples are stored as
+ * doubles. A double is every integer to 2^53 and some past it; a frame with
+ * one it is not is FTL_INVALID_ARGUMENT, and ftl_last_error() names the frame
+ * and the value. Nothing of that frame is written, but those before it are in
+ * the file, which is not a TIFF until ftl_writer_finish(): finish it without
+ * the rest, or ftl_writer_free() it and delete the file.
  */
 int ftl_writer_write_u8(FtlWriter *w, const uint8_t *samples, size_t count);
 int ftl_writer_write_u16(FtlWriter *w, const uint16_t *samples, size_t count);

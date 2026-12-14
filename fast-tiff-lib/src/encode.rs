@@ -23,6 +23,13 @@
 //!
 //! Classic TIFF only: offsets are 32-bit, so the file must stay under 4 GiB
 //! (checked, with a clear error). Tiles are out of scope — matching the reader.
+//!
+//! A frame's samples are stored as they are given, of every type and under
+//! every metadata but one: OME-XML has no name for a half float or a 64-bit
+//! integer, so under OME metadata those are stored as a type it has a name
+//! for and that holds the same values ([`OmeHalfFloats`],
+//! [`WriterOptions::metadata_format`]).
+//!
 //! Both sample interleavings are written: chunky by default (the layout the
 //! reader's zero-copy and fused paths are tuned for), or planar via
 //! `WriterOptions::planar`, which emits `PlanarConfiguration=2` and splits
@@ -73,8 +80,7 @@ const MAX_CLASSIC_TIFF: u64 = u32::MAX as u64;
 /// as `f32` ([`File`](crate::units::File)) or `f64`
 /// ([`FileF64`](crate::units::FileF64)), both of which hold every half
 /// exactly, or as its stored bits ([`Stored`](crate::units::Stored)). OME-XML
-/// has no half float, so the writer refuses OME metadata for one
-/// ([`WriterOptions::metadata_format`]).
+/// has no half float: [`OmeHalfFloats`] says what the writer does about it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SampleType {
     U8,
@@ -121,28 +127,65 @@ impl SampleType {
         self.format_code() == 3
     }
 
-    /// The OME `Pixels/@Type` name for this sample type (`uint16`, `float`, …) —
-    /// for the OME-XML writer. 64-bit integers have no OME name, so they fall
-    /// back to `double` (the widest OME numeric type), matching how this crate
-    /// already treats 64-bit data as `f32`/`f64` for display; `double` is of
-    /// their size. A half float has no name of its size: OME's `float` is 32
-    /// bits, and XML calling 16-bit planes that is a file at odds with its own
-    /// tags, which a reader sizing planes from the XML misreads. So it has
-    /// none, and the writer refuses OME metadata for it ([`TiffWriter::new`]
-    /// and [`TiffWriter::set_metadata`]), as tifffile does.
-    fn ome_pixel_type(self) -> Option<&'static str> {
-        Some(match self {
+    /// The type a file with OME metadata stores these samples as: this one
+    /// when OME-XML has a name for it, or else one it has a name for and that
+    /// holds the values. Never a smaller one.
+    fn stored_under_ome(self, half_floats: OmeHalfFloats) -> SampleType {
+        match (self, half_floats) {
+            (SampleType::F16, OmeHalfFloats::WidenToF32) => SampleType::F32,
+            // Exact to 2^53, and past it for the values `exact_in_f64` takes.
+            (SampleType::U64 | SampleType::I64, _) => SampleType::F64,
+            (t, _) => t,
+        }
+    }
+
+    /// The OME `Pixels/@Type` name of samples stored as this type (`uint16`,
+    /// `float`, …), for the OME-XML writer. Two kinds have no name of their
+    /// own. A half float, when it is stored as one
+    /// ([`OmeHalfFloats::KeepF16Marked`]), is a `float`, beside an annotation
+    /// saying it is 16 bits wide. A 64-bit integer is never stored under OME
+    /// metadata ([`stored_under_ome`](Self::stored_under_ome)); `double` is
+    /// what it becomes.
+    fn ome_pixel_type(self) -> &'static str {
+        match self {
             SampleType::U8 => "uint8",
             SampleType::I8 => "int8",
             SampleType::U16 => "uint16",
             SampleType::I16 => "int16",
             SampleType::U32 => "uint32",
             SampleType::I32 => "int32",
-            SampleType::F16 => return None,
-            SampleType::F32 => "float",
+            SampleType::F16 | SampleType::F32 => "float",
             SampleType::U64 | SampleType::I64 | SampleType::F64 => "double",
-        })
+        }
     }
+}
+
+/// How [`SampleType::F16`] frames are stored in a file with OME metadata,
+/// which has no pixel type for them: OME-XML's `float` is 32 bits.
+/// [`WriterOptions::ome_half_floats`] chooses. The frames given to the writer
+/// are half floats either way, and nothing else is affected: without OME
+/// metadata half floats are always stored as they are.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum OmeHalfFloats {
+    /// Widen each sample to the `f32` it exactly is: an ordinary OME-TIFF of
+    /// 32-bit floats, as readers expect one, at twice the bytes before
+    /// compression. Infinities, both zeros and NaN payloads come through.
+    #[default]
+    WidenToF32,
+    /// Keep the 16-bit samples. OME-XML can only call them `float`, so the
+    /// document also carries an annotation that they are halves: a
+    /// `MapAnnotation` of the image, in the namespace
+    /// `https://github.com/konung-yaropolk/FastTIFF`, with `SampleType` =
+    /// `float16`.
+    ///
+    /// **For this crate to read back, not for exchange.** Its reader takes a
+    /// sample's type and size from the TIFF tags, which are right, and gives
+    /// the halves back exactly. A reader that goes by the XML finds 32-bit
+    /// floats where there are 16-bit ones: Bio-Formats (8.0, as Fiji has it)
+    /// shows wrong values and reports no error. No reader is known to look for
+    /// the annotation; tifffile (2026.4) reads the halves because it, too,
+    /// goes by the tags.
+    KeepF16Marked,
 }
 
 /// Everything fixed about the stack before the first frame is written. Every
@@ -170,6 +213,7 @@ pub struct WriterOptions {
     force_bigtiff: bool,
     metadata: Option<StackMetaWrite>,
     metadata_format: MetadataFormat,
+    ome_half_floats: OmeHalfFloats,
     description: Option<String>,
 }
 
@@ -189,6 +233,7 @@ impl WriterOptions {
             force_bigtiff: false,
             metadata: None,
             metadata_format: MetadataFormat::ImageJ,
+            ome_half_floats: OmeHalfFloats::default(),
             description: None,
         }
     }
@@ -273,7 +318,12 @@ impl WriterOptions {
     /// (horizontal differencing, every width); floats (`F16`, `F32`, `F64`)
     /// get Predictor 3 (the TechNote 3 floating-point predictor, as libtiff
     /// and tifffile write for float data — tifffile refuses Predictor 2 on
-    /// floats).
+    /// floats). What counts is the type the file stores, which under OME
+    /// metadata can be a float where the samples given are not
+    /// ([`metadata_format`](Self::metadata_format)).
+    ///
+    /// Bio-Formats (8.0, as Fiji has it) does not read Predictor 3, so leave
+    /// this off for float files meant for it.
     pub fn predictor(mut self, on: bool) -> Self {
         self.predictor = on;
         self
@@ -307,10 +357,33 @@ impl WriterOptions {
     }
 
     /// The dialect [`metadata`](Self::metadata) is serialized in — `ImageJ`
-    /// (default) or `Ome`. Has no effect without `metadata(..)`. `Ome` of
-    /// [`SampleType::F16`] samples is refused: OME-XML has no half float.
+    /// (default) or `Ome`. Has no effect without `metadata(..)`.
+    ///
+    /// `Ome` metadata also decides how two kinds of sample are stored, OME-XML
+    /// having no pixel type for them. Frames are given to the writer as
+    /// [`SampleType`] says all the same:
+    ///
+    /// - [`F16`](SampleType::F16) as 32-bit floats, or as they are and marked:
+    ///   [`ome_half_floats`](Self::ome_half_floats).
+    /// - [`I64`](SampleType::I64) and [`U64`](SampleType::U64) as 64-bit
+    ///   floats, OME's `double`. A double holds every integer up to 2^53, and
+    ///   past it only some. A frame with a value it does not hold is refused
+    ///   ([`ErrorKind::InvalidInput`], naming the frame and the value) and
+    ///   nothing of that call is written, but the frames before it are in the
+    ///   file, which is no TIFF until [`finish`](TiffWriter::finish): delete
+    ///   it, or finish it without the rest. `ImageJ` metadata, or none, keeps
+    ///   the integers.
     pub fn metadata_format(mut self, format: MetadataFormat) -> Self {
         self.metadata_format = format;
+        self
+    }
+
+    /// How [`SampleType::F16`] frames are stored under `Ome` metadata: widened
+    /// to `f32` (the default), for any OME-TIFF reader, or kept as half floats
+    /// and marked, for this crate to read. Has no effect on any other type or
+    /// under any other metadata.
+    pub fn ome_half_floats(mut self, how: OmeHalfFloats) -> Self {
+        self.ome_half_floats = how;
         self
     }
 
@@ -345,32 +418,54 @@ pub struct TiffWriter<W: Write + Seek> {
     /// Strip locations of every frame written so far, for `finish()`'s IFDs.
     frames: Vec<FrameStrips>,
     // Validated, resolved copies of the options:
-    width: u32,
-    height: u32,
+    /// The type of the samples the caller gives.
     sample_type: SampleType,
-    spp: usize,
-    /// True when samples are written as separate whole planes
-    /// (`PlanarConfiguration=2`). Already normalized: never true for `spp == 1`,
-    /// where the two layouts are byte-identical.
-    planar: bool,
+    shape: Shape,
+    /// How `shape` lies in the file, as the type the file stores. Settled by
+    /// the first frame: see [`TiffWriter::relayout`].
+    layout: Layout,
     /// True when frames are tagged Separated (CMYK) rather than letting the
     /// sample count choose grayscale or RGB. Validated at construction.
     cmyk: bool,
-    compression: Compression,
     compression_level: Option<i32>,
     force_bigtiff: bool,
-    /// TIFF Predictor tag value: 1 = off, 2 = integer horizontal differencing,
-    /// 3 = floating-point (TechNote 3). Resolved from the sample type at
-    /// construction.
-    predictor_tag: u16,
-    rows_per_strip: u32,
     metadata: Option<StackMetaWrite>,
     metadata_format: MetadataFormat,
+    ome_half_floats: OmeHalfFloats,
     description: Option<String>,
     /// Physical pixel size (width, height, in the metadata's unit), from
     /// [`StackMetaWrite::pixel_size`]. Written as XResolution/YResolution tags
     /// (`resolution = 1 / size`) on every IFD.
     pixel_size: Option<(f64, f64)>,
+}
+
+/// A frame's geometry and storage options: everything but its sample type
+/// that a [`Layout`] is worked out from.
+#[derive(Clone, Copy)]
+struct Shape {
+    width: u32,
+    height: u32,
+    spp: usize,
+    /// True when samples are written as separate whole planes
+    /// (`PlanarConfiguration=2`). Already normalized: never true for `spp == 1`,
+    /// where the two layouts are byte-identical.
+    planar: bool,
+    compression: Compression,
+    predictor: bool,
+    /// [`WriterOptions::rows_per_strip`], as it was asked for.
+    rows_per_strip: Option<u32>,
+}
+
+/// How a frame lies in the file.
+#[derive(Clone, Copy)]
+struct Layout {
+    /// The type the file stores the samples as: the one they are given as,
+    /// but under OME metadata (see [`SampleType::stored_under_ome`]).
+    stored: SampleType,
+    /// TIFF Predictor tag value: 1 = off, 2 = integer horizontal differencing,
+    /// 3 = floating-point (TechNote 3), by the stored type.
+    predictor_tag: u16,
+    rows_per_strip: u32,
     /// Bytes in one strip-splittable row: `width * spp * sample_bytes` chunky,
     /// `width * sample_bytes` planar (a planar row holds one sample plane's
     /// pixels only).
@@ -379,7 +474,64 @@ pub struct TiffWriter<W: Write + Seek> {
     /// sample plane when planar. Strips never span a plane boundary, so this is
     /// what the strip split resets on.
     plane_bytes: usize,
-    frame_bytes: usize,
+    /// Samples in a frame, whatever their type.
+    frame_samples: usize,
+}
+
+impl Shape {
+    /// This frame stored as `stored`. An error when it would not fit in the
+    /// address space.
+    fn layout(&self, stored: SampleType) -> Result<Layout> {
+        // Predictor 2 for integers (any width), Predictor 3 for floats —
+        // matching what libtiff chooses for the same data.
+        let predictor_tag: u16 = match (self.predictor, stored.is_float()) {
+            (false, _) => 1,
+            (true, true) => 3,
+            (true, false) => 2,
+        };
+        let Shape {
+            width, height, spp, ..
+        } = *self;
+        // Planar splits the frame into `spp` images of `width`-sample rows;
+        // chunky is one image of `width * spp`-sample rows. Either way the
+        // frame is the same total size — only the strip split differs.
+        let n_planes = if self.planar { spp } else { 1 };
+        // Checked: a geometry whose frame does not fit in memory would wrap in
+        // a release build to some small size, every frame of that size would
+        // be accepted, and the file left behind is one the reader refuses.
+        let overflow = || {
+            format!(
+                "frame geometry overflows address space: {width}x{height} x {spp} sample(s)/px x {} byte(s)/sample",
+                stored.bytes()
+            )
+        };
+        let row_bytes = (width as usize)
+            .checked_mul(spp / n_planes)
+            .and_then(|v| v.checked_mul(stored.bytes()))
+            .with_context(ErrorKind::TooLarge, overflow)?;
+        let plane_bytes = row_bytes
+            .checked_mul(height as usize)
+            .with_context(ErrorKind::TooLarge, overflow)?;
+        let frame_bytes = plane_bytes
+            .checked_mul(n_planes)
+            .with_context(ErrorKind::TooLarge, overflow)?;
+        let rows_per_strip = match self.rows_per_strip {
+            Some(r) => r.clamp(1, height),
+            // Uncompressed: one strip per frame — the reader's zero-copy fast
+            // path. Compressed: ~256 KiB strips, so large frames decompress in
+            // parallel on the way back in.
+            None if self.compression == Compression::None => height,
+            None => (((256 * 1024) / row_bytes.max(1)).max(1) as u32).min(height),
+        };
+        Ok(Layout {
+            stored,
+            predictor_tag,
+            rows_per_strip,
+            row_bytes,
+            plane_bytes,
+            frame_samples: frame_bytes / stored.bytes(),
+        })
+    }
 }
 
 /// A predictor pass, detached from the writer so frames can take it in
@@ -412,6 +564,73 @@ impl Predict {
     }
 }
 
+/// A frame's samples, given as `given`, in the type the file stores them as
+/// where that is another: one of the few conversions
+/// [`SampleType::stored_under_ome`] calls for. `frame` is its number, to say
+/// in an error.
+fn converted(data: &[u8], given: SampleType, stored: SampleType, frame: usize) -> Result<Vec<u8>> {
+    match (given, stored) {
+        (SampleType::F16, SampleType::F32) => Ok(halves_as_f32(data)),
+        (SampleType::I64, SampleType::F64) => as_doubles(data, given, frame, |b| {
+            let v = i64::from_le_bytes(b);
+            (v as f64, v.unsigned_abs(), v)
+        }),
+        (SampleType::U64, SampleType::F64) => as_doubles(data, given, frame, |b| {
+            let v = u64::from_le_bytes(b);
+            (v as f64, v, v)
+        }),
+        _ => bail!(Internal, "no conversion from {given:?} to {stored:?}"),
+    }
+}
+
+/// A frame of half floats as little-endian `f32`s, each exactly the half it
+/// was: as bits, so a NaN keeps its payload.
+fn halves_as_f32(data: &[u8]) -> Vec<u8> {
+    let mut out = vec![0; data.len() * 2];
+    let singles = out.as_chunks_mut::<4>().0;
+    for (single, half) in singles.iter_mut().zip(data.as_chunks::<2>().0) {
+        *single = crate::decode::f16_to_f32_bits(u16::from_le_bytes(*half)).to_le_bytes();
+    }
+    out
+}
+
+/// A frame of 64-bit integers as little-endian doubles, refused at the first
+/// one no double is. `parts` gives a sample as a double, its magnitude, and
+/// itself.
+fn as_doubles<V: std::fmt::Display>(
+    data: &[u8],
+    given: SampleType,
+    frame: usize,
+    parts: impl Fn([u8; 8]) -> (f64, u64, V),
+) -> Result<Vec<u8>> {
+    let mut out = vec![0; data.len()];
+    let doubles = out.as_chunks_mut::<8>().0;
+    for (i, (o, bytes)) in doubles.iter_mut().zip(data.as_chunks::<8>().0).enumerate() {
+        let (double, magnitude, v) = parts(*bytes);
+        if !exact_in_f64(magnitude) {
+            bail!(
+                InvalidInput,
+                "sample {i} of frame {frame} is {v}, which no 64-bit float is exactly: OME-XML \
+                 has no 64-bit integer, so with OME metadata {given:?} samples are stored as \
+                 doubles; ImageJ metadata, or none, keeps them as they are"
+            );
+        }
+        *o = double.to_le_bytes();
+    }
+    Ok(out)
+}
+
+/// Whether an integer of this magnitude is exactly some `f64`: whether its
+/// bits, from the highest set to the lowest, fit in the 53 a double has. Asked
+/// of the bits and not by casting to `f64` and back, since the cast back
+/// saturates: `u64::MAX` rounds up to 2^64, which comes back as `u64::MAX`.
+fn exact_in_f64(magnitude: u64) -> bool {
+    const EVERY_INTEGER_TO: u64 = 1 << f64::MANTISSA_DIGITS;
+    magnitude <= EVERY_INTEGER_TO
+        || u64::BITS - magnitude.leading_zeros() - magnitude.trailing_zeros()
+            <= f64::MANTISSA_DIGITS
+}
+
 struct FrameStrips {
     offsets: Vec<u64>,
     byte_counts: Vec<u64>,
@@ -422,25 +641,6 @@ struct FrameStrips {
 fn pixel_size_of(meta: Option<&StackMetaWrite>) -> Option<(f64, f64)> {
     meta.and_then(|m| m.pixel_width.zip(m.pixel_height))
         .filter(|(w, h)| w.is_finite() && *w > 0.0 && h.is_finite() && *h > 0.0)
-}
-
-/// What [`WriterOptions::metadata`] and [`TiffWriter::set_metadata`] are both
-/// checked for: text the dialect can carry, and, in OME-XML, a pixel type it
-/// has a name for (it has none for a half float).
-fn check_metadata(
-    meta: &StackMetaWrite,
-    format: MetadataFormat,
-    sample_type: SampleType,
-) -> Result<()> {
-    meta.validate_text(format == MetadataFormat::ImageJ)?;
-    if format == MetadataFormat::Ome && sample_type.ome_pixel_type().is_none() {
-        bail!(
-            InvalidInput,
-            "OME-XML has no {sample_type:?} pixel type (its `float` is 32 bits): write \
-             these samples with ImageJ metadata or none, or as F32"
-        );
-    }
-    Ok(())
 }
 
 impl TiffWriter<BufWriter<File>> {
@@ -472,6 +672,7 @@ impl<W: Write + Seek> TiffWriter<W> {
             force_bigtiff,
             metadata,
             metadata_format,
+            ome_half_floats,
             description,
         } = options;
 
@@ -516,13 +717,6 @@ impl<W: Write + Seek> TiffWriter<W> {
                 );
             }
         }
-        // Predictor 2 for integers (any width), Predictor 3 for floats —
-        // matching what libtiff chooses for the same data.
-        let predictor_tag: u16 = match (predictor, sample_type.is_float()) {
-            (false, _) => 1,
-            (true, true) => 3,
-            (true, false) => 2,
-        };
         if metadata.is_some() && description.is_some() {
             bail!(
                 InvalidInput,
@@ -539,46 +733,29 @@ impl<W: Write + Seek> TiffWriter<W> {
             );
         }
         if let Some(meta) = &metadata {
-            check_metadata(meta, metadata_format, sample_type)?;
+            meta.validate_text(metadata_format == MetadataFormat::ImageJ)?;
         }
         let pixel_size = pixel_size_of(metadata.as_ref());
 
         let spp = samples_per_pixel as usize;
-        // PlanarConfiguration is irrelevant for single-sample data (TIFF6), and
-        // the two layouts are byte-identical there — normalize it away so every
-        // check downstream (and the tag emission) has one meaning.
-        let planar = planar && spp > 1;
-        // Planar splits the frame into `spp` images of `width`-sample rows;
-        // chunky is one image of `width * spp`-sample rows. Either way the
-        // frame is the same total size — only the strip split differs.
-        let n_planes = if planar { spp } else { 1 };
-        // Checked: a geometry whose frame does not fit in memory would wrap in
-        // a release build to some small size, every frame of that size would
-        // be accepted, and the file left behind is one the reader refuses.
-        let overflow = || {
-            format!(
-                "frame geometry overflows address space: {width}x{height} x {spp} sample(s)/px x {} byte(s)/sample",
-                sample_type.bytes()
-            )
+        let shape = Shape {
+            width,
+            height,
+            spp,
+            // PlanarConfiguration is irrelevant for single-sample data (TIFF6),
+            // and the two layouts are byte-identical there — normalize it away
+            // so every check downstream (and the tag emission) has one meaning.
+            planar: planar && spp > 1,
+            compression,
+            predictor,
+            rows_per_strip,
         };
-        let row_bytes = (width as usize)
-            .checked_mul(spp / n_planes)
-            .and_then(|v| v.checked_mul(sample_type.bytes()))
-            .with_context(ErrorKind::TooLarge, overflow)?;
-        let plane_bytes = row_bytes
-            .checked_mul(height as usize)
-            .with_context(ErrorKind::TooLarge, overflow)?;
-        let frame_bytes = plane_bytes
-            .checked_mul(n_planes)
-            .with_context(ErrorKind::TooLarge, overflow)?;
-        let rows_per_strip = match rows_per_strip {
-            Some(r) => r.clamp(1, height),
-            // Uncompressed: one strip per frame — the reader's zero-copy fast
-            // path. Compressed: ~256 KiB strips, so large frames decompress in
-            // parallel on the way back in.
-            None if compression == Compression::None => height,
-            None => (((256 * 1024) / row_bytes.max(1)).max(1) as u32).min(height),
-        };
+        let ome = metadata.is_some() && metadata_format == MetadataFormat::Ome;
+        let layout = shape.layout(if ome {
+            sample_type.stored_under_ome(ome_half_floats)
+        } else {
+            sample_type
+        })?;
 
         // Reserve 16 zero bytes and start pixel data at offset 16: enough
         // room for either header. finish() writes the real one — classic
@@ -592,24 +769,17 @@ impl<W: Write + Seek> TiffWriter<W> {
             w,
             pos: 16,
             frames: Vec::new(),
-            width,
-            height,
             sample_type,
-            spp,
-            planar,
+            shape,
+            layout,
             cmyk,
-            compression,
             compression_level,
             force_bigtiff,
-            predictor_tag,
-            rows_per_strip,
             metadata,
             metadata_format,
+            ome_half_floats,
             description,
             pixel_size,
-            row_bytes,
-            plane_bytes,
-            frame_bytes,
         })
     }
 
@@ -633,8 +803,16 @@ impl<W: Write + Seek> TiffWriter<W> {
     /// Checked as [`WriterOptions::metadata`] is at construction. Replaces a
     /// verbatim [`WriterOptions::description`] too, the two writing the same
     /// tag.
+    ///
+    /// One thing is settled by the first frame: whether the samples are stored
+    /// the way OME metadata has them ([`WriterOptions::metadata_format`] says
+    /// for which types that is another way). A writer of such a type whose
+    /// frames went in without OME metadata refuses it here, so one that is to
+    /// learn it late starts with some, if only [`StackMetaWrite::new`], and
+    /// replaces it.
     pub fn set_metadata(&mut self, meta: StackMetaWrite) -> Result<()> {
-        check_metadata(&meta, self.metadata_format, self.sample_type)?;
+        meta.validate_text(self.metadata_format == MetadataFormat::ImageJ)?;
+        self.relayout(self.metadata_format == MetadataFormat::Ome)?;
         self.pixel_size = pixel_size_of(Some(&meta));
         self.metadata = Some(meta);
         self.description = None;
@@ -653,9 +831,38 @@ impl<W: Write + Seek> TiffWriter<W> {
                 "description must not contain NUL bytes (TIFF ASCII fields are NUL-terminated)"
             );
         }
+        self.relayout(false)?;
         self.metadata = None;
         self.pixel_size = None;
         self.description = Some(text);
+        Ok(())
+    }
+
+    /// Store samples the way a file with OME metadata does (`ome`), or as they
+    /// are given. Until the first frame that can change with the metadata.
+    /// After it the samples are in the file: stored as given they cannot be
+    /// made OME's, and stored as OME's they stay so, any description being
+    /// true of them.
+    fn relayout(&mut self, ome: bool) -> Result<()> {
+        let stored = if ome {
+            self.sample_type.stored_under_ome(self.ome_half_floats)
+        } else {
+            self.sample_type
+        };
+        if stored == self.layout.stored {
+            return Ok(());
+        }
+        if self.frames.is_empty() {
+            self.layout = self.shape.layout(stored)?;
+        } else if ome {
+            bail!(
+                InvalidInput,
+                "{} frame(s) are in the file as {:?} samples, which OME-XML has no pixel type \
+                 for: give the writer OME metadata before its first frame, to replace later",
+                self.frames.len(),
+                self.sample_type
+            );
+        }
         Ok(())
     }
 
@@ -669,6 +876,10 @@ impl<W: Write + Seek> TiffWriter<W> {
     /// was set, in which case it is plane-major (all of sample 0, then all of
     /// sample 1, …). Both layouts are the same length, so the check below
     /// cannot tell them apart — see that method.
+    ///
+    /// The bytes are always of the writer's [`SampleType`]. Where the file
+    /// stores another (half floats and 64-bit integers under OME metadata:
+    /// [`WriterOptions::metadata_format`]) the writer converts them.
     pub fn write_frame_bytes(&mut self, data: &[u8]) -> Result<()> {
         self.write_frames_bytes(&[data])
     }
@@ -687,18 +898,31 @@ impl<W: Write + Seek> TiffWriter<W> {
     /// to parallelise and is written exactly as before.
     ///
     /// Memory is the caller's to bound: the whole batch is held, and so are its
+    /// converted samples, where the file stores another type, and its
     /// compressed strips until they are written.
+    ///
+    /// A frame refused, for its length or for a value the file's type does not
+    /// hold, refuses the batch: none of it is written.
     pub fn write_frames_bytes(&mut self, frames: &[&[u8]]) -> Result<()> {
         for data in frames {
             self.check_frame_len(data)?;
         }
+        if self.sample_type == self.layout.stored {
+            return self.write_stored_frames(frames);
+        }
+        let converted = self.converted_frames(frames)?;
+        let frames: Vec<&[u8]> = converted.iter().map(Vec::as_slice).collect();
+        self.write_stored_frames(&frames)
+    }
 
-        if self.compression == Compression::None {
+    /// Append frames that are already in the type the file stores.
+    fn write_stored_frames(&mut self, frames: &[&[u8]]) -> Result<()> {
+        if self.shape.compression == Compression::None {
             for data in frames {
                 // Predictor first (a per-row operation, so strip boundaries —
                 // always whole rows — don't affect it).
                 let processed = self.predict().apply(data);
-                let strip_len = self.rows_per_strip as usize * self.row_bytes;
+                let strip_len = self.layout.rows_per_strip as usize * self.layout.row_bytes;
                 let mut strips = FrameStrips {
                     offsets: Vec::new(),
                     byte_counts: Vec::new(),
@@ -706,7 +930,7 @@ impl<W: Write + Seek> TiffWriter<W> {
                 // Raw strips stream straight from the (possibly borrowed) frame
                 // buffer — for the default single-strip layout this is one
                 // contiguous write with no intermediate allocation.
-                for plane in processed.chunks(self.plane_bytes) {
+                for plane in processed.chunks(self.layout.plane_bytes) {
                     for chunk in plane.chunks(strip_len) {
                         self.push_strip_bytes(chunk, &mut strips)?;
                     }
@@ -730,7 +954,9 @@ impl<W: Write + Seek> TiffWriter<W> {
         let parallel = if frames.len() > 1 {
             !cfg!(target_arch = "wasm32")
         } else {
-            crate::decode::should_parallelize(self.width as usize * self.height as usize)
+            crate::decode::should_parallelize(
+                self.shape.width as usize * self.shape.height as usize,
+            )
         };
         let predict = self.predict();
         let processed: Vec<Cow<[u8]>> = if parallel && frames.len() > 1 {
@@ -738,8 +964,8 @@ impl<W: Write + Seek> TiffWriter<W> {
         } else {
             frames.iter().map(|d| predict.apply(d)).collect()
         };
-        let strip_len = self.rows_per_strip as usize * self.row_bytes;
-        let plane_bytes = self.plane_bytes;
+        let strip_len = self.layout.rows_per_strip as usize * self.layout.row_bytes;
+        let plane_bytes = self.layout.plane_bytes;
         fn strips_of(frame: &[u8], plane_bytes: usize, strip_len: usize) -> Vec<&[u8]> {
             frame
                 .chunks(plane_bytes)
@@ -755,9 +981,9 @@ impl<W: Write + Seek> TiffWriter<W> {
             .flat_map(|f| strips_of(f, plane_bytes, strip_len))
             .collect();
 
-        let compression = self.compression;
+        let compression = self.shape.compression;
         let level = self.compression_level;
-        let row_bytes = self.row_bytes;
+        let row_bytes = self.layout.row_bytes;
         // Strips are independent compressed units, so they compress in
         // parallel; the ordered collect preserves row and frame order.
         let compressed: Vec<Vec<u8>> = if chunks.len() > 1 && parallel {
@@ -785,19 +1011,38 @@ impl<W: Write + Seek> TiffWriter<W> {
         Ok(())
     }
 
+    /// `frames` in the type the file stores, for a writer given another. The
+    /// whole batch before any of it is written, so that a value the type does
+    /// not hold refuses the call and not a part of it.
+    fn converted_frames(&self, frames: &[&[u8]]) -> Result<Vec<Vec<u8>>> {
+        let (given, stored) = (self.sample_type, self.layout.stored);
+        let first = self.frames.len();
+        let convert = |(i, data): (usize, &&[u8])| converted(data, given, stored, first + i);
+        if frames.len() < 2 || cfg!(target_arch = "wasm32") {
+            return frames.iter().enumerate().map(convert).collect();
+        }
+        // Every frame's result before any is looked at: the error is then the
+        // first bad frame's, and not that of whichever thread met one first.
+        let each: Vec<Result<_>> = frames.par_iter().enumerate().map(convert).collect();
+        each.into_iter().collect()
+    }
+
     /// Refuse a frame that is not exactly the configured layout's size.
     fn check_frame_len(&self, data: &[u8]) -> Result<()> {
-        if data.len() != self.frame_bytes {
+        // No overflow: the stored type is at least as wide, and a frame of it
+        // was checked to fit.
+        let expected = self.layout.frame_samples * self.sample_type.bytes();
+        if data.len() != expected {
             bail!(
                 InvalidInput,
                 "frame data is {} bytes but the configured frame layout ({}x{}, {} sample(s)/px, \
                  {}-bit) needs exactly {}",
                 data.len(),
-                self.width,
-                self.height,
-                self.spp,
+                self.shape.width,
+                self.shape.height,
+                self.shape.spp,
                 self.sample_type.bits(),
-                self.frame_bytes
+                expected
             );
         }
         Ok(())
@@ -807,12 +1052,12 @@ impl<W: Write + Seek> TiffWriter<W> {
     /// threads, which the writer itself — holding the output — cannot go to.
     fn predict(&self) -> Predict {
         Predict {
-            tag: self.predictor_tag,
-            row_bytes: self.row_bytes,
+            tag: self.layout.predictor_tag,
+            row_bytes: self.layout.row_bytes,
             // The differencing stride is one pixel to the left: `spp` samples
             // away when interleaved, 1 when each plane is stored whole.
-            stride: if self.planar { 1 } else { self.spp },
-            sample_bytes: self.sample_type.bytes(),
+            stride: if self.shape.planar { 1 } else { self.shape.spp },
+            sample_bytes: self.layout.stored.bytes(),
         }
     }
 
@@ -857,12 +1102,11 @@ impl<W: Write + Seek> TiffWriter<W> {
         let description: Option<String> = match (&self.metadata, &self.description) {
             (Some(meta), _) => {
                 let geom = WriteGeometry {
-                    width: self.width,
-                    height: self.height,
-                    samples_per_pixel: self.spp,
-                    // None only for a half float, whose OME metadata `new`
-                    // and `set_metadata` refuse; no other dialect reads it.
-                    ome_pixel_type: self.sample_type.ome_pixel_type().unwrap_or_default(),
+                    width: self.shape.width,
+                    height: self.shape.height,
+                    samples_per_pixel: self.shape.spp,
+                    ome_pixel_type: self.layout.stored.ome_pixel_type(),
+                    half_floats: self.layout.stored == SampleType::F16,
                 };
                 Some(metadata::serialize_description(
                     self.metadata_format,
@@ -1024,9 +1268,9 @@ impl<W: Write + Seek> TiffWriter<W> {
         big: bool,
     ) -> Vec<Entry> {
         let strips = &self.frames[i];
-        let spp = self.spp as u16;
-        let bits = self.sample_type.bits();
-        let compression_code: u16 = match self.compression {
+        let spp = self.shape.spp as u16;
+        let bits = self.layout.stored.bits();
+        let compression_code: u16 = match self.shape.compression {
             Compression::None => 1,
             Compression::Lzw => 5,
             Compression::Deflate => 8,
@@ -1046,8 +1290,8 @@ impl<W: Write + Seek> TiffWriter<W> {
         };
 
         let mut entries = Vec::with_capacity(12);
-        entries.push(Entry::long(TAG_IMAGE_WIDTH, self.width));
-        entries.push(Entry::long(TAG_IMAGE_LENGTH, self.height));
+        entries.push(Entry::long(TAG_IMAGE_WIDTH, self.shape.width));
+        entries.push(Entry::long(TAG_IMAGE_LENGTH, self.shape.height));
         entries.push(Entry::shorts(
             TAG_BITS_PER_SAMPLE,
             &vec![bits; spp as usize],
@@ -1068,7 +1312,7 @@ impl<W: Write + Seek> TiffWriter<W> {
             entries.push(Entry::longs(TAG_STRIP_OFFSETS, &offs));
         }
         entries.push(Entry::short(TAG_SAMPLES_PER_PIXEL, spp));
-        entries.push(Entry::long(TAG_ROWS_PER_STRIP, self.rows_per_strip));
+        entries.push(Entry::long(TAG_ROWS_PER_STRIP, self.layout.rows_per_strip));
         // Physical pixel size → XResolution/YResolution (pixels per unit =
         // 1 / size). ResolutionUnit is left "none" (1); the unit name travels
         // in the metadata text (ImageJ) / OME-XML (`PhysicalSize`).
@@ -1085,12 +1329,12 @@ impl<W: Write + Seek> TiffWriter<W> {
         }
         // PlanarConfiguration is only written when it isn't the default: TIFF6
         // defines an absent tag as 1 (chunky), and calls it irrelevant for
-        // single-sample data (which `self.planar` has already normalized away).
-        if self.planar {
+        // single-sample data (which `Shape::planar` has already normalized away).
+        if self.shape.planar {
             entries.push(Entry::short(TAG_PLANAR_CONFIG, 2));
         }
-        if self.predictor_tag != 1 {
-            entries.push(Entry::short(TAG_PREDICTOR, self.predictor_tag));
+        if self.layout.predictor_tag != 1 {
+            entries.push(Entry::short(TAG_PREDICTOR, self.layout.predictor_tag));
         }
         // InkSet (tag 332) names which inks a Separated image holds. Written
         // explicitly even though 1 is the spec default, so the file says what
@@ -1115,7 +1359,7 @@ impl<W: Write + Seek> TiffWriter<W> {
         }
         entries.push(Entry::shorts(
             TAG_SAMPLE_FORMAT,
-            &vec![self.sample_type.format_code(); spp as usize],
+            &vec![self.layout.stored.format_code(); spp as usize],
         ));
         // ImageJ's binary block — LUTs, overlay — (first IFD only): the
         // byte-count array (50838) and the blob (50839).

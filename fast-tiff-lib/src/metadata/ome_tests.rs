@@ -79,6 +79,7 @@ fn serialize_round_trips_through_parse() {
         height: 512,
         samples_per_pixel: 1,
         ome_pixel_type: "uint16",
+        half_floats: false,
     };
 
     // 12 planes = 2 channels x 3 slices x 2 frames.
@@ -114,6 +115,7 @@ fn serialize_escapes_special_characters_in_names() {
         height: 2,
         samples_per_pixel: 1,
         ome_pixel_type: "uint8",
+        half_floats: false,
     };
     let xml = serialize(1, &write, &geom).unwrap();
     assert!(
@@ -197,6 +199,7 @@ fn the_writers_own_document_is_a_tree() {
         height: 3,
         samples_per_pixel: 1,
         ome_pixel_type: "uint16",
+        half_floats: false,
     };
     let xml = serialize(
         2,

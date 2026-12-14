@@ -23,6 +23,8 @@ pub(crate) mod core;
 mod pieces;
 mod tiles;
 
+pub(crate) use convert::f16_to_f32_bits;
+
 /// Floor on frame size (pixels) below which a decode is never split across
 /// cores: too small for rayon's fork-join to pay off, and such frames decode
 /// fast enough that they're never the playback bottleneck.

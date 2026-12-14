@@ -102,7 +102,7 @@ pub use decode::{
 };
 pub use display::DisplayMap;
 pub use encode::{
-    SampleType, TiffWriter, WriterOptions, DEFAULT_DEFLATE_LEVEL, DEFAULT_ZSTD_LEVEL,
+    OmeHalfFloats, SampleType, TiffWriter, WriterOptions, DEFAULT_DEFLATE_LEVEL, DEFAULT_ZSTD_LEVEL,
 };
 pub use error::{Error, ErrorKind, Result};
 pub use frame::{Coverage, Crop, DecodeScratch, DisplayMaps, Frame, Pixels};

@@ -20,6 +20,7 @@ mod fuzz_regressions;
 mod imagej_contiguous;
 mod libtiff_fixtures;
 mod malformed_robustness;
+mod ome_samples;
 mod row_bands;
 mod synthetic_tiff;
 mod tiled;

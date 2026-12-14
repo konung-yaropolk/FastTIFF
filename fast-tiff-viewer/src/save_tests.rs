@@ -1551,8 +1551,9 @@ fn every_fixture_saves_to_exactly_its_stored_bytes() {
 
 /// A half-float stack whose description is an OME document saves as any
 /// other: with ImageJ metadata, the OME document carried after it as text
-/// (see `carried_description`). OME-XML has no half float, so the writer
-/// would refuse OME metadata for one; a save never asks it for any.
+/// (see `carried_description`). OME-XML has no half float, so under OME
+/// metadata the writer would widen them to `f32`; a save never asks it for
+/// any, and keeps them.
 #[test]
 fn a_half_float_stack_from_an_ome_file_saves_with_imagej_metadata() {
     use fast_tiff_lib::metadata::MetadataFormat;

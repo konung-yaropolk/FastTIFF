@@ -5,11 +5,11 @@
 //! [`File`] is `f32`, which holds every integer only up to 2^24 and narrows a
 //! double; these are the reads that do not.
 
-use crate::common::{open_tiff, reads};
+use crate::common::{half_reference, open_tiff, reads};
 use fast_tiff_lib::units::{File, FileF64, Native, NativeSample, Stored};
 use fast_tiff_lib::{
-    ByteOrder, Compression, DecodeScratch, ErrorKind, Frame, FrameInfo, MetadataFormat,
-    SampleFormat, SampleType, StackMetaWrite, TiffStack, TiffWriter, WriterOptions,
+    ByteOrder, Compression, DecodeScratch, ErrorKind, Frame, FrameInfo, SampleFormat, SampleType,
+    TiffStack, TiffWriter, WriterOptions,
 };
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -291,24 +291,6 @@ fn file_f64_borrows_a_host_order_double_run() {
     assert_eq!(reads::plane(&frame, FileF64, 0).unwrap(), values);
 }
 
-/// What an IEEE half float is, worked out from its fields in `f64` rather than
-/// by moving bits, so the reader's bit-level conversion has something
-/// independent to agree with. NaN is the one value given as bits: its payload
-/// (the ten fraction bits) is kept, at the top of `f32`'s fraction.
-fn half_reference(h: u16) -> f32 {
-    let sign = if h & 0x8000 != 0 { -1.0 } else { 1.0 };
-    let exponent = i32::from((h >> 10) & 0x1f);
-    let fraction = f64::from(h & 0x3ff);
-    match exponent {
-        0 => (sign * fraction * 2f64.powi(-24)) as f32,
-        31 if fraction == 0.0 => (sign * f64::INFINITY) as f32,
-        31 => f32::from_bits(
-            (u32::from(h & 0x8000) << 16) | 0x7f80_0000 | (u32::from(h & 0x3ff) << 13),
-        ),
-        e => (sign * (1.0 + fraction / 1024.0) * 2f64.powi(e - 15)) as f32,
-    }
-}
-
 #[test]
 fn every_half_float_reads_exactly_through_file_and_file_f64() {
     // All 65536 bit patterns: zeros, subnormals, normals, infinities, NaNs.
@@ -456,43 +438,4 @@ fn f16_is_a_float_of_two_bytes() {
     .map(drop)
     .unwrap_err();
     assert_eq!(e.kind(), ErrorKind::InvalidInput);
-}
-
-#[test]
-fn ome_metadata_of_half_floats_is_refused() {
-    // OME-XML's `float` is 32 bits: XML calling 16-bit planes that would be a
-    // file at odds with its own tags. ImageJ metadata says nothing of the
-    // type, and is written.
-    let new = |t: SampleType, format: MetadataFormat| {
-        let opts = WriterOptions::new(2, 2, t)
-            .metadata(StackMetaWrite::new(1, 1))
-            .metadata_format(format);
-        TiffWriter::new(std::io::Cursor::new(Vec::new()), opts)
-    };
-    let e = new(SampleType::F16, MetadataFormat::Ome)
-        .map(drop)
-        .unwrap_err();
-    assert_eq!(e.kind(), ErrorKind::InvalidInput);
-    assert!(e.to_string().contains("OME-XML has no F16"), "{e}");
-    // Nor given late, which is checked as it is at construction; the writer
-    // keeps none, and finishes without a description.
-    let opts = WriterOptions::new(2, 2, SampleType::F16).metadata_format(MetadataFormat::Ome);
-    let mut w = TiffWriter::new(std::io::Cursor::new(Vec::new()), opts).unwrap();
-    let e = w.set_metadata(StackMetaWrite::new(1, 1)).unwrap_err();
-    assert_eq!(e.kind(), ErrorKind::InvalidInput);
-    assert!(e.to_string().contains("OME-XML has no F16"), "{e}");
-    w.write_frame_bytes(&[0u8; 8]).unwrap();
-    let stack = TiffStack::from_bytes(w.finish().unwrap().into_inner()).unwrap();
-    assert_eq!(stack.description, None);
-    let mut w = new(SampleType::F16, MetadataFormat::ImageJ).unwrap();
-    w.write_frame_bytes(&[0u8; 8]).unwrap();
-    let stack = TiffStack::from_bytes(w.finish().unwrap().into_inner()).unwrap();
-    assert_eq!(
-        stack.frame(0).unwrap().info().sample_type().unwrap(),
-        SampleType::F16
-    );
-    // A half float's neighbours keep their OME names.
-    for t in [SampleType::U16, SampleType::F32] {
-        assert!(new(t, MetadataFormat::Ome).is_ok(), "{t:?}");
-    }
 }

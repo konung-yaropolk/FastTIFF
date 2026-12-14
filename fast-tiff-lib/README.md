@@ -39,19 +39,19 @@ Note, the API is unstable yet so updates may include breaking changes.
   pixel size — enough to reconstruct the physical voxel scale. `meta.source_format`
   says which dialect a file used; new dialects slot in without changing consumers.
 - **Writes multi-frame stacks** streamingly (append a frame at a time, nothing
-  buffered but the current frame): 8/16/32/64-bit integer or 32/64-bit float,
+  buffered but the current frame): 8/16/32/64-bit integer or 16/32/64-bit float,
   grayscale or RGB (chunky or planar), None/LZW/PackBits/Deflate/ZSTD
   compression with optional predictor, and structured metadata in the ImageJ or
   OME dialect from one neutral builder — see [Writing](#writing).
 
 ### Supported pixel formats
 
-- 8-, 16-, 32-, and 64-bit; integer (signed or unsigned) or 32-/64-bit IEEE
-  float.
+- 8-, 16-, 32-, and 64-bit integer, signed or unsigned, and 16-bit (half), 32-
+  and 64-bit IEEE float.
 - Compression: none, LZW, PackBits, Deflate/zip, ZSTD (tag 50000, the
   libtiff/GDAL extension). Predictor 2 (horizontal differencing, any integer
-  width, 8–64-bit) and Predictor 3 (TechNote 3 floating-point, f32 and f64, as
-  libtiff writes for float data) are undone.
+  width, 8–64-bit) and Predictor 3 (TechNote 3 floating-point, f16, f32 and
+  f64, as libtiff writes for float data) are undone.
 - Multi-sample (e.g. RGB) data is split per sample plane in either
   interleaving: chunky (`PlanarConfiguration=1`, samples interleaved per pixel)
   and planar (`PlanarConfiguration=2`, each sample stored as its own whole
@@ -65,7 +65,12 @@ and a 64-bit integer is rescaled into the 0..=65535 display window exactly like 
 enough precision for display/contrast, but not a lossless numeric round-trip for
 values beyond `f32`'s range. (The bytes themselves round-trip losslessly through
 the *writer*, and a `Stored` read gives them exactly; the down-conversion is
-only in the `Display` and `File` reads.)
+only in the `Display` and `File` reads. With OME metadata the writer stores
+64-bit integers as doubles: [the same values, other
+bytes](#half-floats-and-64-bit-integers-in-ome-tiff).)
+
+A 16-bit (half) float has no display scale: a `File` or `FileF64` read gives its
+value, exactly, and a `Display` read only its stored bits.
 
 ### Also handled
 
@@ -530,7 +535,8 @@ writer.finish()?; // writes the IFD chain; the file isn't valid without it
   (tag 50000) — plus optional `predictor(true)`, which usually shrinks
   LZW/Deflate/ZSTD output on continuous-tone data: integers get TIFF
   Predictor 2 (any width, 8–64-bit), `F16`/`F32`/`F64` get Predictor 3 (the
-  TechNote 3 floating-point predictor libtiff uses). `compression_level(n)` sets the
+  TechNote 3 floating-point predictor libtiff uses, which Bio-Formats does not
+  read: leave it off for float files meant for Fiji). `compression_level(n)` sets the
   effort for the codecs that have one (Deflate 0–9, ZSTD 1–22); when left unset
   the lib applies its own defaults — `DEFAULT_DEFLATE_LEVEL` (6) and
   `DEFAULT_ZSTD_LEVEL` (3) — so a codec choice alone always compresses sensibly.
@@ -549,11 +555,12 @@ writer.finish()?; // writes the IFD chain; the file isn't valid without it
   plus `extra(key, value)` —
   then pick the dialect with `metadata_format(MetadataFormat::ImageJ | Ome)`
   (ImageJ by default). The same input serializes to either an ImageJ
-  `key=value` block or an OME-XML document, but not for `F16` samples: OME-XML
-  has no half-float type (its `float` is 32 bits), so `Ome` metadata of them is
-  `InvalidInput`, as tifffile refuses it too. Or `description(text)` for a fully
-  verbatim `ImageDescription`. Either way the reader hands the whole tag 270
-  text back via `TiffStack::description`, with the parsed view in `meta`.
+  `key=value` block or an OME-XML document; for three sample types the choice
+  also decides what is stored (see
+  [below](#half-floats-and-64-bit-integers-in-ome-tiff)). Or
+  `description(text)` for a fully verbatim `ImageDescription`. Either way the
+  reader hands the whole tag 270 text back via `TiffStack::description`, with
+  the parsed view in `meta`.
 
 ```rust
 use fast_tiff_lib::{Compression, DisplayMode, MetadataFormat, SampleType, StackMetaWrite, WriterOptions};
@@ -580,6 +587,38 @@ little-endian sample bytes and covers the other sample types
 (`bytemuck::cast_slice` on any `&[i16]`, `&[u32]`, `&[i64]`, ... produces them
 for free on little-endian hosts). Planes go in ImageJ's `xyczt` order, matching
 the reader's indexing.
+
+### Half floats and 64-bit integers in OME-TIFF
+
+OME-XML has no pixel type for a half float (its `float` is 32 bits) or for a
+64-bit integer. With `Ome` metadata the writer stores those as a type it does
+have. You hand it the same frames either way, and every other combination, any
+type with ImageJ metadata or none among them, is stored exactly as given.
+
+| samples | stored with `Ome` metadata as | exact |
+|---|---|---|
+| `F16` | 32-bit floats, OME `float` (the default) | always |
+| `F16`, `.ome_half_floats(OmeHalfFloats::KeepF16Marked)` | half floats, OME `float` and a marker | always |
+| `I64`, `U64` | 64-bit floats, OME `double` | always, or the write is refused |
+
+- **Widened half floats** are an ordinary OME-TIFF. tifffile and Fiji's
+  Bio-Formats read them to the bit.
+- **Kept half floats are for this library, not for exchange.** They take half
+  the space and read back here as `F16`, exactly, because the reader goes by
+  the TIFF tags. Bio-Formats goes by the XML and shows wrong values without
+  reporting an error. tifffile happens to read them, going by the tags as well.
+  The marker is a `MapAnnotation` of the image in the namespace
+  `https://github.com/konung-yaropolk/FastTIFF`, `SampleType` = `float16`; no
+  other reader is known to look for it.
+- **64-bit integers** are exact as doubles up to 2^53, and past it when their
+  low bits are zeros (`i64::MIN` is). A frame with a value that is not fails
+  with `InvalidInput`, naming the frame and the value. Nothing of that call is
+  written, but the frames before it are in the file, which without `finish()`
+  is no TIFF: finish it without the rest, or delete it. To keep the integers,
+  write ImageJ metadata or none.
+
+The first frame settles which way samples are stored, so a writer of these types
+that learns its OME metadata late (`set_metadata`) has to start with some.
 
 ### Guarantees & limits
 
@@ -986,6 +1025,12 @@ What a C caller should know:
   one is copied, or converted, out of the mapping once. What a decode needs
   on the way, a stack keeps from call to call, so reading frame after frame
   allocates nothing frame-sized once warm.
+- **OME metadata and what it stores.** `FTL_METADATA_OME` has no half float and
+  no 64-bit integer. `FTL_TYPE_F16` frames are stored as 32-bit floats, or with
+  `ome_half_floats = FTL_OME_HALF_KEEP_F16_MARKED` as they are, marked, for this
+  library to read back. `FTL_TYPE_I64` and `FTL_TYPE_U64` frames are stored as
+  doubles, and one with a value no double is exactly is `FTL_INVALID_ARGUMENT`.
+  See [above](#half-floats-and-64-bit-integers-in-ome-tiff).
 - **Finish the writer.** The file is not a TIFF until `ftl_writer_finish`
   returns `FTL_OK`; it frees the writer either way, and `ftl_writer_free`
   abandons one unfinished.

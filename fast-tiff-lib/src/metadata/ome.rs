@@ -5,6 +5,12 @@
 //! normalized [`StackMeta`] needs; ROIs, instruments, and per-plane
 //! position/timestamp records are ignored on read and not written.
 //!
+//! `Pixels/@Type` is not read: what a plane's samples are, and how many bytes
+//! it takes, are the TIFF tags' to say. Nothing here could say it for every
+//! file, OME-XML having no name for a 16-bit float. Planes of those that the
+//! writer keeps ([`OmeHalfFloats::KeepF16Marked`](crate::OmeHalfFloats)) are
+//! called `float`, with an annotation beside it.
+//!
 //! Parsing uses `quick-xml` (namespaces and entity escaping make OME-XML
 //! genuinely fiddly to hand-roll); the writer emits a fixed minimal template.
 
@@ -20,6 +26,22 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 /// OME's default physical-size unit (the schema default when `*Unit` is absent).
 const DEFAULT_UNIT: &str = "µm";
+
+/// The namespace of the annotations this crate writes: a `MapAnnotation` is
+/// OME-XML's place for what the schema has no field for, and its namespace
+/// says whose key it is.
+const NAMESPACE: &str = "https://github.com/konung-yaropolk/FastTIFF";
+
+/// The key and value saying the planes are IEEE 754 half floats, where
+/// `Pixels/@Type` can only say `float`.
+///
+/// An annotation rather than `Pixels/@SignificantBits="16"`, which the schema
+/// has for saying how many of a type's bits are used (12 of a `uint16`, say).
+/// That would be as true of half floats widened to 32 bits, and says neither
+/// that the planes are 16 bits a sample nor what the 16 are. An annotation
+/// says it outright, in a key of this crate's own, and readers carry it along
+/// without acting on it.
+const HALF_FLOAT: (&str, &str) = ("SampleType", "float16");
 
 /// Parse an OME-XML `ImageDescription` into the normalized [`StackMeta`].
 /// Returns `None` when the XML is malformed or carries no `<Pixels>` element,
@@ -246,7 +268,20 @@ pub(crate) fn serialize(
     }
     s += "      <TiffData/>\n";
     s += "    </Pixels>\n";
+    if geom.half_floats {
+        s += "    <AnnotationRef ID=\"Annotation:0\"/>\n";
+    }
     s += "  </Image>\n";
+    if geom.half_floats {
+        let (key, value) = HALF_FLOAT;
+        s += &format!(
+            "  <StructuredAnnotations>\n    \
+             <MapAnnotation ID=\"Annotation:0\" Namespace=\"{NAMESPACE}\">\n      \
+             <Value><M K=\"{key}\">{value}</M></Value>\n    \
+             </MapAnnotation>\n  \
+             </StructuredAnnotations>\n"
+        );
+    }
     s += "</OME>\n";
     Ok(s)
 }

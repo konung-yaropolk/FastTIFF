@@ -127,6 +127,13 @@ pub(super) fn u8_fused_pred2(src: &[u8], plane: usize, spp: usize, width: usize,
 /// subtraction (both operands share an exponent), which also gives both zeros.
 #[inline(always)]
 pub(super) fn f16_to_f32(h: u16) -> f32 {
+    f32::from_bits(f16_to_f32_bits(h))
+}
+
+/// [`f16_to_f32`]'s bits, for a caller that stores them: a signalling NaN
+/// passed around as an `f32` may come back quiet on some targets.
+#[inline(always)]
+pub(crate) fn f16_to_f32_bits(h: u16) -> u32 {
     const EXP: u32 = 0x7c00 << 13; // the half's exponent field, moved into place
     const REBIAS: u32 = (127 - 15) << 23;
     let magic = f32::from_bits(113 << 23); // 2^-14, the smallest normal half
@@ -139,7 +146,7 @@ pub(super) fn f16_to_f32(h: u16) -> f32 {
         0 => (f32::from_bits(moved + REBIAS + (1 << 23)) - magic).to_bits(),
         _ => moved + REBIAS,
     };
-    f32::from_bits(bits | sign)
+    bits | sign
 }
 
 /// Reads one 32-bit sample as `f32`, interpreting the 4 bytes per the frame's

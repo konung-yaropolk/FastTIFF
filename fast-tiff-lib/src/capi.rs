@@ -68,8 +68,8 @@ use crate::units::{
 };
 use crate::{
     resolve_dimensions, ByteOrder, Compression, DecodeScratch, DisplayMode, Error, ErrorKind,
-    FrameInfo, MetadataFormat, ResolvedDimensions, Result, SampleFormat, SampleType, StackMeta,
-    StackMetaWrite, TiffFlavor, TiffStack, TiffWriter, WriterOptions,
+    FrameInfo, MetadataFormat, OmeHalfFloats, ResolvedDimensions, Result, SampleFormat, SampleType,
+    StackMeta, StackMetaWrite, TiffFlavor, TiffStack, TiffWriter, WriterOptions,
 };
 
 // Statuses 0 to 4 mean the same in all four of this repository's C APIs
@@ -167,6 +167,13 @@ pub const FTL_METADATA_NONE: c_int = 0;
 pub const FTL_METADATA_IMAGEJ: c_int = 1;
 /// [`MetadataFormat::Ome`].
 pub const FTL_METADATA_OME: c_int = 2;
+
+/// [`OmeHalfFloats::WidenToF32`]: `FTL_TYPE_F16` frames with OME metadata are
+/// stored as 32-bit floats, for any OME-TIFF reader. The default.
+pub const FTL_OME_HALF_WIDEN_TO_F32: c_int = 0;
+/// [`OmeHalfFloats::KeepF16Marked`]: they are stored as half floats and marked
+/// as such in the OME-XML, for this library to read back.
+pub const FTL_OME_HALF_KEEP_F16_MARKED: c_int = 1;
 
 /// [`DisplayMode::Grayscale`].
 pub const FTL_MODE_GRAYSCALE: c_int = 0;
@@ -409,10 +416,14 @@ pub struct FtlWriterOptions {
     /// instead of structured metadata.
     pub description: *const c_char,
     /// [`WriterOptions::metadata_format`], an `FTL_METADATA_*`;
-    /// `FTL_METADATA_NONE` writes no structured metadata.
+    /// `FTL_METADATA_NONE` writes no structured metadata. `FTL_METADATA_OME`
+    /// stores `FTL_TYPE_I64` and `FTL_TYPE_U64` samples as doubles, and
+    /// `FTL_TYPE_F16` ones as `ome_half_floats` says.
     pub metadata_format: c_int,
     /// [`StackMetaWrite::mode`], an `FTL_MODE_*`.
     pub mode: c_int,
+    /// [`WriterOptions::ome_half_floats`], an `FTL_OME_HALF_*`.
+    pub ome_half_floats: c_int,
     /// Channels per time point; the planes go in `xyczt` order.
     pub channels: usize,
     /// Z slices per time point. Time points are counted at the finish.
@@ -525,6 +536,16 @@ fn metadata_format_of(v: c_int) -> Result<MetadataFormat, String> {
     }
 }
 
+fn ome_half_floats_of(v: c_int) -> Result<OmeHalfFloats, String> {
+    match v {
+        FTL_OME_HALF_WIDEN_TO_F32 => Ok(OmeHalfFloats::WidenToF32),
+        FTL_OME_HALF_KEEP_F16_MARKED => Ok(OmeHalfFloats::KeepF16Marked),
+        _ => Err(format!(
+            "ome_half_floats {v} is not one of the FTL_OME_HALF_* values"
+        )),
+    }
+}
+
 fn mode_of(v: c_int) -> Result<DisplayMode, String> {
     match v {
         FTL_MODE_GRAYSCALE => Ok(DisplayMode::Grayscale),
@@ -611,6 +632,7 @@ impl FtlWriterOptions {
                 self.channels, self.slices
             ));
         }
+        o = o.ome_half_floats(ome_half_floats_of(self.ome_half_floats)?);
         let mut m = StackMetaWrite::new(self.channels, self.slices).mode(mode_of(self.mode)?);
         if let Some(u) = c_str("unit", self.unit)? {
             m = m.unit(u);
@@ -1711,6 +1733,7 @@ pub unsafe extern "C" fn ftl_writer_options_default(out: *mut FtlWriterOptions) 
         description: std::ptr::null(),
         metadata_format: FTL_METADATA_NONE,
         mode: FTL_MODE_GRAYSCALE,
+        ome_half_floats: FTL_OME_HALF_WIDEN_TO_F32,
         channels: 1,
         slices: 1,
         unit: std::ptr::null(),
@@ -1883,6 +1906,15 @@ pub unsafe extern "C" fn ftl_writer_write_f64(
 /// their own (`I8`, `I16`, `U32`, `I32`, `U64`, `I64`, and `F16` from each
 /// half float's 16 bits) are written. `len` is `width * height *
 /// samples_per_pixel * bytes_per_sample`.
+///
+/// The bytes are of the writer's `sample_type` whatever the file stores. Under
+/// OME metadata, which has no 64-bit integer, `FTL_TYPE_I64` and
+/// `FTL_TYPE_U64` samples are stored as doubles, and a frame with one that no
+/// double is exactly (some past 2^53) is `FTL_INVALID_ARGUMENT`, with
+/// [`ftl_last_error`] naming the frame and the value. Nothing of that frame is
+/// written. The frames before it are in the file, which is not a TIFF until
+/// [`ftl_writer_finish`]: finish it without the rest, or [`ftl_writer_free`]
+/// the writer and delete what it left.
 ///
 /// # Safety
 ///

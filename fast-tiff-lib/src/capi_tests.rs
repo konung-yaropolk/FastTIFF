@@ -2286,9 +2286,9 @@ fn half_value(h: u16) -> f64 {
 /// as the Rust writer does, uncompressed and compressed (Deflate with the
 /// floating-point predictor), and reads back as its bits through
 /// `ftl_read_stored` (and, unmapped, `ftl_read_u16`) and as its exact value
-/// through `ftl_read_f64` and `ftl_read_f32`. OME has no half float, so OME
-/// metadata of one is refused before a file is made; ImageJ metadata of one
-/// writes.
+/// through `ftl_read_f64` and `ftl_read_f32`. ImageJ metadata of one writes
+/// it the same; OME metadata is
+/// `half_floats_with_ome_metadata_go_as_the_switch_says`.
 #[test]
 fn half_floats_write_and_read_exactly_through_c() {
     let all: Vec<u16> = (0..=u16::MAX).collect();
@@ -2356,25 +2356,13 @@ fn half_floats_write_and_read_exactly_through_c() {
         let _ = (std::fs::remove_file(pc), std::fs::remove_file(pr));
     }
 
-    let path = temp("f16_ome.tif");
-    let p = c_path(&path);
-    let mut w = null_mut();
+    let path = temp("f16_ij.tif");
     let o = FtlWriterOptions {
         width: 4,
         height: 2,
         sample_type: FTL_TYPE_F16,
-        metadata_format: FTL_METADATA_OME,
-        ..options()
-    };
-    refused(
-        unsafe { ftl_writer_create(p.as_ptr(), &o, &mut w) },
-        FTL_INVALID_ARGUMENT,
-    );
-    assert!(w.is_null());
-    assert!(!path.exists(), "a refused writer left a file behind");
-    let o = FtlWriterOptions {
         metadata_format: FTL_METADATA_IMAGEJ,
-        ..o
+        ..options()
     };
     let halves = vec![le_of(&[
         0x3c00u16, 0xc000, 0x0001, 0x7bff, 0x8000, 0x7c00, 0xfc00, 0x3555,
@@ -2398,6 +2386,170 @@ fn half_floats_write_and_read_exactly_through_c() {
     );
     unsafe { ftl_stack_free(s) };
     let _ = std::fs::remove_file(path);
+}
+
+/// Half floats under OME metadata, through C: `ome_half_floats` left alone
+/// stores them as the 32-bit floats they are, and `FTL_OME_HALF_KEEP_F16_MARKED`
+/// as themselves, marked. Either is the Rust writer's file and takes the same
+/// frames, and both read back as every half's exact value.
+#[test]
+fn half_floats_with_ome_metadata_go_as_the_switch_says() {
+    let all: Vec<u16> = (0..=u16::MAX).collect();
+    let frames = vec![le_of(&all); 2];
+    let base = FtlWriterOptions {
+        width: 256,
+        height: 256,
+        sample_type: FTL_TYPE_F16,
+        compression: FTL_COMPRESSION_LZW,
+        predictor: true,
+        metadata_format: FTL_METADATA_OME,
+        ..options()
+    };
+    assert_eq!(base.ome_half_floats, FTL_OME_HALF_WIDEN_TO_F32);
+    let keep = FtlWriterOptions {
+        ome_half_floats: FTL_OME_HALF_KEEP_F16_MARKED,
+        ..base
+    };
+    for (o, how, stored, marked) in [
+        (base, OmeHalfFloats::WidenToF32, FTL_TYPE_F32, false),
+        (keep, OmeHalfFloats::KeepF16Marked, FTL_TYPE_F16, true),
+    ] {
+        let (pc, pr) = (temp("f16_ome_c.tif"), temp("f16_ome_rust.tif"));
+        let from_c = write_c(&pc, &o, &frames, write_bytes);
+        let ro = WriterOptions::new(256, 256, SampleType::F16)
+            .compression(Compression::Lzw)
+            .predictor(true)
+            .metadata(StackMetaWrite::new(1, 1))
+            .metadata_format(MetadataFormat::Ome)
+            .ome_half_floats(how);
+        assert!(
+            without_uuid(from_c) == without_uuid(write_rust(&pr, ro, &frames)),
+            "{how:?}: the same file but its UUID"
+        );
+
+        let s = open_c(&pc);
+        let m = metadata(s);
+        assert_eq!((m.format, m.frames), (FTL_METADATA_OME, 2), "{how:?}");
+        let xml = description(s);
+        assert!(xml.contains(r#" Type="float""#), "{xml}");
+        assert_eq!(xml.contains("float16"), marked, "{xml}");
+        for i in 0..2 {
+            assert_eq!(sample_type_c(s, i), Ok(stored), "{how:?}");
+            if marked {
+                let bits = read_c(
+                    |o: *mut u16, l| unsafe { ftl_read_stored(s, i, stored, o.cast(), l) },
+                    all.len(),
+                );
+                assert!(bits.as_deref() == Ok(&all[..]), "{how:?}: the stored bits");
+            }
+            let values = read_c(|o, l| unsafe { ftl_read_f64(s, i, o, l) }, all.len()).unwrap();
+            for (&h, v) in all.iter().zip(values) {
+                let want = half_value(h);
+                if want.is_nan() {
+                    assert!(v.is_nan(), "{how:?}: {h:#06x}");
+                } else {
+                    assert_eq!(v.to_bits(), want.to_bits(), "{how:?}: {h:#06x}");
+                }
+            }
+        }
+        unsafe { ftl_stack_free(s) };
+        let _ = (std::fs::remove_file(pc), std::fs::remove_file(pr));
+    }
+
+    // A number that is neither is refused before there is a file, where the
+    // switch is looked at: with metadata to write.
+    let path = temp("f16_ome_bad.tif");
+    let p = c_path(&path);
+    let mut w = null_mut();
+    for bad in [-1, 2] {
+        let o = FtlWriterOptions {
+            ome_half_floats: bad,
+            ..base
+        };
+        refused(
+            unsafe { ftl_writer_create(p.as_ptr(), &o, &mut w) },
+            FTL_INVALID_ARGUMENT,
+        );
+        assert!(last_error().contains("FTL_OME_HALF_"), "{}", last_error());
+        assert!(w.is_null() && !path.exists());
+    }
+}
+
+/// 64-bit integers under OME metadata, through C: stored as doubles while
+/// each is one, and `FTL_INVALID_ARGUMENT` naming the frame and the value
+/// when one is not, which leaves the writer as it was.
+#[test]
+fn wide_integers_with_ome_metadata_are_doubles_or_refused() {
+    let odd = (1i64 << 53) + 1;
+    for (code, good, values, bad, name) in [
+        (
+            FTL_TYPE_I64,
+            le_of(&[0i64, -1, 1 << 53, i64::MIN]),
+            [0.0, -1.0, 2f64.powi(53), -(2f64.powi(63))],
+            le_of(&[0i64, 0, i64::MAX, 0]),
+            i64::MAX.to_string(),
+        ),
+        (
+            FTL_TYPE_I64,
+            le_of(&[5i64; 4]),
+            [5.0; 4],
+            le_of(&[0i64, 0, -odd, 0]),
+            (-odd).to_string(),
+        ),
+        (
+            FTL_TYPE_U64,
+            le_of(&[0u64, 1, 1 << 53, 1 << 63]),
+            [0.0, 1.0, 2f64.powi(53), 2f64.powi(63)],
+            le_of(&[0u64, 0, u64::MAX, odd as u64]),
+            u64::MAX.to_string(),
+        ),
+    ] {
+        let path = temp("ome_wide.tif");
+        let p = c_path(&path);
+        let o = FtlWriterOptions {
+            width: 2,
+            height: 2,
+            sample_type: code,
+            metadata_format: FTL_METADATA_OME,
+            ..options()
+        };
+        let mut w = null_mut();
+        let write = |w, f: &Vec<u8>| unsafe { ftl_writer_write_bytes(w, f.as_ptr().cast(), 32) };
+        assert_eq!(
+            unsafe { ftl_writer_create(p.as_ptr(), &o, &mut w) },
+            FTL_OK,
+            "{}",
+            last_error()
+        );
+        assert_eq!(write(w, &good), FTL_OK, "{}", last_error());
+        refused(write(w, &bad), FTL_INVALID_ARGUMENT);
+        let said = last_error();
+        assert!(
+            said.contains(&format!("sample 2 of frame 1 is {name},")),
+            "{said}"
+        );
+        assert_eq!(unsafe { ftl_writer_frames_written(w) }, 1);
+        assert_eq!(unsafe { ftl_writer_finish(w) }, FTL_OK, "{}", last_error());
+
+        let s = open_c(&path);
+        assert_eq!(unsafe { ftl_frame_count(s) }, 1);
+        assert_eq!(sample_type_c(s, 0), Ok(FTL_TYPE_F64));
+        assert!(description(s).contains(r#" Type="double""#));
+        let got = read_c(|o, l| unsafe { ftl_read_f64(s, 0, o, l) }, 4).unwrap();
+        assert_eq!(bits64(&got), bits64(&values));
+        unsafe { ftl_stack_free(s) };
+
+        // Without OME metadata the same frame is written as it is.
+        let o = FtlWriterOptions {
+            metadata_format: FTL_METADATA_IMAGEJ,
+            ..o
+        };
+        write_c(&path, &o, std::slice::from_ref(&bad), write_bytes);
+        let s = open_c(&path);
+        assert_eq!(sample_type_c(s, 0), Ok(code));
+        unsafe { ftl_stack_free(s) };
+        let _ = std::fs::remove_file(path);
+    }
 }
 
 /// The alignment a C array of `t`'s values has, as Rust holds it.
@@ -2652,4 +2804,47 @@ fn the_header_declares_every_type_and_function() {
             "{name} is not declared in the header"
         );
     }
+}
+
+/// And its `FtlWriterOptions`: the same fields in the same order, which is
+/// all that holds the two structures together, and the same codes for the
+/// half floats of an OME file.
+#[test]
+fn the_header_has_the_writers_options() {
+    let header = include_str!("../include/fast_tiff_lib.h");
+    let block = |text: &'static str, open: &str| {
+        let body = text.split_once(open).expect(open).1;
+        body.split_once("\n}").expect("a closing brace").0
+    };
+    // `name;` or `name[2];`, whatever its type; comments have no `;` last.
+    let in_c: Vec<&str> = block(header, "typedef struct FtlWriterOptions {")
+        .lines()
+        .filter_map(|l| l.split("/*").next()?.trim().strip_suffix(';'))
+        .filter_map(|l| l.split_whitespace().last())
+        .map(|l| l.trim_start_matches('*').split('[').next().unwrap())
+        .collect();
+    let in_rust: Vec<&str> = block(include_str!("capi.rs"), "pub struct FtlWriterOptions {")
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix("pub "))
+        .filter_map(|l| l.split_once(':'))
+        .map(|(name, _)| name)
+        .collect();
+    assert!(in_c.len() > 20 && in_c.contains(&"ome_half_floats"));
+    assert_eq!(in_c, in_rust);
+
+    let defined: Vec<(&str, c_int)> = header
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix("#define FTL_OME_HALF_"))
+        .filter_map(|l| {
+            let mut it = l.split_whitespace();
+            Some((it.next()?, it.next()?.parse().ok()?))
+        })
+        .collect();
+    assert_eq!(
+        defined,
+        [
+            ("WIDEN_TO_F32", FTL_OME_HALF_WIDEN_TO_F32),
+            ("KEEP_F16_MARKED", FTL_OME_HALF_KEEP_F16_MARKED)
+        ]
+    );
 }

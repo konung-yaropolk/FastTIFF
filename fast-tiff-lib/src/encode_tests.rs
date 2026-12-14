@@ -904,3 +904,37 @@ fn metadata_set_after_the_frames_is_what_the_file_says() {
     let stack = crate::TiffStack::from_bytes(w.finish().unwrap().into_inner()).unwrap();
     assert_eq!(stack.description.as_deref(), Some("said late"));
 }
+
+/// The bit rule for which integers a double is, held to 128-bit arithmetic,
+/// where neither the cast there nor the cast back can saturate.
+#[test]
+fn exact_in_f64_is_the_round_trip_in_wider_arithmetic() {
+    let exact = |v: u64| (v as f64) as u128 == u128::from(v);
+    let mut values = vec![0, u64::MAX, i64::MAX as u64];
+    for shift in 0..64 {
+        // Around every power of two, and 53 and 54 bits wide below it.
+        let top = 1u64 << shift;
+        for near in 0..70 {
+            values.extend([top.wrapping_sub(near), top.wrapping_add(near)]);
+        }
+        for low in 45..64 {
+            values.push(top | (top >> low.min(shift)));
+        }
+    }
+    let mut x = 0x9e37_79b9_7f4a_7c15u64;
+    for i in 0..20_000 {
+        x = x.wrapping_mul(0x2545_f491_4f6c_dd1d) ^ (x >> 29);
+        values.push(x >> (i % 64) << (i / 64 % 64));
+    }
+    let (mut yes, mut no) = (0, 0);
+    for v in values {
+        assert_eq!(exact_in_f64(v), exact(v), "{v:#x}");
+        *(if exact(v) { &mut yes } else { &mut no }) += 1;
+    }
+    assert!(yes > 1000 && no > 1000, "{yes} exact, {no} not");
+    // What the cast there and back says of the ends, and why it is not asked.
+    assert_eq!(u64::MAX as f64 as u64, u64::MAX);
+    assert_eq!(i64::MAX as f64 as i64, i64::MAX);
+    assert!(!exact_in_f64(u64::MAX) && !exact_in_f64(i64::MAX as u64));
+    assert!(exact_in_f64(i64::MIN.unsigned_abs()));
+}

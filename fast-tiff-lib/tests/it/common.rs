@@ -43,3 +43,21 @@ pub fn open_tiff(path: impl AsRef<Path>) -> Result<TiffStack, String> {
         TiffStack::from_bytes(bytes).map_err(|e| format!("{e:#}"))
     }
 }
+
+/// What an IEEE half float is, worked out from its fields in `f64` rather than
+/// by moving bits, so the reader's bit-level conversion has something
+/// independent to agree with. NaN is the one value given as bits: its payload
+/// (the ten fraction bits) is kept, at the top of `f32`'s fraction.
+pub fn half_reference(h: u16) -> f32 {
+    let sign = if h & 0x8000 != 0 { -1.0 } else { 1.0 };
+    let exponent = i32::from((h >> 10) & 0x1f);
+    let fraction = f64::from(h & 0x3ff);
+    match exponent {
+        0 => (sign * fraction * 2f64.powi(-24)) as f32,
+        31 if fraction == 0.0 => (sign * f64::INFINITY) as f32,
+        31 => f32::from_bits(
+            (u32::from(h & 0x8000) << 16) | 0x7f80_0000 | (u32::from(h & 0x3ff) << 13),
+        ),
+        e => (sign * (1.0 + fraction / 1024.0) * 2f64.powi(e - 15)) as f32,
+    }
+}
