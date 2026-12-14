@@ -231,11 +231,11 @@ impl HostContext for StopsOnceBegun {
     fn stack_info(&self) -> &StackInfo {
         self.inner.stack_info()
     }
-    fn read_plane_u16(&mut self, p: Plane, out: &mut Vec<u16>) -> Result<(), PluginError> {
-        self.inner.read_plane_u16(p, out)
+    fn read_plane_u16_into(&mut self, p: Plane, out: &mut [u16]) -> Result<(), PluginError> {
+        self.inner.read_plane_u16_into(p, out)
     }
-    fn read_plane_f32(&mut self, p: Plane, out: &mut Vec<f32>) -> Result<(), PluginError> {
-        self.inner.read_plane_f32(p, out)
+    fn read_plane_f32_into(&mut self, p: Plane, out: &mut [f32]) -> Result<(), PluginError> {
+        self.inner.read_plane_f32_into(p, out)
     }
     fn progress(&mut self, f: f32) -> bool {
         self.inner.progress(f)

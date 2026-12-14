@@ -28,11 +28,10 @@
 use crate::common;
 use common::open_tiff;
 
-use fast_tiff_lib::{
-    read_frame_f32, read_frame_u16, read_frame_u8, read_plane_f32, read_plane_u16, read_plane_u8,
-    read_planes_rgb_u16, read_planes_rgb_u8, read_planes_u16, read_planes_u8, DisplayMode,
-    TiffStack,
-};
+use crate::common::reads;
+use fast_tiff_lib::units::{CmykRgb16, CmykRgb8, Display, File, Stored};
+use fast_tiff_lib::Frame;
+use fast_tiff_lib::{DisplayMode, TiffStack};
 use std::path::{Path, PathBuf};
 
 const W: usize = 23;
@@ -99,38 +98,58 @@ fn check_pixels(stack: &TiffStack, dtype: &str, spp: usize, pages: usize, name: 
             match dtype {
                 "u8" => {
                     let got: Vec<u8> = if spp > 1 {
-                        read_plane_u8(&stack.data, frame, stack.byte_order, pl).unwrap()
+                        reads::plane(
+                            &Frame::new(&stack.data, frame, stack.byte_order),
+                            Stored(stack.byte_order),
+                            pl,
+                        )
+                        .unwrap()
                     } else {
-                        read_frame_u8(&stack.data, frame, stack.byte_order)
-                            .unwrap()
-                            .into_owned()
+                        reads::stored_frame(
+                            &Frame::new(&stack.data, frame, stack.byte_order),
+                            stack.byte_order,
+                        )
+                        .unwrap()
                     };
                     let want: Vec<u8> = (0..n_pixels).map(|i| expect_u8(g_of(i))).collect();
                     assert_eq!(got, want, "{name}: page {p} plane {pl}");
                 }
                 "i8" => {
-                    let got = read_frame_u16(&stack.data, frame, stack.byte_order, None).unwrap();
+                    let got = reads::plane(
+                        &Frame::new(&stack.data, frame, stack.byte_order),
+                        Display::default(),
+                        0,
+                    )
+                    .unwrap();
                     let want: Vec<u16> = (0..n_pixels).map(|i| widen(expect_u8(g_of(i)))).collect();
-                    assert_eq!(got.as_ref(), &want[..], "{name}: page {p}");
+                    assert_eq!(&got[..], &want[..], "{name}: page {p}");
                 }
                 "u16" | "i16" => {
                     let got: Vec<u16> = if spp > 1 {
-                        read_plane_u16(&stack.data, frame, stack.byte_order, None, pl).unwrap()
+                        reads::plane(
+                            &Frame::new(&stack.data, frame, stack.byte_order),
+                            Display::default(),
+                            pl,
+                        )
+                        .unwrap()
                     } else {
-                        read_frame_u16(&stack.data, frame, stack.byte_order, None)
-                            .unwrap()
-                            .into_owned()
+                        reads::plane(
+                            &Frame::new(&stack.data, frame, stack.byte_order),
+                            Display::default(),
+                            0,
+                        )
+                        .unwrap()
                     };
                     let want: Vec<u16> = (0..n_pixels).map(|i| expect_u16(g_of(i))).collect();
                     assert_eq!(got, want, "{name}: page {p} plane {pl}");
                 }
                 "u32" | "i32" | "f32" => {
                     let got: Vec<f32> = if spp > 1 {
-                        read_plane_f32(&stack.data, frame, stack.byte_order, pl).unwrap()
-                    } else {
-                        read_frame_f32(&stack.data, frame, stack.byte_order)
+                        reads::plane(&Frame::new(&stack.data, frame, stack.byte_order), File, pl)
                             .unwrap()
-                            .into_owned()
+                    } else {
+                        reads::plane(&Frame::new(&stack.data, frame, stack.byte_order), File, 0)
+                            .unwrap()
                     };
                     let f = match dtype {
                         "u32" => expect_u32_as_f32,
@@ -258,8 +277,13 @@ fn cmyk_fixtures_convert_through_the_rgb_readers() {
             let n = W * H;
 
             if frame.bits_per_sample == 8 {
-                let raw = read_planes_u8(&stack.data, frame, stack.byte_order).unwrap();
-                let rgb = read_planes_rgb_u8(&stack.data, frame, stack.byte_order).unwrap();
+                let raw = reads::all(
+                    &Frame::new(&stack.data, frame, stack.byte_order),
+                    Stored(stack.byte_order),
+                )
+                .unwrap();
+                let rgb = reads::all(&Frame::new(&stack.data, frame, stack.byte_order), CmykRgb8)
+                    .unwrap();
                 assert_eq!(rgb.len(), 3, "{name}: page {p}");
                 for i in 0..n {
                     let k = raw[3][i] as f32;
@@ -273,8 +297,13 @@ fn cmyk_fixtures_convert_through_the_rgb_readers() {
                     }
                 }
             } else {
-                let raw = read_planes_u16(&stack.data, frame, stack.byte_order, None).unwrap();
-                let rgb = read_planes_rgb_u16(&stack.data, frame, stack.byte_order).unwrap();
+                let raw = reads::all(
+                    &Frame::new(&stack.data, frame, stack.byte_order),
+                    Display::default(),
+                )
+                .unwrap();
+                let rgb = reads::all(&Frame::new(&stack.data, frame, stack.byte_order), CmykRgb16)
+                    .unwrap();
                 assert_eq!(rgb.len(), 3, "{name}: page {p}");
                 for i in 0..n {
                     let k = raw[3][i] as f32;

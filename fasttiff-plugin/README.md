@@ -111,7 +111,7 @@ to draw something the host did not expect.
 ```rust
 let info = host.image();          // width, height, channels, slices, frames
 for z in 0..info.slices {
-    host.read_plane_f32(Plane::new(c, z, t), &mut buf)?;   // fills to plane_len()
+    host.read_plane_f32(Plane::new(c, z, t), &mut buf)?;   // sized to plane_len()
     if !host.progress(z as f32 / info.slices as f32) {
         return Ok(Outcome::Cancelled);                     // the user pressed stop
     }
@@ -122,9 +122,36 @@ One plane at a time, into a buffer you own. A 4 GB stack cannot be handed across
 a plugin boundary, and lending you a slice of the host's memory map would stop
 being sound the moment your library was compiled by a different toolchain.
 
+The host decodes straight into that buffer: no plane is staged on its side and
+copied across, and nothing the buffer held is read, so reusing one `Vec` from
+plane to plane costs no clearing. `read_plane_f32` resizes it only when it is
+not a plane long, so it is allocated and zeroed once per run. When the buffer is
+already the right length — a slice of a larger one, say — `read_plane_f32_into`
+takes the slice itself, exactly `plane_len()` long; any other length is an error
+with nothing written.
+
 `read_plane_f32` gives the file's own values, untouched — that is the one to
 process with. `read_plane_u16` gives what the viewer displays: 8-bit widened,
 signed offset into unsigned, float rescaled through the contrast window.
+
+A plugin that keeps samples as they are rather than computing with them — a
+crop, a subset of the slices, a split into channels — reads the plane in the
+stack's own type, `info.pixel_type`, and pushes it on unchanged:
+
+```rust
+let mut buf = NativeBuf::new();                       // kept for the run
+let plane = host.read_plane_native_buf(Plane::new(c, z, t), &mut buf)?;
+out.push(host, plane)?;    // a result declared with info.pixel_type
+```
+
+The values are the ones `read_plane_f32` gives, held in the type itself, so
+nothing is rounded and each sample is moved once in and once out at its own
+width, where reading float and narrowing back moves it three times. Signed
+16-bit samples come in the `U16` lane as their bits, as a result's planes carry
+them. FastTIFF reports a stack as one of four types: 4- and 8-bit unsigned as
+`U8` (4-bit palette indices one to a byte), signed 8-bit as `I16`, which holds
+every such value, 16-bit integers as `U16` or `I16`, and 32- and 64-bit
+samples, integer or float, as `F32`.
 
 Plane coordinates are **file** coordinates. `info.channels` is what the file
 has, not what the viewer is compositing — the renderer only has six texture
@@ -157,8 +184,9 @@ For the whole of one run:
   while you work; you will not see it, so a long run cannot produce a result
   computed from two different states.
 * A plane that was in range stays in range.
-* Every `read_*` either fills your buffer to exactly `plane_len()` or returns
-  `Err` — never a short read.
+* Every `read_*` either writes every sample of a buffer exactly `plane_len()`
+  long or returns `Err` — never a short read — and never reads what the buffer
+  held.
 
 And for every call: **your plugin is treated exactly as a built-in one is.**
 FastTIFF registers its own plugins through this same crate and this same C
@@ -206,7 +234,20 @@ carries its own size and fields are only ever appended, so an older plugin runs
 on a newer host and a newer plugin runs on an older one — each side reads only
 the fields both agree exist.
 
-The current minor is **1.6**, which added `Outcome::SelectRegion`: return it
+The current minor is **1.9**, which added `FtHost::read_plane_native`: a plane
+in the stack's own sample type, behind `HostContext::read_plane_native` and
+`read_plane_native_buf` (see [Reading pixels](#reading-pixels)). On an older
+host this crate reads the plane as `f32` and narrows it to the type, which
+gives the same values, so a plugin calls it the same way on every host.
+
+Minor 1.8 added the option to open a rendered animation in a new viewer
+window at full detail or at the resolution of the 3D view.
+
+Minor 1.7 added results of several documents: `Outcome::NewDocuments`, each ended
+with `ImageStream::finish_document`, with its own colour tables through
+`HostContext::set_result_luts`; an older host refuses such a run.
+
+Minor 1.6 added `Outcome::SelectRegion`: return it
 with a prompt and the host has the user drag a rectangle and press Enter, then
 runs the plugin again with the rectangle as its `selection()`. An older host
 refuses it as an outcome it does not know. Also `ParamKind::Radio`, a choice
@@ -223,6 +264,68 @@ with a message naming the version it needs, a Stop has nothing to stop, and a
 button is drawn as a label saying it needs a newer FastTIFF; everything else
 works. Minor 1.4 added the colour tables (`view().luts`) and a result's channel
 names, which an older host simply does not send.
+
+### What changed for plugin authors
+
+What changed in the code a plugin, or a host written for one, is made of,
+newest first. The minor above says what a host can do; this says what to
+change in yours. Both entries are `fasttiff-plugin-api` 1.6
+(`API_VERSION_MINOR`).
+
+* **Planes in the stack's own type (ABI minor 9).** `HostContext` gains
+  `read_plane_native`, which writes a plane in the stack's `pixel_type` into
+  a `NativeMut` — the `U8`, `U16` or `F32` lane, an `I16` stack's samples as
+  their bits in `U16` — and `HostContextExt` gains `read_plane_native_buf`,
+  which reads into a `NativeBuf` kept for the run and lends the plane back to
+  push. An implementor of `HostContext` has it provided, as the `f32` read
+  narrowed by `NativeMut::narrow_from` — which makes a plane of `f32` on
+  every call, fine for a test host — and overrides it to write the samples
+  straight in. FastTIFF now reports signed 8-bit stacks as `I16`, where they
+  were `U8`, which has no room for their negatives — a tool keeping the
+  stack's type clamped them to 0 — and 4-bit palette stacks as `U8` indices,
+  where they were `U16`. A result kept in the stack's type is `I16` or `U8`
+  accordingly, and so is the range a tool computes within: Invert on a 4-bit
+  stack now inverts about 0..255, where it inverted about 0..65535, and on a
+  signed 8-bit one about the `i16` range, giving `-1 - v`. Across the C
+  table, `FtHost::read_plane_native` takes the buffer's capacity in bytes,
+  and the buffer's rules are those of `read_plane_f32`, aligned for the
+  stack's type.
+* **`HostContext`'s plane reads take a slice.** What an implementor of
+  `HostContext` provides — a test host, an embedding — is now
+  `read_plane_u16_into` and `read_plane_f32_into`, over `&mut [T]` exactly
+  `image().plane_len()` long: every sample written, or `Err` with a
+  wrong-length slice untouched. The `Vec` forms a plugin calls,
+  `read_plane_f32(plane, &mut buf)` and `read_plane_u16`, moved to
+  `HostContextExt`; `use fasttiff_plugin::api::*` brings it in, a narrower
+  import names it. They resize the buffer only when its length differs, to
+  what the host's `plane_len(plane)` answers (a provided method: a Rust host
+  that can tell a damaged file's plane is unreadable refuses it there, before
+  the buffer grows; across the C table, which has no such call yet, it is
+  `image().plane_len()` and the read itself refuses), and the host decodes
+  straight into it, where it used to decode into a buffer of its own and copy
+  across, after the plugin's side had zeroed yours. A plugin written against
+  the C table directly must pass a buffer aligned for its sample type and
+  initialised (`FtHost::read_plane_f32` says why); a null, misaligned or short
+  one is `BadArgument` with nothing written.
+
+### Changing the boundary itself
+
+This is for work on the boundary rather than on a plugin: `fasttiff-plugin-abi`,
+this crate's `src/marshal.rs` and `src/host.rs`, and the host's side in
+`fast-tiff-viewer/src/plugins/library.rs`. Each side copies only as many bytes
+of a table as the other declared, and a slip there, such as copying a whole
+table out of an older host's smaller one, passes every ordinary test, reading
+whatever lies next to the table. Miri fails it. CI runs the tests of all three
+under Miri; run them before pushing such a change (nightly with its `miri` and
+`rust-src` components):
+
+```sh
+scripts/ci-local.sh plugin-abi-miri
+```
+
+A test of this kind allocates the table to exactly its declared size, as
+`Exactly` in `src/marshal_tests.rs` does: a larger allocation hides the
+over-read from Miri as well.
 
 ## Where plugins live
 

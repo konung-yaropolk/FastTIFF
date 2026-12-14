@@ -213,8 +213,8 @@ pub struct FrameInfo {
     /// full image width, so reading any pixel of it costs the whole width; a
     /// tile is bounded on both axes, so a window of a huge image can be read
     /// without touching the rest of its rows. That is the entire reason to
-    /// prefer tiles for large images, and why [`FrameInfo::crop`] can narrow
-    /// columns for a tiled frame and not for a stripped one.
+    /// prefer tiles for large images, and why a [`Crop::Region`](crate::Crop::Region)
+    /// narrows the columns of a tiled frame and not of a stripped one.
     pub tile_size: Option<(u32, u32)>,
     /// InkSet (tag 332), meaningful only for a Separated image
     /// (`photometric == 5`): `1` = the four process inks in C, M, Y, K order,
@@ -227,6 +227,10 @@ pub struct FrameInfo {
     pub rows_per_strip: u32,
 }
 
+// The three crops below are what [`Frame::crop`](crate::Frame::crop) is made
+// of: each is a frame of its own and where it lies in the one it was cut from,
+// which `Frame::crop` reports to callers as a [`Coverage`](crate::Coverage).
+
 /// A horizontal band of a frame: the strips covering some rows, as a frame in
 /// its own right.
 ///
@@ -235,8 +239,8 @@ pub struct FrameInfo {
 /// with 16 rows per strip gets 992..1104, and must offset into the decoded
 /// planes accordingly.
 #[derive(Clone, Debug)]
-pub struct RowBand {
-    /// The band, decodable by every reader in this crate.
+pub(crate) struct RowBand {
+    /// The band, decodable by every read in this crate.
     pub frame: FrameInfo,
     /// Which rows of the original frame it holds.
     pub rows: std::ops::Range<u32>,
@@ -245,8 +249,8 @@ pub struct RowBand {
 /// A frame sampled every `step` pieces — rows that are contiguous in the result
 /// but spaced out in the original.
 #[derive(Clone, Debug)]
-pub struct SampledBand {
-    /// The sampled pieces, decodable by every reader in this crate.
+pub(crate) struct SampledBand {
+    /// The sampled pieces, decodable by every read in this crate.
     pub frame: FrameInfo,
     /// Source row that decoded row 0 came from.
     pub first_row: u32,
@@ -259,7 +263,10 @@ pub struct SampledBand {
 }
 
 impl SampledBand {
-    /// Where `source_row` landed in the decoded result, if it was sampled.
+    /// Where `source_row` landed in the decoded result, if it was sampled:
+    /// what [`Coverage::decoded_row_of`](crate::Coverage::decoded_row_of)
+    /// answers for callers, worked out here from the band itself, which the
+    /// tests hold that one to.
     ///
     /// Only rows inside a piece that was *taken* are present — the ones in the
     /// skipped pieces are simply not there, which is what makes the decode
@@ -271,7 +278,8 @@ impl SampledBand {
     /// its end were never in the file. Answering with an index the result does
     /// not have would send a caller reading off the end of the decoded plane,
     /// so the answer is checked against the frame that was actually built.
-    pub fn decoded_row_of(&self, source_row: u32) -> Option<u32> {
+    #[cfg(test)]
+    pub(crate) fn decoded_row_of(&self, source_row: u32) -> Option<u32> {
         let per = self.rows_per_piece.max(1);
         let offset = source_row.checked_sub(self.first_row)?;
         let piece = offset / per;
@@ -298,8 +306,8 @@ impl SampledBand {
 /// boundaries for a tiled frame, strip boundaries and the full width for a
 /// stripped one, because a strip cannot be narrowed.
 #[derive(Clone, Debug)]
-pub struct Region {
-    /// The piece, decodable by every reader in this crate.
+pub(crate) struct Region {
+    /// The piece, decodable by every read in this crate.
     pub frame: FrameInfo,
     /// Which rows of the original it holds.
     pub rows: std::ops::Range<u32>,
@@ -308,20 +316,11 @@ pub struct Region {
 }
 
 impl RowBand {
-    /// How many rows the band holds.
-    ///
-    /// Saturating because the fields are public and this type is not
-    /// `#[non_exhaustive]`: `crop_rows` never builds a backwards band, but a
-    /// caller can, and a `len()` that panics is the wrong answer in a crate
-    /// whose promise is that it does not. An inverted range reads as empty,
-    /// which is what [`is_empty`](Self::is_empty) then reports.
-    pub fn len(&self) -> u32 {
+    /// How many rows the band holds. Saturating: `crop_rows` never builds a
+    /// backwards band, and a `len()` that panicked on one would be the wrong
+    /// answer in a crate whose promise is that it does not.
+    pub(crate) fn len(&self) -> u32 {
         self.rows.end.saturating_sub(self.rows.start)
-    }
-
-    /// Whether the band holds no rows, which `crop_rows` never returns.
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
     }
 }
 
@@ -375,8 +374,9 @@ impl FrameInfo {
     ///   through a formula defined on normalized ink coverage.
     ///
     /// Note this says nothing about *photometric* being trustworthy in general:
-    /// it is the gate for [`crate::read_planes_rgb_u8`] and friends, which are
-    /// the only readers that reinterpret samples rather than returning them.
+    /// it is the gate for the [`CmykRgb8`](crate::units::CmykRgb8) and
+    /// [`CmykRgb16`](crate::units::CmykRgb16) reads, the only ones that
+    /// reinterpret samples rather than returning them.
     pub fn is_cmyk(&self) -> bool {
         self.photometric == 5
             && self.ink_set == 1
@@ -448,10 +448,15 @@ impl FrameInfo {
     /// rows_per_piece + (k % rows_per_piece)`. Callers that sample every
     /// `step * rows_per_piece`-th source row can ignore that and simply read
     /// every `rows_per_piece`-th decoded row, which is the case this exists for
-    /// — see [`SampledBand::decoded_row_of`].
+    /// — see [`Coverage::decoded_row_of`](crate::Coverage::decoded_row_of).
     ///
-    /// `step` of 1 is exactly [`crop_rows`](Self::crop_rows).
-    pub fn crop_rows_step(&self, rows: std::ops::Range<u32>, step: u32) -> Result<SampledBand> {
+    /// `step` of 1 is exactly [`crop_rows`](Self::crop_rows). Callers reach it
+    /// as [`Crop::Sampled`](crate::Crop::Sampled).
+    pub(crate) fn crop_rows_step(
+        &self,
+        rows: std::ops::Range<u32>,
+        step: u32,
+    ) -> Result<SampledBand> {
         let step = step.max(1);
         let per_piece = if self.is_tiled() {
             self.tile_size.map_or(1, |(_, h)| h.max(1))
@@ -476,7 +481,7 @@ impl FrameInfo {
         if self.is_tiled() {
             bail!(
                 InvalidInput,
-                "crop_rows_step is for stripped frames; a tiled frame narrows with crop()"
+                "Crop::Sampled is for stripped frames; a tiled frame narrows with Crop::Region"
             );
         }
 
@@ -555,10 +560,15 @@ impl FrameInfo {
     /// full-width rows.
     ///
     /// As with [`crop_rows`](Self::crop_rows), the result is an ordinary
-    /// [`FrameInfo`], so every reader, codec and predictor applies to it
+    /// [`FrameInfo`], so every read, codec and predictor applies to it
     /// unchanged; and it is snapped *outward*, so the caller must index against
-    /// the returned ranges rather than the ones it asked for.
-    pub fn crop(&self, cols: std::ops::Range<u32>, rows: std::ops::Range<u32>) -> Result<Region> {
+    /// the returned ranges rather than the ones it asked for. Callers reach it
+    /// as [`Crop::Region`](crate::Crop::Region).
+    pub(crate) fn crop(
+        &self,
+        cols: std::ops::Range<u32>,
+        rows: std::ops::Range<u32>,
+    ) -> Result<Region> {
         let Some((across, down, tw, th)) = self.tile_grid() else {
             // Stripped: rows only, full width.
             let band = self.crop_rows(rows)?;
@@ -638,7 +648,7 @@ impl FrameInfo {
     /// A view of just the strips covering `rows` — the same frame cropped to a
     /// horizontal band.
     ///
-    /// The point is that *every* reader then works on it unchanged. The band is
+    /// The point is that *every* read then works on it unchanged. The band is
     /// an ordinary [`FrameInfo`] with a smaller `height` and a slice of the
     /// strip table, so the codecs, the predictor undo, the chunky/planar
     /// gathers and the CMYK conversion all apply to it exactly as they do to a
@@ -654,8 +664,9 @@ impl FrameInfo {
     ///
     /// Errors if the strip table is too short to describe the frame — an
     /// untrusted file may say anything, and a band cut from a table that does
-    /// not add up would silently read the wrong pixels.
-    pub fn crop_rows(&self, rows: std::ops::Range<u32>) -> Result<RowBand> {
+    /// not add up would silently read the wrong pixels. Callers reach it as
+    /// [`Crop::Rows`](crate::Crop::Rows).
+    pub(crate) fn crop_rows(&self, rows: std::ops::Range<u32>) -> Result<RowBand> {
         // A tiled frame keeps a grid rather than a run of strips, so the slice
         // below would take the wrong pieces. Ask for every column instead and
         // let `crop` walk the grid.
@@ -742,8 +753,8 @@ impl FrameInfo {
 
     /// Bytes one sample occupies at this frame's bit depth, or an error for a
     /// depth this crate can't decode. 4-bit is *not* included: its samples are
-    /// sub-byte and take a dedicated unpacking path
-    /// (`decode::read_frame_u8`), never the byte-oriented one this feeds.
+    /// sub-byte and take a dedicated unpacking path (`decode/core.rs`'s 4-bit
+    /// reader), never the byte-oriented one this feeds.
     pub fn sample_bytes(&self) -> Result<usize> {
         match self.bits_per_sample {
             8 => Ok(1),
@@ -841,8 +852,8 @@ impl FrameInfo {
     /// bounds the image regardless of codec — no compression-ratio guesswork,
     /// and no false positives, because a well-formed frame always declares
     /// enough strips to cover its own rows (that is what makes it decodable).
-    /// Mirrors `decode::strip_dest_lens`'s row geometry, including the planar
-    /// case where a "row" is one sample plane's worth.
+    /// Mirrors the strip plan's row geometry (`decode/pieces.rs`), including
+    /// the planar case where a "row" is one sample plane's worth.
     pub(crate) fn strip_coverable_bytes(&self) -> Result<u64> {
         let sample_bytes = self.sample_bytes()? as u64;
         let per_row_samples = if self.is_planar() {
@@ -924,8 +935,8 @@ impl std::fmt::Debug for Bytes {
 #[non_exhaustive]
 pub struct TiffStack {
     /// The file's bytes — memory-mapped, owned, or shared with the caller (see
-    /// [`Bytes`]). Derefs to `&[u8]`, which is what every `read_*` function
-    /// takes.
+    /// [`Bytes`]). Derefs to `&[u8]`, which is what [`Frame::new`](crate::Frame::new)
+    /// takes; [`TiffStack::frame`] reads from it.
     pub data: Bytes,
     pub byte_order: ByteOrder,
     pub frames: Vec<FrameInfo>,
@@ -1127,6 +1138,8 @@ impl TiffStack {
             }
         }
 
+        repair_undersold_strips(&mut frames, mmap.len());
+
         // Everything above trusted the file's own numbers. Vet them once, here,
         // so every `FrameInfo` a caller can reach carries the invariants the
         // decoders rely on: a non-empty image, geometry that fits in `usize`,
@@ -1180,6 +1193,48 @@ impl TiffStack {
             description,
             flavor,
         })
+    }
+}
+
+/// Give a lone uncompressed strip whose StripByteCounts undersells its frame
+/// the length the frame needs, when the file holds that many bytes from the
+/// strip's offset on.
+///
+/// Writers do get this wrong — a zero from one that did not know the count,
+/// or a StripByteCounts entry that holds no values, one row's bytes from one
+/// that wrote the first row's — and libtiff reads such files: for a stripped,
+/// uncompressed frame of one strip whose count is short of its rows, it
+/// ignores the count and works the length out from the image ("Bogus
+/// StripByteCounts field, ignoring and calculating from imagelength"). So
+/// does this, once, here, so that every read of the frame agrees; before, the
+/// single-strip borrow alone trusted the frame over the count, and every other
+/// reader refused the frame as short. A strip whose bytes the file does not
+/// hold is left as it is, and fails as short. An IFD with no StripByteCounts
+/// tag at all is not repaired here: the open refuses it as malformed, though
+/// libtiff estimates that one too.
+fn repair_undersold_strips(frames: &mut [FrameInfo], file_len: usize) {
+    for f in frames.iter_mut() {
+        if f.is_tiled()
+            || f.compression != Compression::None
+            || f.strip_offsets.len() != 1
+            || f.strip_byte_counts.len() > 1
+        {
+            continue;
+        }
+        let Ok(need) = f.decoded_len() else { continue };
+        // A StripByteCounts entry with no values counts as one of zero.
+        let count = f.strip_byte_counts.first().copied().unwrap_or(0);
+        let offset = f.strip_offsets[0];
+        let need = need as u64;
+        if count >= need || offset == 0 {
+            continue;
+        }
+        if offset
+            .checked_add(need)
+            .is_some_and(|end| end <= file_len as u64)
+        {
+            f.strip_byte_counts = Strips::One(need);
+        }
     }
 }
 
@@ -1283,37 +1338,6 @@ fn expand_imagej_contiguous(frames: &mut Vec<FrameInfo>, n: usize, file_len: usi
             ..template.clone()
         })
         .collect();
-}
-
-impl TiffStack {
-    /// Touch every page of `frame`'s strip data so a subsequent decode doesn't
-    /// stall on page faults. First access to a memory-mapped page soft-faults,
-    /// which is cheap on Linux but costs real time on Windows; calling this
-    /// from a background thread (e.g. a decode-ahead worker) for the *next*
-    /// frame absorbs those faults off the latency-critical path. Purely a
-    /// performance hint — safe to skip, safe to repeat.
-    pub fn prefetch_frame(&self, frame: &FrameInfo) {
-        const PAGE: usize = 4096;
-        for (&off, &len) in frame
-            .strip_offsets
-            .iter()
-            .zip(frame.strip_byte_counts.iter())
-        {
-            let start = off as usize;
-            let end = start.saturating_add(len as usize).min(self.data.len());
-            let Some(strip) = self.data.get(start..end) else {
-                continue;
-            };
-            let mut i = 0;
-            while i < strip.len() {
-                std::hint::black_box(strip[i]);
-                i += PAGE;
-            }
-            if let Some(&last) = strip.last() {
-                std::hint::black_box(last);
-            }
-        }
-    }
 }
 
 fn frame_info_from_entries(

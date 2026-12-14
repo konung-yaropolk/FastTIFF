@@ -44,13 +44,8 @@ fn open_stack(path: PathBuf) -> anyhow::Result<Document> {
 /// Decode `frame` with exactly the channels in `enabled` switched on.
 fn decode(stack: &Document, frame: usize, enabled: &[bool]) -> Vec<Decoded> {
     let jobs = crate::prefetch::build_jobs(stack, frame, enabled);
-    crate::prefetch::decode_jobs(
-        &stack.tiff.data,
-        &stack.tiff.frames,
-        stack.tiff.byte_order,
-        &jobs,
-    )
-    .unwrap_or_else(|e| panic!("frame {frame} failed to decode: {e:#}"))
+    crate::prefetch::decode_owned(&stack.tiff, &jobs)
+        .unwrap_or_else(|e| panic!("frame {frame} failed to decode: {e:#}"))
 }
 
 fn as_u8(d: &Decoded) -> &Vec<u8> {
@@ -61,11 +56,21 @@ fn as_u8(d: &Decoded) -> &Vec<u8> {
 }
 
 /// What the four ink plates say each component should be, read straight from
-/// the library's raw per-sample readers — the ones this feature was required
-/// not to disturb.
+/// the library's raw per-sample reads — the ones this feature was required not
+/// to disturb.
 fn reference_rgb(stack: &Document, frame: usize) -> Vec<[u8; 3]> {
-    let f = &stack.tiff.frames[frame];
-    let raw = fast_tiff_lib::read_planes_u8(&stack.tiff.data, f, stack.tiff.byte_order).unwrap();
+    use fast_tiff_lib::units::Stored;
+    let f = stack.tiff.frame(frame).unwrap();
+    let n = f.plane_len(Stored(stack.tiff.byte_order)).unwrap();
+    let mut raw = vec![vec![0u8; n]; f.planes(Stored(stack.tiff.byte_order))];
+    let mut out: Vec<&mut [u8]> = raw.iter_mut().map(|p| &mut p[..]).collect();
+    f.read_into(
+        Stored(stack.tiff.byte_order),
+        0,
+        &mut out,
+        &mut fast_tiff_lib::DecodeScratch::new(),
+    )
+    .unwrap();
     assert_eq!(
         raw.len(),
         4,

@@ -89,13 +89,35 @@ fn expected(full: &[u16], roi: &Roi) -> Vec<u16> {
 fn check(rows_per_strip: u32, roi: Roi) {
     let bytes = write(rows_per_strip);
     let stack = TiffStack::from_bytes(bytes).unwrap();
-    let full =
-        fast_tiff_lib::read_planes_u16(&stack.data, &stack.frames[0], stack.byte_order, None)
+    let full = {
+        use fast_tiff_lib::units::Display;
+        let frame = stack.frame(0).unwrap();
+        let n = frame.plane_len(Display::default()).unwrap();
+        let mut planes = vec![vec![0u16; n]; frame.planes(Display::default())];
+        let mut out: Vec<&mut [u16]> = planes.iter_mut().map(|p| &mut p[..]).collect();
+        frame
+            .read_into(
+                Display::default(),
+                0,
+                &mut out,
+                &mut fast_tiff_lib::DecodeScratch::new(),
+            )
             .unwrap();
+        planes
+    };
     let jobs = job(&stack);
     let mut bands = BandCache::default();
-    let got =
-        window::assemble(&stack, &mut bands, 1, &jobs, &roi, 0, &CancelToken::never()).unwrap();
+    let got = window::assemble(
+        &stack,
+        &mut bands,
+        1,
+        &jobs,
+        &roi,
+        0,
+        &CancelToken::never(),
+        &mut crate::prefetch::ReadScratch::default(),
+    )
+    .unwrap();
 
     let want = expected(&full[0], &roi);
     let got = u16s(&got[0]);
@@ -251,8 +273,17 @@ fn the_stepped_and_contiguous_paths_agree() {
         let stack = TiffStack::from_bytes(write(rps)).unwrap();
         let jobs = job(&stack);
         let mut bands = BandCache::default();
-        let got =
-            window::assemble(&stack, &mut bands, 1, &jobs, &roi, 0, &CancelToken::never()).unwrap();
+        let got = window::assemble(
+            &stack,
+            &mut bands,
+            1,
+            &jobs,
+            &roi,
+            0,
+            &CancelToken::never(),
+            &mut crate::prefetch::ReadScratch::default(),
+        )
+        .unwrap();
         planes.push(u16s(&got[0]).to_vec());
     }
     assert_eq!(

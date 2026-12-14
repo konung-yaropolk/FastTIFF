@@ -8,8 +8,9 @@
 # lints ask for fixed in the same commit.
 #
 # Every workflow installs exactly this (`rustup toolchain install`, which reads
-# this file). The two exceptions name their nightly explicitly: the fuzz job
-# (`cargo +nightly fuzz`) and the Windows 7 release (`+nightly-2026-09-08`).
+# this file). The three exceptions name their nightly explicitly: the fuzz job
+# (`cargo +nightly fuzz`), the Miri job (`cargo +nightly miri`) and the
+# Windows 7 release (`+nightly-2026-09-08`).
 #
 # A `rustup override` set for this directory wins over this file; run
 # `rustup override unset` here to follow it.

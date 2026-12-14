@@ -6,6 +6,9 @@
 //! conversion and, just as importantly, the fact that adding it changed nothing
 //! about how the raw per-sample readers behave.
 
+use crate::common::reads;
+use fast_tiff_lib::units::{CmykRgb16, CmykRgb8, Stored};
+use fast_tiff_lib::Frame;
 use fast_tiff_lib::TiffStack;
 
 const TAG_IMAGE_WIDTH: u16 = 256;
@@ -254,7 +257,7 @@ fn cmyk_chunky_8bit_converts_to_rgb() {
         !frame.is_rgb(),
         "CMYK must not masquerade as photometric=2 RGB"
     );
-    let planes = fast_tiff_lib::read_planes_rgb_u8(&stack.data, frame, stack.byte_order).unwrap();
+    let planes = reads::all(&Frame::new(&stack.data, frame, stack.byte_order), CmykRgb8).unwrap();
     assert_swatches(&planes, "chunky 8-bit");
 }
 
@@ -272,10 +275,8 @@ fn cmyk_planar_matches_chunky() {
     ))
     .unwrap();
     assert!(planar.frames[0].is_planar());
-    let a = fast_tiff_lib::read_planes_rgb_u8(&chunky.data, &chunky.frames[0], chunky.byte_order)
-        .unwrap();
-    let b = fast_tiff_lib::read_planes_rgb_u8(&planar.data, &planar.frames[0], planar.byte_order)
-        .unwrap();
+    let a = reads::all(&chunky.frame(0).unwrap(), CmykRgb8).unwrap();
+    let b = reads::all(&planar.frame(0).unwrap(), CmykRgb8).unwrap();
     assert_eq!(a, b, "planar and chunky CMYK must decode identically");
     assert_swatches(&b, "planar 8-bit");
 }
@@ -290,7 +291,7 @@ fn cmyk_16bit_converts_to_rgb() {
         let frame = &stack.frames[0];
         assert!(frame.is_cmyk(), "{label}");
         let planes =
-            fast_tiff_lib::read_planes_rgb_u16(&stack.data, frame, stack.byte_order).unwrap();
+            reads::all(&Frame::new(&stack.data, frame, stack.byte_order), CmykRgb16).unwrap();
         let narrowed: Vec<Vec<u8>> = planes
             .iter()
             .map(|p| p.iter().map(|v| (v >> 8) as u8).collect())
@@ -307,10 +308,14 @@ fn single_plane_reads_match_the_batched_read() {
     let stack =
         TiffStack::from_bytes(build_cmyk_tiff(&swatch_planes(8), Layout::default())).unwrap();
     let frame = &stack.frames[0];
-    let batched = fast_tiff_lib::read_planes_rgb_u8(&stack.data, frame, stack.byte_order).unwrap();
+    let batched = reads::all(&Frame::new(&stack.data, frame, stack.byte_order), CmykRgb8).unwrap();
     for (c, want) in batched.iter().enumerate() {
-        let one =
-            fast_tiff_lib::read_plane_rgb_u8(&stack.data, frame, stack.byte_order, c).unwrap();
+        let one = reads::plane(
+            &Frame::new(&stack.data, frame, stack.byte_order),
+            CmykRgb8,
+            c,
+        )
+        .unwrap();
         assert_eq!(
             &one, want,
             "component {c} differs between the single and batched reads"
@@ -323,9 +328,9 @@ fn single_plane_reads_match_the_batched_read() {
     ))
     .unwrap();
     let wf = &wide.frames[0];
-    let batched16 = fast_tiff_lib::read_planes_rgb_u16(&wide.data, wf, wide.byte_order).unwrap();
+    let batched16 = reads::all(&Frame::new(&wide.data, wf, wide.byte_order), CmykRgb16).unwrap();
     for (c, want) in batched16.iter().enumerate() {
-        let one = fast_tiff_lib::read_plane_rgb_u16(&wide.data, wf, wide.byte_order, c).unwrap();
+        let one = reads::plane(&Frame::new(&wide.data, wf, wide.byte_order), CmykRgb16, c).unwrap();
         assert_eq!(
             &one, want,
             "16-bit component {c} differs between the single and batched reads"
@@ -344,7 +349,7 @@ fn cmyk_with_extra_sample_still_converts() {
     let frame = &stack.frames[0];
     assert_eq!(frame.samples_per_pixel, 5);
     assert!(frame.is_cmyk());
-    let rgb = fast_tiff_lib::read_planes_rgb_u8(&stack.data, frame, stack.byte_order).unwrap();
+    let rgb = reads::all(&Frame::new(&stack.data, frame, stack.byte_order), CmykRgb8).unwrap();
     assert_swatches(&rgb, "5-sample");
 }
 
@@ -364,7 +369,7 @@ fn separated_with_non_cmyk_inkset_is_not_converted() {
     assert_eq!(frame.ink_set, 2);
     assert!(!frame.is_cmyk(), "InkSet=2 is not CMYK");
 
-    let err = fast_tiff_lib::read_planes_rgb_u8(&stack.data, frame, stack.byte_order)
+    let err = reads::all(&Frame::new(&stack.data, frame, stack.byte_order), CmykRgb8)
         .unwrap_err()
         .to_string();
     assert!(
@@ -374,9 +379,12 @@ fn separated_with_non_cmyk_inkset_is_not_converted() {
 
     // ...but the inks themselves still read, so nothing is lost.
     assert_eq!(
-        fast_tiff_lib::read_planes_u8(&stack.data, frame, stack.byte_order)
-            .unwrap()
-            .len(),
+        reads::all(
+            &Frame::new(&stack.data, frame, stack.byte_order),
+            Stored(stack.byte_order)
+        )
+        .unwrap()
+        .len(),
         4
     );
 }
@@ -401,7 +409,7 @@ fn cmyk_gate_rejects_depths_and_formats_the_conversion_cannot_handle() {
         let frame = &stack.frames[0];
         assert_eq!(frame.photometric, 5, "{label}: still a Separated frame");
         assert!(!frame.is_cmyk(), "{label} must not pass the CMYK gate");
-        let err = fast_tiff_lib::read_planes_rgb_u8(&stack.data, frame, stack.byte_order)
+        let err = reads::all(&Frame::new(&stack.data, frame, stack.byte_order), CmykRgb8)
             .unwrap_err()
             .to_string();
         assert!(
@@ -411,11 +419,11 @@ fn cmyk_gate_rejects_depths_and_formats_the_conversion_cannot_handle() {
     }
 }
 
-/// The compatibility guarantee behind this whole feature. `read_planes_u8` is
-/// documented as "one plane per sample" and is relied on by the viewer's plane
-/// addressing and by the fuzz target, so on a CMYK frame it must still hand
-/// back the four untouched ink plates. If this test ever fails, the conversion
-/// leaked into the raw path and every existing caller changed behaviour.
+/// The compatibility guarantee behind this whole feature. A `Stored` read is
+/// one plane per sample, which the viewer's plane addressing relies on, so a
+/// read of every plane of a CMYK frame must still hand back the four untouched
+/// ink plates. If this test ever fails, the conversion leaked into the raw path
+/// and every existing caller changed behaviour.
 #[test]
 fn raw_readers_still_return_untouched_ink_planes() {
     let stack =
@@ -423,7 +431,11 @@ fn raw_readers_still_return_untouched_ink_planes() {
     let frame = &stack.frames[0];
     assert!(frame.is_cmyk());
 
-    let raw = fast_tiff_lib::read_planes_u8(&stack.data, frame, stack.byte_order).unwrap();
+    let raw = reads::all(
+        &Frame::new(&stack.data, frame, stack.byte_order),
+        Stored(stack.byte_order),
+    )
+    .unwrap();
     assert_eq!(
         raw.len(),
         4,
@@ -437,7 +449,12 @@ fn raw_readers_still_return_untouched_ink_planes() {
     // Single-plane addressing is unchanged too — including plane 3, which the
     // converting reader has no equivalent of.
     assert_eq!(
-        fast_tiff_lib::read_plane_u8(&stack.data, frame, stack.byte_order, 3).unwrap(),
+        reads::plane(
+            &Frame::new(&stack.data, frame, stack.byte_order),
+            Stored(stack.byte_order),
+            3
+        )
+        .unwrap(),
         raw[3]
     );
 }
@@ -452,7 +469,7 @@ fn converting_readers_refuse_frames_with_too_few_inks() {
     let stack = TiffStack::from_bytes(build_cmyk_tiff(&planes, Layout::default())).unwrap();
     let frame = &stack.frames[0];
     assert!(!frame.is_cmyk());
-    let err = fast_tiff_lib::read_planes_rgb_u8(&stack.data, frame, stack.byte_order)
+    let err = reads::all(&Frame::new(&stack.data, frame, stack.byte_order), CmykRgb8)
         .unwrap_err()
         .to_string();
     assert!(
@@ -522,13 +539,17 @@ fn written_cmyk_reads_back_as_cmyk() {
         );
 
         // The plates come back byte-identical...
-        let raw = fast_tiff_lib::read_planes_u8(&stack.data, frame, stack.byte_order).unwrap();
+        let raw = reads::all(
+            &Frame::new(&stack.data, frame, stack.byte_order),
+            Stored(stack.byte_order),
+        )
+        .unwrap();
         for (i, plane) in raw.iter().enumerate() {
             let want: Vec<u8> = planes[i].iter().map(|&v| v as u8).collect();
             assert_eq!(plane, &want, "{label}: ink plane {i}");
         }
         // ...and convert to the colours the swatches call for.
-        let rgb = fast_tiff_lib::read_planes_rgb_u8(&stack.data, frame, stack.byte_order).unwrap();
+        let rgb = reads::all(&Frame::new(&stack.data, frame, stack.byte_order), CmykRgb8).unwrap();
         assert_swatches(&rgb, label);
     }
 }

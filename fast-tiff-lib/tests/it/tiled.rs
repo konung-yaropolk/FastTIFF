@@ -27,6 +27,9 @@
 use crate::common;
 use common::open_tiff;
 
+use crate::common::reads;
+use fast_tiff_lib::units::{Display, Stored};
+use fast_tiff_lib::{Crop, Frame};
 use std::path::{Path, PathBuf};
 
 const W: usize = 100;
@@ -71,8 +74,11 @@ fn check(name: &str, spp: usize, sixteen_bit: bool) {
     let g_of = |p: usize, i: usize| if planar { p * W * H + i } else { i * spp + p };
 
     if sixteen_bit {
-        let planes =
-            fast_tiff_lib::read_planes_u16(&stack.data, frame, stack.byte_order, None).unwrap();
+        let planes = reads::all(
+            &Frame::new(&stack.data, frame, stack.byte_order),
+            Display::default(),
+        )
+        .unwrap();
         assert_eq!(planes.len(), spp, "{name}: plane count");
         for (p, plane) in planes.iter().enumerate() {
             assert_eq!(plane.len(), W * H, "{name}: plane {p} size");
@@ -80,7 +86,11 @@ fn check(name: &str, spp: usize, sixteen_bit: bool) {
             assert_eq!(plane, &want, "{name}: plane {p}");
         }
     } else {
-        let planes = fast_tiff_lib::read_planes_u8(&stack.data, frame, stack.byte_order).unwrap();
+        let planes = reads::all(
+            &Frame::new(&stack.data, frame, stack.byte_order),
+            Stored(stack.byte_order),
+        )
+        .unwrap();
         assert_eq!(planes.len(), spp, "{name}: plane count");
         for (p, plane) in planes.iter().enumerate() {
             assert_eq!(plane.len(), W * H, "{name}: plane {p} size");
@@ -127,11 +137,16 @@ fn a_tiled_frame_crops_on_both_axes() {
         return;
     };
     let stack = open_tiff(&path).unwrap();
-    let frame = &stack.frames[0];
-    let full = fast_tiff_lib::read_planes_u16(&stack.data, frame, stack.byte_order, None).unwrap();
+    let frame = stack.frame(0).unwrap();
+    let full = reads::all(&frame, Display::default()).unwrap();
 
     // A window in the middle, deliberately not on tile boundaries.
-    let region = frame.crop(20..50, 20..50).unwrap();
+    let (cropped, region) = frame
+        .crop(Crop::Region {
+            cols: 20..50,
+            rows: 20..50,
+        })
+        .unwrap();
     assert!(
         region.cols.start <= 20 && region.cols.end >= 50,
         "columns must cover the request"
@@ -143,16 +158,15 @@ fn a_tiled_frame_crops_on_both_axes() {
     assert_eq!(region.cols.start % 16, 0, "snapped to the tile grid");
     assert_eq!(region.rows.start % 16, 0);
     assert!(
-        region.frame.width < frame.width,
+        cropped.info().width < frame.info().width,
         "a tiled crop should narrow the columns too, got {} of {}",
-        region.frame.width,
-        frame.width
+        cropped.info().width,
+        frame.info().width
     );
 
-    let cut =
-        fast_tiff_lib::read_planes_u16(&stack.data, &region.frame, stack.byte_order, None).unwrap();
-    let cw = region.frame.width as usize;
-    for y in 0..region.frame.height as usize {
+    let cut = reads::all(&cropped, Display::default()).unwrap();
+    let cw = cropped.info().width as usize;
+    for y in 0..cropped.info().height as usize {
         let src = (region.rows.start as usize + y) * W + region.cols.start as usize;
         assert_eq!(
             &cut[0][y * cw..y * cw + cw],
@@ -169,20 +183,25 @@ fn cropping_to_everything_keeps_the_frame_intact() {
         return;
     };
     let stack = open_tiff(&path).unwrap();
-    let frame = &stack.frames[0];
-    let region = frame.crop(0..frame.width, 0..frame.height).unwrap();
-    assert_eq!(region.cols, 0..frame.width);
-    assert_eq!(region.rows, 0..frame.height);
-    assert!(region.frame.is_tiled());
+    let frame = stack.frame(0).unwrap();
+    let (w, h) = (frame.info().width, frame.info().height);
+    let (cropped, region) = frame
+        .crop(Crop::Region {
+            cols: 0..w,
+            rows: 0..h,
+        })
+        .unwrap();
+    assert_eq!(region.cols, 0..w);
+    assert_eq!(region.rows, 0..h);
+    assert!(cropped.info().is_tiled());
     assert_eq!(
-        region.frame.strip_offsets.len(),
-        frame.strip_offsets.len(),
+        cropped.info().strip_offsets.len(),
+        frame.info().strip_offsets.len(),
         "all tiles kept"
     );
 
-    let a = fast_tiff_lib::read_planes_u16(&stack.data, frame, stack.byte_order, None).unwrap();
-    let b =
-        fast_tiff_lib::read_planes_u16(&stack.data, &region.frame, stack.byte_order, None).unwrap();
+    let a = reads::all(&frame, Display::default()).unwrap();
+    let b = reads::all(&cropped, Display::default()).unwrap();
     assert_eq!(a, b);
 }
 
@@ -197,8 +216,11 @@ fn a_tile_table_that_does_not_describe_the_grid_is_refused() {
     let stack = open_tiff(&path).unwrap();
     let mut frame = stack.frames[0].clone();
     frame.strip_offsets.truncate(frame.strip_offsets.len() - 1);
-    let err = fast_tiff_lib::read_planes_u16(&stack.data, &frame, stack.byte_order, None)
-        .unwrap_err()
-        .to_string();
+    let err = reads::all(
+        &Frame::new(&stack.data, &frame, stack.byte_order),
+        Display::default(),
+    )
+    .unwrap_err()
+    .to_string();
     assert!(err.contains("tile table"), "unhelpful error: {err}");
 }

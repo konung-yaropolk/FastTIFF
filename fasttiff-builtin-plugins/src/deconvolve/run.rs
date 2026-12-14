@@ -39,8 +39,8 @@ use super::grid::{self, Edge, Grid, Operator};
 use super::{heading, load_psf, Psf, MAX_WORKING_BYTES, MENU};
 use crate::shared::{in_new_window, target, Store, Stored};
 use fasttiff_plugin_api::{
-    HostContext, ImageSpec, ImageStream, Outcome, ParamDecl, ParamKind, Params, Plane, PlaneData,
-    Plugin, PluginError, PluginInfo,
+    HostContext, HostContextExt, ImageSpec, ImageStream, Outcome, ParamDecl, ParamKind, Params,
+    Plane, PlaneData, Plugin, PluginError, PluginInfo,
 };
 
 /// Deconvolve the open stack.

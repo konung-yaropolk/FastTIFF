@@ -3,10 +3,12 @@
 //! the writer emits is exactly what the reader consumes.
 
 use super::*;
-use crate::decode::{read_frame_f32, read_frame_u16, read_frame_u8, read_plane_u8};
 use crate::ifd::{self, ByteOrder};
 use crate::index::{FrameInfo, SampleFormat};
 use crate::metadata::{DisplayMode, StackMetaWrite};
+use crate::test_reads as reads;
+use crate::units::{Display, File, Stored};
+use crate::{DecodeScratch, Frame};
 use std::io::Cursor;
 
 /// Write `frames` through a fully-configured writer into an in-memory buffer.
@@ -128,12 +130,15 @@ fn uncompressed_u16_is_the_readers_zero_copy_layout() {
     let bytes = w.finish().unwrap().into_inner();
 
     let (frames, order) = parse_frames(&bytes);
-    let decoded = read_frame_u16(&bytes, &frames[0], order, None).unwrap();
-    assert_eq!(decoded.as_ref(), &pixels[..]);
-    // Single uncompressed native-order strip: the reader borrows, no decode.
+    let mut out = Vec::new();
+    let (decoded, _) = Frame::new(&bytes, &frames[0], order)
+        .read(Display::default(), 0, &mut out, &mut DecodeScratch::new())
+        .unwrap();
+    assert_eq!(&*decoded, &pixels[..]);
+    // Single uncompressed native-order strip: the read borrows, no decode.
     #[cfg(target_endian = "little")]
     assert!(
-        matches!(decoded, std::borrow::Cow::Borrowed(_)),
+        decoded.is_source(),
         "uncompressed single-strip output must hit the reader's zero-copy path"
     );
 }
@@ -171,9 +176,14 @@ fn all_codecs_roundtrip_with_and_without_predictor() {
             let bytes = write_stack(opts, std::slice::from_ref(&data));
             let (frames, order) = parse_frames(&bytes);
             assert_eq!(frames[0].strip_offsets.len(), 3, "{compression:?}");
-            let decoded = read_frame_u16(&bytes, &frames[0], order, None).unwrap();
+            let decoded = reads::plane(
+                &Frame::new(&bytes, &frames[0], order),
+                Display::default(),
+                0,
+            )
+            .unwrap();
             assert_eq!(
-                decoded.as_ref(),
+                &decoded[..],
                 &pixels[..],
                 "roundtrip failed for {compression:?}, predictor={predictor}"
             );
@@ -191,8 +201,8 @@ fn packbits_handles_long_runs_and_literals() {
     let opts = WriterOptions::new(300, 1, SampleType::U8).compression(Compression::PackBits);
     let bytes = write_stack(opts, &[row.clone()]);
     let (frames, order) = parse_frames(&bytes);
-    let decoded = read_frame_u8(&bytes, &frames[0], order).unwrap();
-    assert_eq!(decoded.as_ref(), &row[..]);
+    let decoded = reads::stored_frame(&Frame::new(&bytes, &frames[0], order), order).unwrap();
+    assert_eq!(&decoded[..], &row[..]);
 }
 
 #[test]
@@ -206,11 +216,11 @@ fn chunky_rgb8_reads_back_per_plane() {
         "spp=3 chunky must be tagged photometric=RGB"
     );
     assert_eq!(
-        read_plane_u8(&bytes, &frames[0], order, 0).unwrap(),
+        reads::plane(&Frame::new(&bytes, &frames[0], order), Stored(order), 0).unwrap(),
         vec![10, 40]
     );
     assert_eq!(
-        read_plane_u8(&bytes, &frames[0], order, 2).unwrap(),
+        reads::plane(&Frame::new(&bytes, &frames[0], order), Stored(order), 2).unwrap(),
         vec![30, 60]
     );
 }
@@ -227,8 +237,8 @@ fn f32_frames_roundtrip_bit_exact() {
     let bytes = w.finish().unwrap().into_inner();
     let (frames, order) = parse_frames(&bytes);
     assert_eq!(frames[0].sample_format, SampleFormat::Float);
-    let decoded = read_frame_f32(&bytes, &frames[0], order).unwrap();
-    assert_eq!(decoded.as_ref(), &pixels[..]);
+    let decoded = reads::plane(&Frame::new(&bytes, &frames[0], order), File, 0).unwrap();
+    assert_eq!(&decoded[..], &pixels[..]);
 }
 
 #[test]
@@ -241,8 +251,13 @@ fn signed_i16_maps_into_display_space_like_imagej() {
     let bytes = write_stack(opts, &[data]);
     let (frames, order) = parse_frames(&bytes);
     assert_eq!(frames[0].sample_format, SampleFormat::SignedInt);
-    let decoded = read_frame_u16(&bytes, &frames[0], order, None).unwrap();
-    assert_eq!(decoded.as_ref(), &[32696, 32768, 33646, 0]);
+    let decoded = reads::plane(
+        &Frame::new(&bytes, &frames[0], order),
+        Display::default(),
+        0,
+    )
+    .unwrap();
+    assert_eq!(&decoded[..], &[32696, 32768, 33646, 0]);
 }
 
 #[test]
@@ -303,9 +318,9 @@ fn predictor_covers_all_sample_widths_and_floats() {
     let bytes = write_stack(opts, &[data]);
     let (frames, order) = parse_frames(&bytes);
     assert_eq!(frames[0].predictor, 2, "integer data gets predictor 2");
-    let decoded = read_frame_f32(&bytes, &frames[0], order).unwrap();
+    let decoded = reads::plane(&Frame::new(&bytes, &frames[0], order), File, 0).unwrap();
     let expected: Vec<f32> = ints.iter().map(|&v| v as f32).collect();
-    assert_eq!(decoded.as_ref(), &expected[..]);
+    assert_eq!(&decoded[..], &expected[..]);
 
     // f32: Predictor 3 (TechNote 3 floating-point differencing), compressed
     // and uncompressed — uncompressed also proves the reader's zero-copy fast
@@ -319,18 +334,23 @@ fn predictor_covers_all_sample_widths_and_floats() {
         let bytes = write_stack(opts, std::slice::from_ref(&data));
         let (frames, order) = parse_frames(&bytes);
         assert_eq!(frames[0].predictor, 3, "float data gets predictor 3");
-        let decoded = read_frame_f32(&bytes, &frames[0], order).unwrap();
-        assert_eq!(decoded.as_ref(), &floats[..], "{compression:?}");
+        let decoded = reads::plane(&Frame::new(&bytes, &frames[0], order), File, 0).unwrap();
+        assert_eq!(&decoded[..], &floats[..], "{compression:?}");
     }
 
-    // Predictor without compression on u16: the read_frame_u16 zero-copy fast
-    // path must also step aside and undo the differencing.
+    // Predictor without compression on u16: the zero-copy borrow must step
+    // aside and undo the differencing.
     let pixels: Vec<u16> = vec![100, 105, 90, 200, 1000, 999];
     let opts = WriterOptions::new(3, 2, SampleType::U16).predictor(true);
     let bytes = write_stack(opts, &[le_bytes_u16(&pixels)]);
     let (frames, order) = parse_frames(&bytes);
-    let decoded = read_frame_u16(&bytes, &frames[0], order, None).unwrap();
-    assert_eq!(decoded.as_ref(), &pixels[..]);
+    let decoded = reads::plane(
+        &Frame::new(&bytes, &frames[0], order),
+        Display::default(),
+        0,
+    )
+    .unwrap();
+    assert_eq!(&decoded[..], &pixels[..]);
 
     // Chunky RGB16 + predictor + LZW: differencing must stride by
     // samples-per-pixel so each color plane differences independently.
@@ -341,17 +361,32 @@ fn predictor_covers_all_sample_widths_and_floats() {
         .predictor(true);
     let bytes = write_stack(opts, &[le_bytes_u16(&rgb)]);
     let (frames, order) = parse_frames(&bytes);
-    let red = crate::decode::read_plane_u16(&bytes, &frames[0], order, None, 0).unwrap();
+    let red = reads::plane(
+        &Frame::new(&bytes, &frames[0], order),
+        Display::default(),
+        0,
+    )
+    .unwrap();
     assert_eq!(red, vec![1000, 1010, 990]);
-    let blue = crate::decode::read_plane_u16(&bytes, &frames[0], order, None, 2).unwrap();
+    let blue = reads::plane(
+        &Frame::new(&bytes, &frames[0], order),
+        Display::default(),
+        2,
+    )
+    .unwrap();
     assert_eq!(blue, vec![3000, 3020, 2980]);
     // The batched planes reader fuses the predictor undo into its gather —
     // it must agree exactly with the unfused per-plane reads.
-    let planes = crate::decode::read_planes_u16(&bytes, &frames[0], order, None).unwrap();
+    let planes = reads::all(&Frame::new(&bytes, &frames[0], order), Display::default()).unwrap();
     for (p, _plane) in planes.iter().enumerate().take(3) {
         assert_eq!(
             planes[p],
-            crate::decode::read_plane_u16(&bytes, &frames[0], order, None, p).unwrap(),
+            reads::plane(
+                &Frame::new(&bytes, &frames[0], order),
+                Display::default(),
+                p
+            )
+            .unwrap(),
             "fused vs unfused predictor-2 plane {p}"
         );
     }
@@ -364,12 +399,12 @@ fn predictor_covers_all_sample_widths_and_floats() {
         .predictor(true);
     let bytes = write_stack(opts, &[rgb8]);
     let (frames, order) = parse_frames(&bytes);
-    let planes = crate::decode::read_planes_u8(&bytes, &frames[0], order).unwrap();
+    let planes = reads::all(&Frame::new(&bytes, &frames[0], order), Stored(order)).unwrap();
     assert_eq!(planes[0], vec![10, 14, 9]);
     for (p, _plane) in planes.iter().enumerate().take(3) {
         assert_eq!(
             planes[p],
-            crate::decode::read_plane_u8(&bytes, &frames[0], order, p).unwrap(),
+            reads::plane(&Frame::new(&bytes, &frames[0], order), Stored(order), p).unwrap(),
             "fused vs unfused 8-bit predictor-2 plane {p}"
         );
     }
@@ -392,9 +427,9 @@ fn f64_frames_downcast_to_f32() {
     let (frames, order) = parse_frames(&bytes);
     assert_eq!(frames[0].bits_per_sample, 64);
     assert_eq!(frames[0].sample_format, SampleFormat::Float);
-    let decoded = read_frame_f32(&bytes, &frames[0], order).unwrap();
+    let decoded = reads::plane(&Frame::new(&bytes, &frames[0], order), File, 0).unwrap();
     let expected: Vec<f32> = pixels.iter().map(|&v| v as f32).collect();
-    assert_eq!(decoded.as_ref(), &expected[..]);
+    assert_eq!(&decoded[..], &expected[..]);
 }
 
 #[test]
@@ -408,9 +443,14 @@ fn u64_i64_rescale_into_display_space() {
     let (frames, order) = parse_frames(&bytes);
     assert_eq!(frames[0].bits_per_sample, 64);
     assert_eq!(frames[0].sample_format, SampleFormat::UnsignedInt);
-    let decoded = read_frame_u16(&bytes, &frames[0], order, None).unwrap();
+    let decoded = reads::plane(
+        &Frame::new(&bytes, &frames[0], order),
+        Display::default(),
+        0,
+    )
+    .unwrap();
     // 250/1000 -> 16384, 500/1000 -> 32768 (round-half-up), 1000 -> 65535.
-    assert_eq!(decoded.as_ref(), &[0, 16384, 32768, 65535]);
+    assert_eq!(&decoded[..], &[0, 16384, 32768, 65535]);
 
     // Signed 64-bit: values span negatives; the same auto-range applies.
     let signed: [i64; 4] = [-2_000_000_000_000, -1_000_000_000_000, 0, 2_000_000_000_000];
@@ -418,9 +458,14 @@ fn u64_i64_rescale_into_display_space() {
     let bytes = write_stack(WriterOptions::new(4, 1, SampleType::I64), &[data]);
     let (frames, order) = parse_frames(&bytes);
     assert_eq!(frames[0].sample_format, SampleFormat::SignedInt);
-    let decoded = read_frame_u16(&bytes, &frames[0], order, None).unwrap();
+    let decoded = reads::plane(
+        &Frame::new(&bytes, &frames[0], order),
+        Display::default(),
+        0,
+    )
+    .unwrap();
     // Range is [-2e12, 2e12] (span 4e12): -1e12 -> 0.25 -> 16384, 0 -> 0.5 -> 32768.
-    assert_eq!(decoded.as_ref(), &[0, 16384, 32768, 65535]);
+    assert_eq!(&decoded[..], &[0, 16384, 32768, 65535]);
 }
 
 #[test]
@@ -440,9 +485,9 @@ fn predictor_roundtrips_64bit_int_and_float() {
         frames[0].predictor, 2,
         "64-bit integer data gets predictor 2"
     );
-    let decoded = read_frame_f32(&bytes, &frames[0], order).unwrap();
+    let decoded = reads::plane(&Frame::new(&bytes, &frames[0], order), File, 0).unwrap();
     let expected: Vec<f32> = ints.iter().map(|&v| v as f32).collect();
-    assert_eq!(decoded.as_ref(), &expected[..]);
+    assert_eq!(&decoded[..], &expected[..]);
 
     // 64-bit float: Predictor 3 (TechNote 3), compressed and uncompressed.
     // Multiples of 0.25 downcast to f32 losslessly, so a byte-plane slip in the
@@ -456,9 +501,9 @@ fn predictor_roundtrips_64bit_int_and_float() {
         let bytes = write_stack(opts, std::slice::from_ref(&data));
         let (frames, order) = parse_frames(&bytes);
         assert_eq!(frames[0].predictor, 3, "64-bit float data gets predictor 3");
-        let decoded = read_frame_f32(&bytes, &frames[0], order).unwrap();
+        let decoded = reads::plane(&Frame::new(&bytes, &frames[0], order), File, 0).unwrap();
         let expected: Vec<f32> = floats.iter().map(|&v| v as f32).collect();
-        assert_eq!(decoded.as_ref(), &expected[..], "{compression:?}");
+        assert_eq!(&decoded[..], &expected[..], "{compression:?}");
     }
 }
 
@@ -472,7 +517,12 @@ fn unknown_predictor_errors_instead_of_garbage() {
     );
     let (mut frames, order) = parse_frames(&bytes);
     frames[0].predictor = 9;
-    assert!(read_frame_u16(&bytes, &frames[0], order, None).is_err());
+    assert!(reads::plane(
+        &Frame::new(&bytes, &frames[0], order),
+        Display::default(),
+        0
+    )
+    .is_err());
 }
 
 #[test]
@@ -531,8 +581,8 @@ fn classic_stays_classic_and_forced_bigtiff_roundtrips() {
     let (frames, order) = parse_frames(&bytes);
     assert_eq!(frames.len(), 2);
     for f in &frames {
-        let decoded = read_frame_u16(&bytes, f, order, None).unwrap();
-        assert_eq!(decoded.as_ref(), &pixels[..]);
+        let decoded = reads::plane(&Frame::new(&bytes, f, order), Display::default(), 0).unwrap();
+        assert_eq!(&decoded[..], &pixels[..]);
     }
 
     // BigTIFF works with the whole codec/predictor machinery too.
@@ -542,8 +592,13 @@ fn classic_stays_classic_and_forced_bigtiff_roundtrips() {
         .predictor(true);
     let bytes = write_stack(opts, &[le_bytes_u16(&pixels)]);
     let (frames, order) = parse_frames(&bytes);
-    let decoded = read_frame_u16(&bytes, &frames[0], order, None).unwrap();
-    assert_eq!(decoded.as_ref(), &pixels[..]);
+    let decoded = reads::plane(
+        &Frame::new(&bytes, &frames[0], order),
+        Display::default(),
+        0,
+    )
+    .unwrap();
+    assert_eq!(&decoded[..], &pixels[..]);
 }
 
 #[test]
@@ -560,12 +615,13 @@ fn compression_level_knob_roundtrips() {
             .compression_level(level);
         let bytes = write_stack(opts, std::slice::from_ref(&data));
         let (frames, order) = parse_frames(&bytes);
-        let decoded = read_frame_u16(&bytes, &frames[0], order, None).unwrap();
-        assert_eq!(
-            decoded.as_ref(),
-            &pixels[..],
-            "{compression:?} level {level}"
-        );
+        let decoded = reads::plane(
+            &Frame::new(&bytes, &frames[0], order),
+            Display::default(),
+            0,
+        )
+        .unwrap();
+        assert_eq!(&decoded[..], &pixels[..], "{compression:?} level {level}");
     }
 }
 
@@ -593,7 +649,7 @@ fn four_sample_chunky_declares_extra_samples() {
     // And the 4th plane still reads back.
     let (frames, order) = parse_frames(&bytes);
     assert_eq!(
-        read_plane_u8(&bytes, &frames[0], order, 3).unwrap(),
+        reads::plane(&Frame::new(&bytes, &frames[0], order), Stored(order), 3).unwrap(),
         vec![4, 8]
     );
 }

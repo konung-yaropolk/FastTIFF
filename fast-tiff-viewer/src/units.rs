@@ -12,7 +12,7 @@
 //! which looks like a contrast setting rather than a units bug.
 //!
 //! So a window now has one unit: the file's own, what
-//! [`read_plane_f32`](fast_tiff_lib::read_plane_f32) returns. An 8-bit
+//! a [`File`](fast_tiff_lib::units::File) read gives. An 8-bit
 //! channel's window is in `0..=255`, a signed 16-bit one's can be negative, a
 //! float one's is in the data's own values. That is the unit the sliders move
 //! in, the labels show, a plugin is handed and a measurement is made in.

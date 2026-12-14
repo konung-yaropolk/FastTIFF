@@ -6,9 +6,12 @@
 //! is checked as `anyhow`'s `{:#}` would print it: written out from
 //! `source()`, so that this crate needs no dev-dependency on anyhow.
 
+use crate::common::reads;
+use fast_tiff_lib::units::{CmykRgb8, Display, File, Stored};
+use fast_tiff_lib::Frame;
 use fast_tiff_lib::{
-    read_frame_f32, read_frame_u16, read_plane_u8, Compression, Error, ErrorKind, FrameInfo,
-    SampleFormat, SampleType, StackMetaWrite, TiffStack, TiffWriter, WriterOptions,
+    Compression, Error, ErrorKind, FrameInfo, SampleFormat, SampleType, StackMetaWrite, TiffStack,
+    TiffWriter, WriterOptions,
 };
 use std::io::{self, Cursor, Seek, SeekFrom, Write};
 
@@ -99,7 +102,12 @@ fn a_compression_this_library_has_no_code_for_is_unsupported() {
     let stack = TiffStack::from_bytes(with_compression(7)).expect("it indexes");
     let f = &stack.frames[0];
     assert_eq!(f.compression, Compression::Other(7));
-    let e = read_frame_u16(&stack.data, f, stack.byte_order, None).unwrap_err();
+    let e = reads::plane(
+        &Frame::new(&stack.data, f, stack.byte_order),
+        Display::default(),
+        0,
+    )
+    .unwrap_err();
     assert_eq!(e.kind(), ErrorKind::Unsupported);
     assert_eq!(e.to_string(), "unsupported TIFF compression scheme: 7");
 }
@@ -123,18 +131,28 @@ fn a_sample_format_this_library_does_not_read_is_unsupported() {
         rows_per_strip: 2,
     };
     let data = [0u8; 8];
-    let e = read_frame_f32(&data, &frame, fast_tiff_lib::ByteOrder::Little).unwrap_err();
+    let e = reads::plane(
+        &Frame::new(&data, &frame, fast_tiff_lib::ByteOrder::Little),
+        File,
+        0,
+    )
+    .unwrap_err();
     assert_eq!(e.kind(), ErrorKind::Unsupported);
     assert_eq!(
         e.to_string(),
-        "read_plane_f32 does not read 16-bit floating-point samples"
+        "a File read takes no 16-bit floating-point samples"
     );
     let twelve = FrameInfo {
         bits_per_sample: 12,
         sample_format: SampleFormat::UnsignedInt,
         ..frame
     };
-    let e = read_frame_u16(&data, &twelve, fast_tiff_lib::ByteOrder::Little, None).unwrap_err();
+    let e = reads::plane(
+        &Frame::new(&data, &twelve, fast_tiff_lib::ByteOrder::Little),
+        Display::default(),
+        0,
+    )
+    .unwrap_err();
     assert_eq!(e.kind(), ErrorKind::Unsupported);
     assert_eq!(e.to_string(), "unsupported bits_per_sample: 12");
 }
@@ -142,7 +160,7 @@ fn a_sample_format_this_library_does_not_read_is_unsupported() {
 #[test]
 fn zstd_is_unavailable_only_without_its_feature() {
     let stack = TiffStack::from_bytes(with_compression(50000)).expect("it indexes");
-    let got = read_frame_u16(&stack.data, &stack.frames[0], stack.byte_order, None);
+    let got = reads::plane(&stack.frame(0).unwrap(), Display::default(), 0);
     let write = TiffWriter::new(
         Cursor::new(Vec::new()),
         WriterOptions::new(2, 2, SampleType::U8).compression(Compression::Zstd),
@@ -314,13 +332,16 @@ fn misusing_the_writer_is_invalid_input() {
         "no frames were written — a TIFF needs at least one image"
     );
 
-    // A reader for a depth the frame does not have.
+    // A read the frame does not have: a CMYK conversion of a gray frame, and
+    // a plane past the last.
     let stack = TiffStack::from_bytes(stack_bytes(Compression::None)).unwrap();
-    let e = read_plane_u8(&stack.data, &stack.frames[0], stack.byte_order, 0).unwrap_err();
+    let e = reads::plane(&stack.frame(0).unwrap(), CmykRgb8, 0).unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::InvalidInput);
+    let e = reads::plane(&stack.frame(0).unwrap(), Stored(stack.byte_order), 1).unwrap_err();
     assert_eq!(e.kind(), ErrorKind::InvalidInput);
 
-    // 4-bit samples, which the 8-bit and float readers give as they are and
-    // the 16-bit display reader does not widen: the wrong reader, too.
+    // 4-bit samples, which Stored and File reads give as they are and a
+    // Display read does not widen: the wrong units, too.
     let four = FrameInfo {
         width: 4,
         height: 2,
@@ -340,15 +361,14 @@ fn misusing_the_writer_is_invalid_input() {
     let data = [0x01u8, 0x23, 0x45, 0x67];
     let order = fast_tiff_lib::ByteOrder::Little;
     assert_eq!(
-        &read_plane_u8(&data, &four, order, 0).unwrap()[..],
+        &reads::plane(&Frame::new(&data, &four, order), Stored(order), 0).unwrap()[..],
         &[0, 1, 2, 3, 4, 5, 6, 7]
     );
-    let e = read_frame_u16(&data, &four, order, None).unwrap_err();
+    let e = reads::plane(&Frame::new(&data, &four, order), Display::default(), 0).unwrap_err();
     assert_eq!(e.kind(), ErrorKind::InvalidInput);
     assert_eq!(
         e.to_string(),
-        "read_plane_u16 does not read 4-bit samples; read_plane_u8 and read_plane_f32 give \
-         them as they are"
+        "a Display read takes no 4-bit samples; Stored and File reads give them as they are"
     );
 }
 
@@ -377,7 +397,12 @@ fn a_size_past_the_address_space_is_too_large() {
         e.to_string(),
         "frame geometry overflows address space: 2147483648x2147483648 x 4 sample(s)/px"
     );
-    let e = read_frame_u16(&[0u8; 64], &frame, fast_tiff_lib::ByteOrder::Little, None).unwrap_err();
+    let e = reads::plane(
+        &Frame::new(&[0u8; 64], &frame, fast_tiff_lib::ByteOrder::Little),
+        Display::default(),
+        0,
+    )
+    .unwrap_err();
     assert_eq!(e.kind(), ErrorKind::TooLarge);
 
     // The writer asked for such a frame says the same.

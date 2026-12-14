@@ -10,7 +10,7 @@ This looks at the comments of source files and manifests, and at the whole of
 Markdown files. It collects every token that looks like a path to a file in the
 repository, and reports the ones that resolve to nothing. A reference resolves
 if it names a tracked file or directory relative to the file it is in, to that
-file's crate, or to the repository root. A bare file name (`decode.rs`)
+file's crate, or to the repository root. A bare file name (`encode.rs`)
 resolves if any tracked file has that name.
 
 Standard library only, so it runs wherever CI has a Python 3.
@@ -33,6 +33,8 @@ EXTS = ('rs', 'toml', 'md', 'yml', 'yaml', 'sh', 'py', 'wgsl', 'h', 'json',
 ALLOWED = {
     # Not files at all: the documentation host.
     'docs.rs',
+    # The install tree inside a Linux package (FastTIFF/packaging/arch).
+    'usr',
     # Generated: by the Flatpak build, and by the example code that names them.
     'generated-sources.json', 'flatpak-cargo-generator.py', 'recording.txt',
     # C headers: the system's, libtiff's (built from source by the bench), and

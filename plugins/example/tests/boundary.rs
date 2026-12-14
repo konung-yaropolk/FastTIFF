@@ -33,7 +33,7 @@
 
 use fast_tiff_viewer::plugins::{self, library, Origin, Registry};
 use fasttiff_plugin_api::{
-    Confidence, ExportRequest, Exporter, HostContext, ImageResult, ImportHost, ImportRequest,
+    Confidence, ExportRequest, Exporter, HostContextExt, ImageResult, ImportHost, ImportRequest,
     Importer, Outcome, ParamKind, ParamValue, Params, PixelType, Plane, PlaneData, Plugin, Roi,
     SelectionKind, Shape, StackInfo, VolumeMode, VolumeView,
 };

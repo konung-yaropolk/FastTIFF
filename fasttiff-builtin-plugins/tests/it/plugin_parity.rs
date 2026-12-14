@@ -313,7 +313,7 @@ fn crop_same_both_ways(s: &Document) {
     let mut whole = Vec::new();
     for (i, plane) in img.planes.iter().enumerate() {
         let (c, z, t) = (i % C, (i / C) % Z, i / (C * Z));
-        fasttiff_plugin_api::HostContext::read_plane_f32(
+        fasttiff_plugin_api::HostContextExt::read_plane_f32(
             &mut host(s),
             fasttiff_plugin_api::Plane::new(c, z, t),
             &mut whole,

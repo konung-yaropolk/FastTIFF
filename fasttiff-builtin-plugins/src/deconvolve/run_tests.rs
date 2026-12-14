@@ -769,14 +769,14 @@ impl HostContext for Streaming<'_> {
     fn stack_info(&self) -> &fasttiff_plugin_api::StackInfo {
         self.inner.stack_info()
     }
-    fn read_plane_u16(&mut self, p: Plane, out: &mut Vec<u16>) -> Result<(), PluginError> {
-        self.inner.read_plane_u16(p, out)
+    fn read_plane_u16_into(&mut self, p: Plane, out: &mut [u16]) -> Result<(), PluginError> {
+        self.inner.read_plane_u16_into(p, out)
     }
-    fn read_plane_f32(&mut self, p: Plane, out: &mut Vec<f32>) -> Result<(), PluginError> {
+    fn read_plane_f32_into(&mut self, p: Plane, out: &mut [f32]) -> Result<(), PluginError> {
         if self.pushed.len() < p.t * self.per_timepoint {
             self.ahead = true;
         }
-        self.inner.read_plane_f32(p, out)
+        self.inner.read_plane_f32_into(p, out)
     }
     fn progress(&mut self, f: f32) -> bool {
         self.inner.progress(f)
@@ -836,7 +836,10 @@ fn a_streamed_run_is_the_whole_result_handed_back_in_order() {
             "shape {shape}: {out:?}"
         );
         assert_eq!(streaming.spec, Some(whole.spec()), "shape {shape}");
-        assert_eq!(streaming.pushed, whole.planes, "shape {shape}: the planes differ");
+        assert_eq!(
+            streaming.pushed, whole.planes,
+            "shape {shape}: the planes differ"
+        );
         // 0 is the default (along Z here), 1 plane by plane, 2 along time.
         assert_eq!(
             streaming.ahead,

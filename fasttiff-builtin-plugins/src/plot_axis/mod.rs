@@ -15,7 +15,7 @@
 //!
 //! The file's own sample values: 0..255 for an 8-bit file, 0..65535 for a
 //! 16-bit one, the stated number for float or signed data. That is what
-//! [`HostContext::read_plane_f32`] promises, and it is deliberately *not* the
+//! [`HostContextExt::read_plane_f32`] promises, and it is deliberately *not* the
 //! display's units — a trace rescaled by the contrast slider would move when
 //! the slider did while the specimen sat still.
 //!
@@ -27,8 +27,8 @@
 //! its own opinion as a measurement.
 
 use fasttiff_plugin_api::{
-    HostContext, ImageInfo, Outcome, ParamDecl, ParamKind, Params, Plane, Plot, Plugin,
-    PluginError, PluginInfo, Roi, SelectionKind, Series,
+    HostContext, HostContextExt, ImageInfo, Outcome, ParamDecl, ParamKind, Params, Plane, Plot,
+    Plugin, PluginError, PluginInfo, Roi, SelectionKind, Series,
 };
 
 /// An axis a trace can run along.
