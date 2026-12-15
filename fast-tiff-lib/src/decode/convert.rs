@@ -149,36 +149,6 @@ pub(crate) fn f16_to_f32_bits(h: u16) -> u32 {
     bits | sign
 }
 
-/// Reads one 32-bit sample as `f32`, interpreting the 4 bytes per the frame's
-/// sample format (IEEE float, signed, or unsigned integer) and byte order.
-pub(super) fn sample_f32(chunk: &[u8], file_order: ByteOrder, format: SampleFormat) -> f32 {
-    let arr: [u8; 4] = chunk[..4].try_into().unwrap();
-    match (format, file_order) {
-        (SampleFormat::Float, ByteOrder::Little) => f32::from_le_bytes(arr),
-        (SampleFormat::Float, ByteOrder::Big) => f32::from_be_bytes(arr),
-        (SampleFormat::SignedInt, ByteOrder::Little) => i32::from_le_bytes(arr) as f32,
-        (SampleFormat::SignedInt, ByteOrder::Big) => i32::from_be_bytes(arr) as f32,
-        (SampleFormat::UnsignedInt, ByteOrder::Little) => u32::from_le_bytes(arr) as f32,
-        (SampleFormat::UnsignedInt, ByteOrder::Big) => u32::from_be_bytes(arr) as f32,
-    }
-}
-
-/// Reads one 64-bit sample as `f32` — the 8-byte sibling of [`sample_f32`]
-/// (f64/i64/u64 per the sample format, downcast to f32). Values outside f32's
-/// range become ±inf, which the auto-range fold treats as non-finite; this
-/// precision loss is inherent to displaying 64-bit data through an f32 GPU path.
-pub(super) fn sample_f32_64(chunk: &[u8], file_order: ByteOrder, format: SampleFormat) -> f32 {
-    let arr: [u8; 8] = chunk[..8].try_into().unwrap();
-    match (format, file_order) {
-        (SampleFormat::Float, ByteOrder::Little) => f64::from_le_bytes(arr) as f32,
-        (SampleFormat::Float, ByteOrder::Big) => f64::from_be_bytes(arr) as f32,
-        (SampleFormat::SignedInt, ByteOrder::Little) => i64::from_le_bytes(arr) as f32,
-        (SampleFormat::SignedInt, ByteOrder::Big) => i64::from_be_bytes(arr) as f32,
-        (SampleFormat::UnsignedInt, ByteOrder::Little) => u64::from_le_bytes(arr) as f32,
-        (SampleFormat::UnsignedInt, ByteOrder::Big) => u64::from_be_bytes(arr) as f32,
-    }
-}
-
 /// Smallest and largest finite values, folded in order. `(0, 1)` when there
 /// is no usable range — empty, all-NaN or constant data — so nothing
 /// downstream divides by a zero-width window.
@@ -283,14 +253,17 @@ pub(super) fn minmax_f32(values: &[f32]) -> (f32, f32) {
 /// [`with_wide`] or [`with_sample`] (`f32`), [`with_wide64`] or
 /// [`with_sample64`] (`f64`) has
 /// specialised for the width, format and byte order: the choice made once per
-/// piece rather than once per sample, as [`contiguous_to_f32`] makes it.
+/// piece rather than once per sample.
 pub(super) trait WideKernel<V = f32> {
     type Out;
     fn run<const N: usize>(self, read: impl Fn(&[u8; N]) -> V + Copy) -> Self::Out;
 }
 
 /// Run `kernel` with the reader for `sample_bytes`-wide samples of `format` in
-/// `order` — exactly [`sample_f32`] and [`sample_f32_64`]'s reading, one arm each.
+/// `order`, one arm each: 4 bytes or 8, read as what they are (IEEE float,
+/// signed or unsigned integer) and rounded to the nearest `f32`. A double
+/// outside `f32`'s range becomes ±inf, which the range fold treats as
+/// non-finite; that loss is inherent to showing 64-bit data through `f32`.
 #[inline(always)]
 pub(super) fn with_wide<K: WideKernel>(
     sample_bytes: usize,
@@ -485,7 +458,8 @@ pub(super) fn display_wide(
 /// checked by `require_file_samples`. A half float is exact in `f32`.
 ///
 /// One loop per depth, sign and byte order, each a plain map from a fixed-size
-/// chunk, so the conversion vectorizes rather than branching per sample.
+/// chunk, so the conversion vectorizes rather than branching per sample. The
+/// loops of the 32- and 64-bit depths are [`with_wide`]'s.
 pub(super) fn contiguous_to_f32(
     src: &[u8],
     bits: u16,
@@ -508,8 +482,17 @@ pub(super) fn contiguous_to_f32(
         (16, Float, _) => halves_to_f32(src, order, out),
         (16, _, ByteOrder::Little) => run::<2>(src, out, |c| u16::from_le_bytes(c) as f32),
         (16, _, ByteOrder::Big) => run::<2>(src, out, |c| u16::from_be_bytes(c) as f32),
-        (64, _, _) => run::<8>(src, out, |c| sample_f32_64(&c, order, format)),
-        _ => run::<4>(src, out, |c| sample_f32(&c, order, format)),
+        _ => with_wide(
+            bits as usize / 8,
+            format,
+            order,
+            Gather {
+                src,
+                base: 0,
+                stride: 1,
+                dst: out,
+            },
+        ),
     }
 }
 
@@ -591,8 +574,9 @@ pub(super) fn file_f64(
 
 /// The samples of plane `base` of `stride` samples per pixel, from `src`
 /// into `dst` through the reader [`with_sample`] or [`with_sample64`] chose.
-/// [`File`](crate::units::File) comes here only for a strided gather (its
-/// contiguous runs take [`contiguous_to_f32`]); `FileF64` for both. The
+/// [`File`](crate::units::File) comes here for a strided gather and for the
+/// contiguous runs of 32- and 64-bit samples ([`contiguous_to_f32`] has the
+/// other depths' loops); `FileF64` for every read. The
 /// strided loop steps over fixed-size chunks of a slice bounded once,
 /// rather than indexing `src` per sample: that leaves no bounds check in the
 /// loop for the optimiser to keep or drop as inlining elsewhere happens to go
