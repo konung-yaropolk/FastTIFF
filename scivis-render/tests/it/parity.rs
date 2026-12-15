@@ -297,6 +297,49 @@ fn the_backends_composite_an_image_alike() {
     }
 }
 
+/// A float channel's window is in its data's own units, which may all lie
+/// within a fraction of one: scaled down, samples and window alike, a float
+/// channel draws the picture it drew. Both backends floored every window's
+/// span at 1, one step of an integer texture, so a window of 0.001 drew a
+/// thousandth of the contrast it was set to.
+#[test]
+fn a_float_channel_is_drawn_alike_at_any_scale() {
+    let _gpu = headless::exclusive();
+    let Some((gpu, gl)) = both() else { return };
+    let channels = scene::image();
+    // A power of two, so the scaled floats are the same to the last bit.
+    const DOWN: f32 = 1.0 / 65536.0;
+    let mut small = scene::image();
+    for c in &mut small {
+        if let scene::Samples::F32(samples) = &mut c.samples {
+            samples.iter_mut().for_each(|v| *v *= DOWN);
+            c.min *= DOWN;
+            c.max *= DOWN;
+        }
+    }
+    for view in &VIEWS {
+        for (backend, full, scaled) in [
+            (
+                "wgpu",
+                wgpu_image(gpu, &channels, view),
+                wgpu_image(gpu, &small, view),
+            ),
+            (
+                "glow",
+                glow_image(&gl, &channels, view),
+                glow_image(&gl, &small, view),
+            ),
+        ] {
+            assert!(scene::lit(&full.rgba) > 0.02, "{backend}: nothing is lit");
+            assert!(
+                full.rgba == scaled.rgba,
+                "{backend}, {}: the floats scaled down draw another picture",
+                view.name
+            );
+        }
+    }
+}
+
 // --- 3D volume -----------------------------------------------------------
 
 /// Where the camera is, and the size of the picture it takes.

@@ -464,6 +464,7 @@ fn a_subsampled_volume_is_said_on_the_status_line() {
         max_3d_size: 64,
         unorm16: true,
         float32: false,
+        half_floats: true,
     };
     // Maximized, so the window keeps its size, with room for the line.
     let mut h = Headless::new(Target::Desktop)

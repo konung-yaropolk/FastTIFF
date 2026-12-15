@@ -436,7 +436,7 @@ impl ViewerApp {
                     // can't keep up; Serial/Threaded force it off/on. Threaded
                     // decode only ever kicks in for compressed frames (parallel
                     // strip decompression) or wide 32-/64-bit frames (parallel
-                    // per-pixel rescale/cast). 8- and 16-bit uncompressed frames
+                    // per-pixel conversion to f32). 8- and 16-bit uncompressed frames
                     // decode zero-copy or with an unthreaded copy, so the control
                     // has no effect and is hidden for them.
                     let threadable = loaded.tiff().frames.first().is_some_and(|f| {

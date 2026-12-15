@@ -1164,6 +1164,70 @@ fn a_signed_8_bit_window_is_in_sample_units_both_ways() {
     assert_eq!(declared_range(bytes), ("-10".into(), "100".into()));
 }
 
+/// A half-float stack's range is in its values, as a 32-bit float one's is,
+/// and not in the bits they are stored as: a stack running from -1.5 to 4.0
+/// opens on that and is saved with it, and reopens on a window the user set.
+#[test]
+fn a_half_float_window_is_saved_in_the_values_it_is_over() {
+    // -1.5, 0.0, 0.25, 1.0 and 4.0.
+    const HALVES: [u16; 5] = [0xbe00, 0x0000, 0x3400, 0x3c00, 0x4400];
+    let opts = WriterOptions::new(16, 16, SampleType::F16).metadata(StackMetaWrite::new(1, 1));
+    let mut w = TiffWriter::new(Cursor::new(Vec::new()), opts).unwrap();
+    let px: Vec<u8> = (0..256)
+        .flat_map(|i| HALVES[i % HALVES.len()].to_ne_bytes())
+        .collect();
+    w.write_frame_bytes(&px).unwrap();
+    let bytes = w.finish().unwrap().into_inner();
+    let mut s = Document::from_bytes(bytes, "half.tif".into(), false).unwrap();
+    assert_eq!(s.display.settings()[0].window, Window::new(-1.5, 4.0));
+    let bytes = save_to_bytes(&SaveSource::of(&s), &mut |_| true).unwrap();
+    assert_eq!(declared_range(bytes), ("-1.5".into(), "4".into()));
+
+    s.display.set_window(0, Window::new(0.25, 0.75));
+    let bytes = save_to_bytes(&SaveSource::of(&s), &mut |_| true).unwrap();
+    assert_eq!(
+        declared_range(bytes.clone()),
+        ("0.25".into(), "0.75".into())
+    );
+    let back = Document::from_bytes(bytes, "again.tif".into(), false).unwrap();
+    assert_eq!(back.display.settings()[0].window, Window::new(0.25, 0.75));
+}
+
+/// A 32-bit integer stack's range is in its values too, whole numbers past
+/// what 16 bits hold among them: not a place on a 16-bit scale its texture no
+/// longer has. It reopens on the window the user set, and a range read from
+/// such a file is the one it opens on.
+#[test]
+fn a_wide_integer_window_is_saved_in_its_values() {
+    for st in [SampleType::U32, SampleType::I32] {
+        let opts = WriterOptions::new(16, 16, st).metadata(StackMetaWrite::new(1, 1));
+        let mut w = TiffWriter::new(Cursor::new(Vec::new()), opts).unwrap();
+        // 0 to 255,000 in steps of 1,000.
+        let px: Vec<u8> = (0..256u32).flat_map(|i| (i * 1000).to_ne_bytes()).collect();
+        w.write_frame_bytes(&px).unwrap();
+        let bytes = w.finish().unwrap().into_inner();
+        let mut s = Document::from_bytes(bytes, "wide.tif".into(), false).unwrap();
+        assert_eq!(s.display.settings()[0].window, Window::new(0.0, 255_000.0));
+        let bytes = save_to_bytes(&SaveSource::of(&s), &mut |_| true).unwrap();
+        assert_eq!(
+            declared_range(bytes),
+            ("0".into(), "255000".into()),
+            "{st:?}"
+        );
+
+        s.display.set_window(0, Window::new(70_000.0, 123_456.0));
+        let bytes = save_to_bytes(&SaveSource::of(&s), &mut |_| true).unwrap();
+        assert_eq!(
+            declared_range(bytes.clone()),
+            ("70000".into(), "123456".into()),
+            "{st:?}"
+        );
+        let back = Document::from_bytes(bytes, "again.tif".into(), false).unwrap();
+        let w = back.display.settings()[0].window;
+        assert_eq!(w, Window::new(70_000.0, 123_456.0), "{st:?}");
+    }
+}
+
 #[cfg(all(feature = "mmap", not(target_arch = "wasm32")))]
 #[test]
 fn scratch_copy_commits_only_after_the_last_chunk() {

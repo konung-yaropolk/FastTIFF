@@ -19,33 +19,52 @@ const GLOW: VolumeCaps = VolumeCaps {
     max_3d_size: 2048,
     unorm16: true,
     float32: true,
+    half_floats: false,
 };
 
 /// What the wgpu backend reports on a device with
-/// `TEXTURE_FORMAT_16BIT_NORM` (most desktops), and without (WebGL, some
-/// mobile GPUs). It never asks for `FLOAT32_FILTERABLE`.
+/// `TEXTURE_FORMAT_16BIT_NORM` and without `FLOAT32_FILTERABLE`, with both
+/// (most desktops), and with neither (WebGL, some mobile GPUs). It keeps
+/// float volumes as half floats either way.
 const WGPU: VolumeCaps = VolumeCaps {
     max_3d_size: 2048,
     unorm16: true,
     float32: false,
+    half_floats: true,
+};
+const WGPU_FLOAT32: VolumeCaps = VolumeCaps {
+    float32: true,
+    ..WGPU
 };
 const WGPU_NO_UNORM16: VolumeCaps = VolumeCaps {
     unorm16: false,
     ..WGPU
 };
 
-const KINDS: [VolumeKind; 3] = [VolumeKind::U8, VolumeKind::U16, VolumeKind::F32];
+const KINDS: [VolumeKind; 4] = [
+    VolumeKind::U8,
+    VolumeKind::U16,
+    VolumeKind::F32,
+    VolumeKind::F32Wide,
+];
 
-/// Each backend's `volume_texel_format` as it was, kind by kind.
+/// Each backend's `volume_texel_format` as it was, kind by kind; and a wide
+/// float volume as a full float wherever the device filters one, a half float
+/// where none does.
 #[test]
 fn each_backend_stores_a_volume_as_it_did() {
     use TexelFormat::*;
     let table = |caps: VolumeCaps| KINDS.map(|k| caps.texel_format(k));
-    assert_eq!(table(GLOW), [Unorm8, Unorm16, Float32], "glow");
-    assert_eq!(table(WGPU), [Unorm8, Unorm16, Float16], "wgpu");
+    assert_eq!(table(GLOW), [Unorm8, Unorm16, Float32, Float32], "glow");
+    assert_eq!(table(WGPU), [Unorm8, Unorm16, Float16, Float16], "wgpu");
+    assert_eq!(
+        table(WGPU_FLOAT32),
+        [Unorm8, Unorm16, Float16, Float32],
+        "wgpu with 32-bit float filtering"
+    );
     assert_eq!(
         table(WGPU_NO_UNORM16),
-        [Unorm8, Float16, Float16],
+        [Unorm8, Float16, Float16, Float16],
         "wgpu without 16-bit norm"
     );
 }
@@ -65,6 +84,7 @@ fn an_upload_is_held_to_what_the_device_stores() {
     for (caps, refused) in [
         (GLOW, vec![Float16]),
         (WGPU, vec![Float32]),
+        (WGPU_FLOAT32, vec![]),
         (WGPU_NO_UNORM16, vec![Unorm16, Float32]),
     ] {
         for format in [Unorm8, Unorm16, Float16, Float32] {
@@ -143,20 +163,24 @@ fn upload_volumes_packs_as_the_device_stores() {
     let voxels = (w * h * d) as usize;
     let u16s = vec![0u8; voxels * 2];
     let f32s = vec![0u8; voxels * 4];
-    for (caps, want) in [
-        (GLOW, TexelFormat::Float32),
-        (WGPU, TexelFormat::Float16),
-        (WGPU_NO_UNORM16, TexelFormat::Float16),
+    for (caps, wide, want) in [
+        (GLOW, false, TexelFormat::Float32),
+        (WGPU, false, TexelFormat::Float16),
+        (WGPU_FLOAT32, false, TexelFormat::Float16),
+        (WGPU_FLOAT32, true, TexelFormat::Float32),
+        (WGPU_NO_UNORM16, true, TexelFormat::Float16),
     ] {
         let mut r = Packs {
             caps,
             uploaded: None,
         };
-        // A 16-bit and a float channel: float is what they have in common.
-        let channels = [
-            (VolumeKind::U16, u16s.clone()),
-            (VolumeKind::F32, f32s.clone()),
-        ];
+        // A 16-bit and a float channel: float is what they have in common,
+        // and wide float when the float is.
+        let float = match wide {
+            true => VolumeKind::F32Wide,
+            false => VolumeKind::F32,
+        };
+        let channels = [(VolumeKind::U16, u16s.clone()), (float, f32s.clone())];
         r.upload_volumes(w, h, d, &channels).expect("uploads");
         let (layout, bricks) = r.uploaded.expect("uploaded");
         assert_eq!(

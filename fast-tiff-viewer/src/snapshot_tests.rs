@@ -165,30 +165,55 @@ fn a_disabled_channel_contributes_nothing() {
     );
 }
 
-/// The window's span has a one-unit floor, copied from the shader. A window
-/// dragged shut would otherwise divide by something near zero; with the floor it
-/// behaves as a one-unit window, which is a hard threshold at `min`.
+/// The floor on an integer texture's window, and on a float one's.
+const INT: f32 = 1.0;
+const FLOAT: f32 = 1e-30;
+
+/// The window's span has a one-unit floor on an integer texture, copied from
+/// the shader. A window dragged shut would otherwise divide by something near
+/// zero; with the floor it behaves as a one-unit window, which is a hard
+/// threshold at `min`.
 #[test]
 fn a_shut_window_becomes_a_one_unit_threshold_rather_than_a_division_by_zero() {
-    assert_eq!(windowed(100.0, 100.0, 100.0), 0.0, "at the threshold");
-    assert_eq!(windowed(101.0, 100.0, 100.0), 1.0, "one unit above it");
-    assert_eq!(windowed(99.0, 100.0, 100.0), 0.0, "below it");
+    assert_eq!(span_floor(ChannelKind::Int8), INT);
+    assert_eq!(span_floor(ChannelKind::Int16), INT);
+    assert_eq!(windowed(100.0, 100.0, 100.0, INT), 0.0, "at the threshold");
+    assert_eq!(windowed(101.0, 100.0, 100.0, INT), 1.0, "one unit above it");
+    assert_eq!(windowed(99.0, 100.0, 100.0, INT), 0.0, "below it");
     assert!(
-        windowed(1e9, 5.0, 5.0).is_finite(),
+        windowed(1e9, 5.0, 5.0, INT).is_finite(),
         "a shut window must not produce an infinity"
     );
     // Inverted handles are the same floor, not a negative span.
-    assert_eq!(windowed(50.0, 100.0, 0.0), 0.0, "inverted, below min");
-    assert!(windowed(150.0, 100.0, 0.0).is_finite());
+    assert_eq!(windowed(50.0, 100.0, 0.0, INT), 0.0, "inverted, below min");
+    assert!(windowed(150.0, 100.0, 0.0, INT).is_finite());
+}
+
+/// A float texture holds the data's own values, and a whole unit of those may
+/// be far more than there is: a window of 0.25..0.75 is half a unit wide and
+/// is drawn as that, not as 0.25..1.25. Shut, it is a threshold too. The
+/// floor is the one the shader uses.
+#[test]
+fn a_float_window_may_be_narrower_than_one() {
+    assert_eq!(span_floor(ChannelKind::Float), FLOAT);
+    assert!(
+        scivis_render::shaders::composite_wgsl().contains("const FLOAT_SPAN_FLOOR: f32 = 1e-30;"),
+        "the shader's floor is another"
+    );
+    assert_eq!(windowed(0.5, 0.25, 0.75, FLOAT), 0.5);
+    assert_eq!(windowed(0.75, 0.25, 0.75, FLOAT), 1.0);
+    assert_eq!(windowed(0.25, 0.25, 0.25, FLOAT), 0.0, "shut, at it");
+    assert_eq!(windowed(0.26, 0.25, 0.25, FLOAT), 1.0, "shut, above it");
+    assert_eq!(windowed(0.24, 0.25, 0.25, FLOAT), 0.0, "shut, below it");
 }
 
 /// Clamped at both ends, so a sample outside the window saturates instead of
 /// running past the LUT.
 #[test]
 fn samples_outside_the_window_saturate() {
-    assert_eq!(windowed(-1000.0, 0.0, 100.0), 0.0);
-    assert_eq!(windowed(1000.0, 0.0, 100.0), 1.0);
-    assert_eq!(windowed(50.0, 0.0, 100.0), 0.5);
+    assert_eq!(windowed(-1000.0, 0.0, 100.0, INT), 0.0);
+    assert_eq!(windowed(1000.0, 0.0, 100.0, INT), 1.0);
+    assert_eq!(windowed(50.0, 0.0, 100.0, INT), 0.5);
 }
 
 /// The LUT ends are exact. The sampler clamps to edge, so `t = 0` is the first
@@ -423,7 +448,7 @@ fn whole_frame_oracle(stack: &Document) -> Snapshot {
             let Some(value) = sample(data, i) else {
                 break;
             };
-            let rgb = lut_sample(lut, windowed(value, min, max));
+            let rgb = lut_sample(lut, windowed(value, min, max, span_floor(s.kind())));
             for (o, v) in out.iter_mut().zip(rgb) {
                 *o += v;
             }
@@ -473,6 +498,20 @@ fn oracle_stack(sample: SampleType, channels: usize, spp: u16) -> Document {
             SampleType::F32 => {
                 let px: Vec<f32> = (0..n).map(|i| value(i) as f32 / 7.0 - 3.0).collect();
                 w.write_frame_f32(&px).expect("frame");
+            }
+            SampleType::I32 => {
+                // Rows climb, so a band's values are not the frame's.
+                let px: Vec<u8> = (0..n)
+                    .flat_map(|i| (i as i32 * 9_000 + value(i) as i32 - 70_000).to_ne_bytes())
+                    .collect();
+                w.write_frame_bytes(&px).expect("frame");
+            }
+            SampleType::F16 => {
+                // 0x3000 is 0.125 and 0x3bff just under 1.0, in order between.
+                let px: Vec<u8> = (0..n)
+                    .flat_map(|i| (0x3000 + value(i) as u16 * 12).to_ne_bytes())
+                    .collect();
+                w.write_frame_bytes(&px).expect("frame");
             }
             other => panic!("no fixture for {other:?}"),
         }
@@ -524,8 +563,11 @@ fn restrip(stack: &mut Document, layouts: &[(usize, u32)]) {
 /// Composed a band at a time, the image is byte for byte the one the whole
 /// frame composed at once gave: for several channels, through the
 /// accumulator, with one switched off; for one, with no accumulator; for RGB
-/// planes decoded together; for floats; for channels whose IFDs are laid out
-/// in strips of different heights, so their bands end on different rows. And
+/// planes decoded together; for floats, half and single, and 32-bit integers,
+/// drawn from their values whatever rows a band has (each band of an integer
+/// one used to be ranged on its own, and composed as if it were the frame);
+/// for channels whose IFDs are laid out in strips of different heights, so
+/// their bands end on different rows. And
 /// with decoded and composed bands of every height from one row to more than
 /// the frame.
 #[test]
@@ -540,6 +582,10 @@ fn the_banded_image_is_byte_identical_to_the_whole_frame_one() {
         ("one u8 channel", oracle_stack(SampleType::U8, 1, 1)),
         ("two f32 channels", oracle_stack(SampleType::F32, 2, 1)),
         ("chunky RGB", oracle_stack(SampleType::U8, 1, 3)),
+        ("two i32 channels", oracle_stack(SampleType::I32, 2, 1)),
+        ("one f16 channel", oracle_stack(SampleType::F16, 1, 1)),
+        ("chunky i32 RGB", oracle_stack(SampleType::I32, 1, 3)),
+        ("chunky f16 RGB", oracle_stack(SampleType::F16, 1, 3)),
         ("three u16 channels in strips of 2, 3 and 7 rows", {
             let mut s = oracle_stack(SampleType::U16, 3, 1);
             restrip(&mut s, &[(1, 3), (2, OH)]);
@@ -563,13 +609,15 @@ fn the_banded_image_is_byte_identical_to_the_whole_frame_one() {
         }
         assert_eq!(of_frame(stack).expect("compose"), want, "{name}");
     }
-    let layouts: Vec<u32> = cases[5].1.tiff.frames[..3]
+    let case = |name: &str| &cases.iter().find(|(n, _)| *n == name).expect("a case").1;
+    let restripped = case("three u16 channels in strips of 2, 3 and 7 rows");
+    let layouts: Vec<u32> = restripped.tiff.frames[..3]
         .iter()
         .map(|f| f.rows_per_strip)
         .collect();
     assert_eq!(layouts, [2, 3, OH], "the IFDs should disagree on strips");
     assert_eq!(
-        cases[4].1.display.channel_count(),
+        case("chunky RGB").display.channel_count(),
         3,
         "RGB has three planes"
     );

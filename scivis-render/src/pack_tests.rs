@@ -500,7 +500,7 @@ fn random_channel(
         VolumeKind::U16 => (0..voxels)
             .flat_map(|_| (rng.next() as u16).to_ne_bytes())
             .collect(),
-        VolumeKind::F32 => (0..voxels)
+        VolumeKind::F32 | VolumeKind::F32Wide => (0..voxels)
             .flat_map(|i| {
                 let r = rng.next();
                 let v = if nan_from.is_some_and(|from| i >= from) {
@@ -556,7 +556,12 @@ fn packing_is_bit_identical_to_the_per_voxel_packer() {
     ];
     let sizes = [(1, 1, 1), (2, 1, 1), (7, 5, 3), (33, 17, 19), (40, 20, 9)];
     for format in formats {
-        for kind in [VolumeKind::U8, VolumeKind::U16, VolumeKind::F32] {
+        for kind in [
+            VolumeKind::U8,
+            VolumeKind::U16,
+            VolumeKind::F32,
+            VolumeKind::F32Wide,
+        ] {
             for &dims in &sizes {
                 for channels in [1usize, 2, 3, 5, 6] {
                     let voxels = (dims.0 * dims.1 * dims.2) as usize;
@@ -579,6 +584,22 @@ fn packing_is_bit_identical_to_the_per_voxel_packer() {
                 }
             }
         }
+    }
+}
+
+/// Mixed channels are stored as the widest of their kinds, a wide float
+/// widest of all.
+#[test]
+fn the_common_kind_is_the_widest() {
+    use VolumeKind::*;
+    for (kinds, want) in [
+        (&[U8, U8][..], U8),
+        (&[U8, U16], U16),
+        (&[U16, F32, U8], F32),
+        (&[F32, F32Wide, U16], F32Wide),
+        (&[F32Wide, U8], F32Wide),
+    ] {
+        assert_eq!(common_kind(kinds), want, "{kinds:?}");
     }
 }
 

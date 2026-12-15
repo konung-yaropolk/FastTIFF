@@ -368,19 +368,21 @@ fn auto_fits_the_frame_on_screen_not_frame_zero() {
 }
 
 /// The histogram spans the union of *every* channel's track, so a window fitted
-/// on it can land outside the track of the one channel it belongs to. Both
-/// handles still have to end up somewhere the slider can draw them.
+/// on it can land outside the track of the one channel it belongs to. A float
+/// channel's track is only the part of its data seen so far, and the fit is to
+/// the frame on screen: the window stands where the data is, and the track
+/// widens to hold it, so the slider draws both handles there. Pulled back
+/// onto the old track, as it once was, both handles collapsed onto its end
+/// and the frame could not be shown at all.
 ///
 /// Reaching that case needs two channels. On a single-channel stack the shared
 /// axis and the channel's own track are the same range, so a fitted window is
-/// inside the track by construction and the clamp can never fire. Here channel
-/// 0 is dim at t0, which seeds it a narrow track, while channel 1 is bright and
-/// widens the shared axis; at t1 channel 0 jumps to channel 1's level, so the
-/// window fitted for it lands far past its own end. Clamped, both handles
-/// collapse onto the track end, and the empty-window fallback then opens the
-/// channel back up rather than leaving it showing nothing.
+/// inside the track by construction. Here channel 0 is dim at t0, which seeds
+/// it a narrow track, while channel 1 is bright and widens the shared axis; at
+/// t1 channel 0 jumps to channel 1's level, so the window fitted for it lands
+/// far past its own end.
 #[test]
-fn a_window_fitted_past_the_track_is_pulled_back_onto_it() {
+fn a_window_fitted_past_a_float_track_widens_it() {
     let mut stack = load(split_f32_stack(
         &[
             &[(1000., 1001.), (60000., 60001.)],
@@ -406,27 +408,28 @@ fn a_window_fitted_past_the_track_is_pulled_back_onto_it() {
 
     let s = stack.display().settings()[0];
     assert!(
-        s.window.lo >= bounds.lo && s.window.hi <= bounds.hi,
-        "handles left the track: {:?} is not inside {bounds:?}",
-        (s.window.lo, s.window.hi)
+        s.window.contains(60_000.0) && s.window.lo > bounds.hi,
+        "the window is fitted to frame 1, at 60000: {:?}",
+        s.window
     );
+    assert!(s.window.hi > s.window.lo, "the window must not be empty");
     assert!(
-        s.window.hi > s.window.lo,
-        "the window must not collapse to nothing"
+        s.bounds.contains(s.window.lo) && s.bounds.contains(s.window.hi),
+        "the track {:?} holds the window {:?}",
+        s.bounds,
+        s.window
     );
 }
 
-/// The low end of the track, clamped on its own.
+/// The low end, on its own: a window that straddles the start of a float
+/// channel's track keeps the low handle where the data is, below the old
+/// start, and the track widens down to it.
 ///
-/// The previous test pins the high clamp, but not this one: when a window falls
-/// entirely past one end, both handles land on that end, and the empty-window
-/// fallback rewrites them both — so dropping either clamp leaves the result
-/// unchanged. Only a window that *straddles* the track start separates them.
 /// Channel 0 is bright at t0 (a track starting well above zero) and half-dark
 /// at t1, so the window fitted for it reaches below its track while its upper
-/// handle stays legitimately inside.
+/// handle stays inside.
 #[test]
-fn the_low_handle_is_clamped_without_the_window_collapsing() {
+fn a_float_window_reaching_below_its_track_keeps_its_low_handle() {
     let mut stack = load(split_f32_stack(
         &[
             &[(50_000., 60_000.), (0., 65_535.)],
@@ -447,21 +450,19 @@ fn the_low_handle_is_clamped_without_the_window_collapsing() {
 
     let s = stack.display().settings()[0];
     assert!(
-        s.window.lo >= bounds.lo,
-        "the low handle fell off the track: {} < {}",
-        s.window.lo,
-        bounds.lo
+        s.window.lo < 1_000.0,
+        "the low handle is where frame 1's dark half is: {:?}",
+        s.window
     );
     assert!(
-        s.window.hi <= bounds.hi,
-        "the high handle fell off the track: {} > {}",
-        s.window.hi,
-        bounds.hi
+        s.window.contains(55_000.0) && s.window.hi < bounds.hi,
+        "the high handle is where frame 1's bright half is: {:?}",
+        s.window
     );
-    assert!(
-        s.window.hi > s.window.lo && s.window != bounds,
-        "this case should clamp one handle, not collapse to the fallback: {:?}",
-        (s.window.lo, s.window.hi)
+    assert_eq!(
+        s.bounds,
+        Window::new(s.window.lo, bounds.hi),
+        "the track widened down to the window"
     );
 }
 

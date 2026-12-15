@@ -248,7 +248,7 @@ pub fn volume_as(kind: VolumeKind) -> Vec<(VolumeKind, Vec<u8>)> {
                     .iter()
                     .flat_map(|&v| (v as u16 * 257).to_ne_bytes())
                     .collect(),
-                VolumeKind::F32 => voxels
+                VolumeKind::F32 | VolumeKind::F32Wide => voxels
                     .iter()
                     .flat_map(|&v| (v as f32 / 255.0).to_ne_bytes())
                     .collect(),

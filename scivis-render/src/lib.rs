@@ -101,8 +101,9 @@ pub fn brightest_lut_t(lut: &Lut) -> f32 {
 /// window/level units differ, which the host accounts for):
 ///   * `Int8` — `R8Uint`, raw unsigned 8-bit bytes (zero-copy, no widening).
 ///   * `Int16` — `R16Uint`, the default integer path (16-bit native, or 8-bit
-///     signed / 32-bit int rescaled into 0..65535 on the CPU).
-///   * `Float` — `R32F`, raw 32-bit float (window/level done on the GPU).
+///     signed widened into 0..65535 on the CPU).
+///   * `Float` — `R32F`, raw 32-bit float (window/level done on the GPU): any
+///     float, and integers too wide for 16 bits, as `f32`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ChannelKind {
     Int8,
@@ -140,13 +141,18 @@ impl From<ChannelKind> for VolumeKind {
 /// How the 3D volume's scalar samples are stored in its GPU texture. Chosen
 /// from channel 0's `ChannelKind` so the volume mirrors the 2D display:
 ///   * `U8` — `R8` unorm (8-bit source)
-///   * `U16` — `R16` unorm (16-bit source, or CPU-widened 8-bit/rescaled ints)
-///   * `F32` — a float texture (32-bit float source): `R32F` on glow, and a
-///     half float on wgpu, where full float is not filterable without an
-///     optional feature ([`VolumeCaps`] says which a device has). A builder
+///   * `U16` — `R16` unorm (16-bit source, or CPU-widened 8-bit)
+///   * `F32` — a float texture (a `Float` channel's source): `R32F` on glow, and a
+///     half float on wgpu, which keeps a float volume the same size on every
+///     device ([`VolumeCaps`] says how a device stores each kind). A builder
 ///     should normalize float samples to a span of about `0..=1` before
 ///     packing them, as the viewer does, since a half float holds nothing
 ///     past 65504.
+///   * `F32Wide` — floats that no span puts in a half float's range: the
+///     64-bit integers the FastTIFF viewer shows as floats, whose values can
+///     run past 65504 times any span they are normalized over. A full float
+///     wherever the device filters one, on either backend; a half float only
+///     where none does, and then a builder has to keep the values finite.
 ///
 /// Unlike the 2D integer path (which uses `usampler`, NEAREST-only), the volume
 /// uses *normalized* textures so trilinear interpolation is available.
@@ -155,6 +161,7 @@ pub enum VolumeKind {
     U8,
     U16,
     F32,
+    F32Wide,
 }
 
 /// Volume texture sampling: `Nearest` (crisp voxels), `Linear` (hardware

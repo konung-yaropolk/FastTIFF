@@ -237,11 +237,13 @@ fn volume_cases(doc: &Document, h: &mut Fnv) -> usize {
         max_3d_size: 2048,
         unorm16: true,
         float32: true,
+        half_floats: false,
     };
     let halves = VolumeCaps {
         max_3d_size: 2048,
         unorm16: false,
         float32: false,
+        half_floats: true,
     };
     let view = VolumeSettings::default();
     let inputs = VolumeInputs::default();
@@ -435,6 +437,18 @@ fn check_file(name: &str, bytes: &[u8]) -> (u64, usize) {
 /// stacks — now digest the file it writes where they digested a refusal.
 /// The rest of those rows was checked unchanged: B2's tree, with the save
 /// refusing those types again, gave the table as it was before B2.
+///
+/// When 32- and 64-bit integers and half floats became float channels, and
+/// each component of an RGB stack of floats or wide integers a float channel
+/// of its own, the rows of those stacks moved: the `tff_f16_*`, `tff_i32_*`
+/// and `tff_u32_*` fixtures and the synthetic `U32` and `F32 rgb` stacks.
+/// Their volumes are float texels of their values; an RGB component opens on
+/// its own data's range rather than the 16-bit scale's, which the save's
+/// display range and a plugin's `u16` read follow, as a half float's follow
+/// its window in its values. The rest was checked unchanged against the tree
+/// before, part by part: every other row; a plugin's `f32` reads of every
+/// file; and the saves and `u16` reads of the grayscale wide-integer stacks,
+/// whose windows are the ones they were.
 const DIGESTS: &[(&str, u64)] = &[
     ("fixtures/ij_u16_spp1_p6_hyperstack.tif", 0x17d46802343cbf42),
     ("fixtures/pil_u16_spp1_p1_lzw.tif", 0x2f5aa36c504d994a),
@@ -442,9 +456,9 @@ const DIGESTS: &[(&str, u64)] = &[
     ("fixtures/pil_u8_spp1_p1_pb.tif", 0x29417b4dc85c819e),
     ("fixtures/pil_u8_spp3_p1_zip.tif", 0x8fa88e834b642a0d),
     ("fixtures/pil_u8_spp4_p1_cmyk-lzw.tif", 0x39385107a126111a),
-    ("fixtures/tff_f16_spp1_p2_none-be.tif", 0x20c046597ebb5f48),
-    ("fixtures/tff_f16_spp1_p2_none-le.tif", 0x20c046597ebb5f48),
-    ("fixtures/tff_f16_spp1_p2_zip-pred3.tif", 0x20c046597ebb5f48),
+    ("fixtures/tff_f16_spp1_p2_none-be.tif", 0xef15c319b267b5a4),
+    ("fixtures/tff_f16_spp1_p2_none-le.tif", 0xef15c319b267b5a4),
+    ("fixtures/tff_f16_spp1_p2_zip-pred3.tif", 0xef15c319b267b5a4),
     (
         "fixtures/tff_f32_spp1_p1_tiled-zip-pred3.tif",
         0xb5cf0792a82bc30a,
@@ -464,7 +478,7 @@ const DIGESTS: &[(&str, u64)] = &[
     ("fixtures/tff_i16_spp1_p2_lzw-pred2.tif", 0x0677201a289845e9),
     ("fixtures/tff_i16_spp1_p2_none-be.tif", 0x0677201a289845e9),
     ("fixtures/tff_i16_spp1_p2_none-le.tif", 0x0677201a289845e9),
-    ("fixtures/tff_i32_spp1_p2_none-le.tif", 0x2332d50797bb3d79),
+    ("fixtures/tff_i32_spp1_p2_none-le.tif", 0x22199d644c04e651),
     ("fixtures/tff_i8_spp1_p2_none-le.tif", 0xfbb7d77341c6bc1f),
     ("fixtures/tff_u16_spp1_p1_tiled.tif", 0x88ef1ec0eb1a3e27),
     (
@@ -487,8 +501,8 @@ const DIGESTS: &[(&str, u64)] = &[
         0xfd7ab0dd64994d91,
     ),
     ("fixtures/tff_u16_spp4_p1_cmyk.tif", 0xfd7ab0dd64994d91),
-    ("fixtures/tff_u32_spp1_p2_none-le.tif", 0xa7208a533058df61),
-    ("fixtures/tff_u32_spp1_p2_zip-pred2.tif", 0xa7208a533058df61),
+    ("fixtures/tff_u32_spp1_p2_none-le.tif", 0x0e11b9e6dd9726f9),
+    ("fixtures/tff_u32_spp1_p2_zip-pred2.tif", 0x0e11b9e6dd9726f9),
     ("fixtures/tff_u8_spp1_p2_none-le.tif", 0x1126e19a4524d3e5),
     ("fixtures/tff_u8_spp1_p2_zip-pred2.tif", 0x1126e19a4524d3e5),
     (
@@ -699,45 +713,45 @@ const DIGESTS: &[(&str, u64)] = &[
         0xc79d7e45ac5de0d5,
     ),
     ("synthetic/I16 rgb planar Lzw+pred rps3", 0xc79d7e45ac5de0d5),
-    ("synthetic/U32 movie None one strip", 0xbac812b4ee871c02),
-    ("synthetic/U32 movie None rps3", 0xbac812b4ee871c02),
-    ("synthetic/U32 movie Lzw one strip", 0xbac812b4ee871c02),
-    ("synthetic/U32 movie Lzw rps3", 0xbac812b4ee871c02),
-    ("synthetic/U32 movie Lzw+pred one strip", 0xbac812b4ee871c02),
-    ("synthetic/U32 movie Lzw+pred rps3", 0xbac812b4ee871c02),
-    ("synthetic/U32 2ch None one strip", 0xfb4a5eb27c6062dc),
-    ("synthetic/U32 2ch None rps3", 0xfb4a5eb27c6062dc),
-    ("synthetic/U32 2ch Lzw one strip", 0xfb4a5eb27c6062dc),
-    ("synthetic/U32 2ch Lzw rps3", 0xfb4a5eb27c6062dc),
-    ("synthetic/U32 2ch Lzw+pred one strip", 0xfb4a5eb27c6062dc),
-    ("synthetic/U32 2ch Lzw+pred rps3", 0xfb4a5eb27c6062dc),
-    ("synthetic/U32 2ch 4D None one strip", 0xf86773bbbdd36711),
-    ("synthetic/U32 2ch 4D None rps3", 0xf86773bbbdd36711),
-    ("synthetic/U32 2ch 4D Lzw one strip", 0xf86773bbbdd36711),
-    ("synthetic/U32 2ch 4D Lzw rps3", 0xf86773bbbdd36711),
+    ("synthetic/U32 movie None one strip", 0x5c54fa4e8886d224),
+    ("synthetic/U32 movie None rps3", 0x5c54fa4e8886d224),
+    ("synthetic/U32 movie Lzw one strip", 0x5c54fa4e8886d224),
+    ("synthetic/U32 movie Lzw rps3", 0x5c54fa4e8886d224),
+    ("synthetic/U32 movie Lzw+pred one strip", 0x5c54fa4e8886d224),
+    ("synthetic/U32 movie Lzw+pred rps3", 0x5c54fa4e8886d224),
+    ("synthetic/U32 2ch None one strip", 0x3a2fce3e03e2d38b),
+    ("synthetic/U32 2ch None rps3", 0x3a2fce3e03e2d38b),
+    ("synthetic/U32 2ch Lzw one strip", 0x3a2fce3e03e2d38b),
+    ("synthetic/U32 2ch Lzw rps3", 0x3a2fce3e03e2d38b),
+    ("synthetic/U32 2ch Lzw+pred one strip", 0x3a2fce3e03e2d38b),
+    ("synthetic/U32 2ch Lzw+pred rps3", 0x3a2fce3e03e2d38b),
+    ("synthetic/U32 2ch 4D None one strip", 0x1fb49ed594b050a8),
+    ("synthetic/U32 2ch 4D None rps3", 0x1fb49ed594b050a8),
+    ("synthetic/U32 2ch 4D Lzw one strip", 0x1fb49ed594b050a8),
+    ("synthetic/U32 2ch 4D Lzw rps3", 0x1fb49ed594b050a8),
     (
         "synthetic/U32 2ch 4D Lzw+pred one strip",
-        0xf86773bbbdd36711,
+        0x1fb49ed594b050a8,
     ),
-    ("synthetic/U32 2ch 4D Lzw+pred rps3", 0xf86773bbbdd36711),
-    ("synthetic/U32 rgb None one strip", 0x4317d7020b77143e),
-    ("synthetic/U32 rgb None rps3", 0x4317d7020b77143e),
-    ("synthetic/U32 rgb Lzw one strip", 0x4317d7020b77143e),
-    ("synthetic/U32 rgb Lzw rps3", 0x4317d7020b77143e),
-    ("synthetic/U32 rgb Lzw+pred one strip", 0x4317d7020b77143e),
-    ("synthetic/U32 rgb Lzw+pred rps3", 0x4317d7020b77143e),
+    ("synthetic/U32 2ch 4D Lzw+pred rps3", 0x1fb49ed594b050a8),
+    ("synthetic/U32 rgb None one strip", 0xb95a1e339f4f7515),
+    ("synthetic/U32 rgb None rps3", 0xb95a1e339f4f7515),
+    ("synthetic/U32 rgb Lzw one strip", 0xb95a1e339f4f7515),
+    ("synthetic/U32 rgb Lzw rps3", 0xb95a1e339f4f7515),
+    ("synthetic/U32 rgb Lzw+pred one strip", 0xb95a1e339f4f7515),
+    ("synthetic/U32 rgb Lzw+pred rps3", 0xb95a1e339f4f7515),
     (
         "synthetic/U32 rgb planar None one strip",
-        0xde955e0ac188502c,
+        0x93c12721853301a3,
     ),
-    ("synthetic/U32 rgb planar None rps3", 0xde955e0ac188502c),
-    ("synthetic/U32 rgb planar Lzw one strip", 0xde955e0ac188502c),
-    ("synthetic/U32 rgb planar Lzw rps3", 0xde955e0ac188502c),
+    ("synthetic/U32 rgb planar None rps3", 0x93c12721853301a3),
+    ("synthetic/U32 rgb planar Lzw one strip", 0x93c12721853301a3),
+    ("synthetic/U32 rgb planar Lzw rps3", 0x93c12721853301a3),
     (
         "synthetic/U32 rgb planar Lzw+pred one strip",
-        0xde955e0ac188502c,
+        0x93c12721853301a3,
     ),
-    ("synthetic/U32 rgb planar Lzw+pred rps3", 0xde955e0ac188502c),
+    ("synthetic/U32 rgb planar Lzw+pred rps3", 0x93c12721853301a3),
     ("synthetic/F32 movie None one strip", 0xdb2606f28853548c),
     ("synthetic/F32 movie None rps3", 0xdb2606f28853548c),
     ("synthetic/F32 movie Lzw one strip", 0xdb2606f28853548c),
@@ -759,24 +773,24 @@ const DIGESTS: &[(&str, u64)] = &[
         0x05831aed2bf54556,
     ),
     ("synthetic/F32 2ch 4D Lzw+pred rps3", 0x05831aed2bf54556),
-    ("synthetic/F32 rgb None one strip", 0xf4f0426966c49a67),
-    ("synthetic/F32 rgb None rps3", 0xf4f0426966c49a67),
-    ("synthetic/F32 rgb Lzw one strip", 0xf4f0426966c49a67),
-    ("synthetic/F32 rgb Lzw rps3", 0xf4f0426966c49a67),
-    ("synthetic/F32 rgb Lzw+pred one strip", 0xf4f0426966c49a67),
-    ("synthetic/F32 rgb Lzw+pred rps3", 0xf4f0426966c49a67),
+    ("synthetic/F32 rgb None one strip", 0x0e1e22422a457ad3),
+    ("synthetic/F32 rgb None rps3", 0x0e1e22422a457ad3),
+    ("synthetic/F32 rgb Lzw one strip", 0x0e1e22422a457ad3),
+    ("synthetic/F32 rgb Lzw rps3", 0x0e1e22422a457ad3),
+    ("synthetic/F32 rgb Lzw+pred one strip", 0x0e1e22422a457ad3),
+    ("synthetic/F32 rgb Lzw+pred rps3", 0x0e1e22422a457ad3),
     (
         "synthetic/F32 rgb planar None one strip",
-        0x37d9723431a07e04,
+        0x3f2e04cc1054945e,
     ),
-    ("synthetic/F32 rgb planar None rps3", 0x37d9723431a07e04),
-    ("synthetic/F32 rgb planar Lzw one strip", 0x37d9723431a07e04),
-    ("synthetic/F32 rgb planar Lzw rps3", 0x37d9723431a07e04),
+    ("synthetic/F32 rgb planar None rps3", 0x3f2e04cc1054945e),
+    ("synthetic/F32 rgb planar Lzw one strip", 0x3f2e04cc1054945e),
+    ("synthetic/F32 rgb planar Lzw rps3", 0x3f2e04cc1054945e),
     (
         "synthetic/F32 rgb planar Lzw+pred one strip",
-        0x37d9723431a07e04,
+        0x3f2e04cc1054945e,
     ),
-    ("synthetic/F32 rgb planar Lzw+pred rps3", 0x37d9723431a07e04),
+    ("synthetic/F32 rgb planar Lzw+pred rps3", 0x3f2e04cc1054945e),
 ];
 
 #[test]

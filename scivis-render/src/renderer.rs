@@ -221,13 +221,15 @@ pub trait VolumeRenderer: ImageRenderer {
 /// said. Both read a volume through a filtering sampler (trilinear and
 /// tricubic sampling need it). OpenGL 3 filters 16-bit unorm and 32-bit float
 /// textures as core, so the glow backend keeps every kind at its own width.
-/// wgpu filters a 16-bit unorm only under `TEXTURE_FORMAT_16BIT_NORM`, which
-/// the backend asks for where the adapter has it
-/// (`wgpu_backend::optional_features`), and a full float only under
-/// `FLOAT32_FILTERABLE`, which it does not ask for: many mobile GPUs and most
-/// browsers lack it, and a half float is enough for a volume normalized to
-/// `0..=1`, as the FastTIFF viewer normalizes them. So on wgpu a float volume
-/// is a half float, and a 16-bit one too without the feature.
+/// wgpu filters a 16-bit unorm only under `TEXTURE_FORMAT_16BIT_NORM` and a
+/// full float only under `FLOAT32_FILTERABLE`, which the backend asks for
+/// where the adapter has them (`wgpu_backend::optional_features`). Many mobile
+/// GPUs and most browsers lack the second, and a half float is enough for a
+/// volume normalized to `0..=1`, as the FastTIFF viewer normalizes them, so
+/// on wgpu a float volume is a half float on every device, half the size of a
+/// full one, and a 16-bit one too without the first. A
+/// [`VolumeKind::F32Wide`] volume, which a half float cannot hold, is a full
+/// float wherever the device filters one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VolumeCaps {
     /// Largest per-axis 3D-texture dimension the device supports. A volume
@@ -238,6 +240,11 @@ pub struct VolumeCaps {
     pub unorm16: bool,
     /// Full 32-bit float textures can be sampled filtered.
     pub float32: bool,
+    /// [`VolumeKind::F32`] volumes are stored as half floats even where full
+    /// floats filter: the wgpu backend's choice, which keeps a float volume
+    /// the same size on every device. [`VolumeKind::F32Wide`] ones are full
+    /// floats wherever [`float32`](Self::float32) says they filter.
+    pub half_floats: bool,
 }
 
 impl VolumeCaps {
@@ -245,13 +252,16 @@ impl VolumeCaps {
     /// should pack it as (use [`pack::common_kind`] for mixed channels).
     /// 8-bit stays 8-bit; 16-bit is a 16-bit unorm where the device filters
     /// one and a half float where it does not; float is a full float where
-    /// the device filters one, else a half float.
+    /// the device filters one and the backend keeps floats at full width
+    /// ([`half_floats`](Self::half_floats)), else a half float; wide float a
+    /// full float wherever the device filters one, else a half float.
     pub fn texel_format(&self, kind: VolumeKind) -> TexelFormat {
         match kind {
             VolumeKind::U8 => TexelFormat::Unorm8,
             VolumeKind::U16 if self.unorm16 => TexelFormat::Unorm16,
-            VolumeKind::F32 if self.float32 => TexelFormat::Float32,
-            VolumeKind::U16 | VolumeKind::F32 => TexelFormat::Float16,
+            VolumeKind::F32 if self.float32 && !self.half_floats => TexelFormat::Float32,
+            VolumeKind::F32Wide if self.float32 => TexelFormat::Float32,
+            VolumeKind::U16 | VolumeKind::F32 | VolumeKind::F32Wide => TexelFormat::Float16,
         }
     }
 
@@ -259,13 +269,18 @@ impl VolumeCaps {
     /// [`texel_format`](Self::texel_format) gives for some kind — which is
     /// all a backend allocates textures for — and within the size limit.
     pub fn check(&self, layout: &VolumeLayout) -> Result<(), VolumeUploadError> {
-        let stored =
-            [VolumeKind::U8, VolumeKind::U16, VolumeKind::F32].map(|k| self.texel_format(k));
+        let stored = [
+            VolumeKind::U8,
+            VolumeKind::U16,
+            VolumeKind::F32,
+            VolumeKind::F32Wide,
+        ]
+        .map(|k| self.texel_format(k));
         if !stored.contains(&layout.format) {
             return Err(VolumeUploadError::Unsupported(format!(
-                "this GPU stores 8-bit, 16-bit and float volumes as {:?}, {:?} and {:?}, \
-                 not {:?}: pack it as VolumeCaps::texel_format says",
-                stored[0], stored[1], stored[2], layout.format
+                "this GPU stores 8-bit, 16-bit, float and wide float volumes as {:?}, {:?}, \
+                 {:?} and {:?}, not {:?}: pack it as VolumeCaps::texel_format says",
+                stored[0], stored[1], stored[2], stored[3], layout.format
             )));
         }
         let max = self.max_3d_size;

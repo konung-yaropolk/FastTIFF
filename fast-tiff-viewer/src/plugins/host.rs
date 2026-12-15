@@ -13,9 +13,11 @@ use fasttiff_plugin_api::{
 use super::result::{ResultDest, ResultTiff, ResultWriter};
 use crate::dimensions::plane_index;
 use crate::display::Dims;
-use crate::document::Document;
+use crate::document::{Document, SampleUnits, Window};
+use crate::snapshot::{span_floor, windowed};
 use fast_tiff_lib::units::{Display, File, Stored};
-use fast_tiff_lib::{ByteOrder, DecodeScratch, DisplayMap, Frame, SampleFormat, TiffStack};
+use fast_tiff_lib::{ByteOrder, DecodeScratch, Frame, SampleFormat, TiffStack};
+use scivis_render::ChannelKind;
 use std::sync::Arc;
 
 /// Everything a plugin can reach for one run.
@@ -38,6 +40,9 @@ pub struct StackHost {
     /// Whether display channels are an IFD's sample planes rather than separate
     /// IFDs. Part of the same frozen layout as `dims`.
     rgb: bool,
+    /// How each displayed channel is drawn, which a `u16` read reproduces:
+    /// from an integer texture, or as floats. Part of the same frozen state.
+    units: Vec<SampleUnits>,
     image: ImageInfo,
     view: ViewParams,
     info: StackInfo,
@@ -54,12 +59,14 @@ pub struct StackHost {
     /// host's callbacks hand this the plugin's slice rather than one of their
     /// own to copy from.
     scratch: DecodeScratch,
-    /// A plane in the file's units, for a native read of a frame whose
-    /// samples are not of the type [`image`](HostContext::image) reports,
-    /// frame 0's: read as `f32`, then narrowed. The index holds every frame
-    /// to frame 0's size and depth, but not to its sign or format. Kept for
-    /// the run; empty unless such a frame is read.
-    narrowing: Vec<f32>,
+    /// A plane in the file's units, for the reads that have to go through
+    /// one: a `u16` read of a float channel, windowed from its values, and a
+    /// native read of a frame whose samples are not of the type
+    /// [`image`](HostContext::image) reports, frame 0's, narrowed from them.
+    /// (The index holds every frame to frame 0's size and depth, but not to
+    /// its sign or format.) Kept for the run; empty unless such a plane is
+    /// read.
+    values: Vec<f32>,
     /// The regions the user has drawn, if any. See
     /// [`HostContext::selection`](fasttiff_plugin_api::HostContext::selection).
     selection: Vec<fasttiff_plugin_api::Roi>,
@@ -99,8 +106,9 @@ impl StackHost {
             tiff: Arc::clone(&stack.tiff),
             dims: stack.display.dims(),
             rgb: stack.display.layout().shown_as_rgb(),
+            units: stack.display.settings().iter().map(|s| s.units).collect(),
             scratch: DecodeScratch::new(),
-            narrowing: Vec::new(),
+            values: Vec::new(),
             selection: Vec::new(),
             pending: Default::default(),
             animating: false,
@@ -369,24 +377,41 @@ impl HostContext for StackHost {
     fn read_plane_u16_into(&mut self, plane: Plane, out: &mut [u16]) -> Result<(), PluginError> {
         let (ifd, sample) = self.locate(plane)?;
         fits_plane(&self.image, plane, out.len())?;
-        // The contrast window is what a 32- or 64-bit plane is rescaled
-        // through. It is in the channel's own units, which for such a plane are
-        // the values being rescaled, so it can be handed to the decoder as it
-        // is. A plugin wanting the raw values asks for f32 instead.
-        let window = self.view.channels.get(plane.c).map(|c| (c.min, c.max));
         let failed = |e: fast_tiff_lib::Error| decoding_failed(plane, &anyhow::Error::from(e));
         let frame = self.tiff.frame(ifd).map_err(failed)?;
-        let units = Display { range: window };
-        frame
-            .read_into(units, sample, &mut [&mut *out], &mut self.scratch)
-            .map_err(failed)?;
-        // The decoder takes no range for a 16-bit frame, so a half-float
-        // plane arrives as its stored bits; but it is an `F32` plane to a
-        // plugin, which expects it windowed. See `window_half_floats`.
-        let info = frame.info();
-        if info.bits_per_sample == 16 && info.sample_format == SampleFormat::Float {
-            window_half_floats(out, window);
+        // Chosen by how the channel is drawn, which is the stack's, rather
+        // than by what this frame holds: a frame of 16-bit integers in a
+        // half-float stack is a float channel's too.
+        let float = match self.units.get(plane.c) {
+            Some(units) => units.kind() == ChannelKind::Float,
+            None => self.image.pixel_type == PixelType::F32,
+        };
+        // An integer channel's samples come as they are, on the display
+        // scale: the plugin applies the window.
+        if !float {
+            let units = Display { range: None };
+            return frame
+                .read_into(units, sample, &mut [out], &mut self.scratch)
+                .map(drop)
+                .map_err(failed);
         }
+        // A float channel's, floats of any depth or 32- and 64-bit integers,
+        // come through the contrast window, as they are drawn: from their
+        // values, with the shader's floor on the window's span, which for a
+        // float channel lets a window narrower than `f32::EPSILON` over data
+        // that small be drawn as it is set. The window is in the channel's
+        // own units, the file's values. A plugin wanting the values
+        // themselves asks for f32 instead.
+        let window = self
+            .view
+            .channels
+            .get(plane.c)
+            .map(|c| Window::new(c.min, c.max));
+        let values = plane_of_values(&mut self.values, out.len())?;
+        frame
+            .read_into(File, sample, &mut [&mut *values], &mut self.scratch)
+            .map_err(failed)?;
+        window_values(values, window, out);
         Ok(())
     }
 
@@ -435,19 +460,9 @@ impl HostContext for StackHost {
                 frame.read_into(File, sample, &mut [o], scratch)
             }
             (mut out, ty, _) => {
-                let values = &mut self.narrowing;
-                if values.len() != out.len() {
-                    values.clear();
-                    values.try_reserve_exact(out.len()).map_err(|_| {
-                        PluginError::failed(format!(
-                            "a plane of {} samples is more than this process can allocate",
-                            out.len()
-                        ))
-                    })?;
-                    values.resize(out.len(), 0.0);
-                }
+                let values = plane_of_values(&mut self.values, out.len())?;
                 frame
-                    .read_into(File, sample, &mut [values.as_mut_slice()], scratch)
+                    .read_into(File, sample, &mut [&mut *values], scratch)
                     .map_err(failed)?;
                 return out.narrow_from(ty, values);
             }
@@ -601,29 +616,43 @@ fn read_i8_widened(
     Ok(())
 }
 
-/// A half-float plane's `u16` read: its Display read, which is its stored
-/// bits, rescaled through `window` as the decoder rescales a 32- or 64-bit
-/// plane ([`DisplayMap::Linear`]), or through the plane's own range when the
-/// channel has no window, as the decoder ranges a wide plane then.
-///
-/// A half-float stack is `F32` to a plugin ([`describe_image`]), and the
-/// contract windows an `F32` plane's `u16` read: the PNG exporter draws such
-/// a plane as it arrives. The window is over the stored bits because that is
-/// what the viewer holds a 16-bit float channel's window over until it shows
-/// the channel as float (step B7). The 2D view's texture is those bits, under
-/// [`DisplayMap::Identity`], so this is the picture on screen. When B7 puts
-/// the window in the samples' values, this has to rescale the `File` read.
-fn window_half_floats(out: &mut [u16], window: Option<(f32, f32)>) {
-    let (lo, hi) = window.unwrap_or_else(|| {
-        let (lo, hi) = out
-            .iter()
-            .fold((u16::MAX, u16::MIN), |(lo, hi), &v| (lo.min(v), hi.max(v)));
-        (f32::from(lo), f32::from(hi))
-    });
-    let map = DisplayMap::Linear { lo, hi };
-    for v in out {
-        *v = map.display_sample(f64::from(*v));
+/// `buf` as `n` samples to read a plane's values into, grown fallibly: the
+/// host keeps it from one plane to the next.
+fn plane_of_values(buf: &mut Vec<f32>, n: usize) -> Result<&mut [f32], PluginError> {
+    if buf.len() != n {
+        buf.clear();
+        buf.try_reserve_exact(n).map_err(|_| {
+            PluginError::failed(format!(
+                "a plane of {n} samples is more than this process can allocate"
+            ))
+        })?;
+        buf.resize(n, 0.0);
     }
+    Ok(buf)
+}
+
+/// The `u16` read of a float channel's plane: its `values` through `window`,
+/// as the 2D view draws them ([`windowed`], with a float texture's floor), or
+/// through the plane's own range when the channel has no window.
+///
+/// A stack of floats or of 32- and 64-bit integers is `F32` to a plugin
+/// ([`describe_image`]), and the contract windows an `F32` plane's `u16`
+/// read: the image exporters draw such a plane as it arrives, and so draw
+/// what the view does.
+fn window_values(values: &[f32], window: Option<Window>, out: &mut [u16]) {
+    let window = window
+        .or_else(|| crate::channels::finite_range(values).map(Into::into))
+        .unwrap_or(Window::new(0.0, 1.0));
+    let floor = span_floor(ChannelKind::Float);
+    for (o, &v) in out.iter_mut().zip(values) {
+        *o = to_u16(windowed(v, window.lo, window.hi, floor));
+    }
+}
+
+/// A place in a window, `0..=1`, on the 16-bit scale. NaN is 0, as the decoder
+/// has it.
+fn to_u16(t: f32) -> u16 {
+    (t * f32::from(u16::MAX)).round() as u16
 }
 
 /// A plane read's error, saying which plane.
@@ -652,7 +681,7 @@ fn decoding_failed(plane: Plane, e: &anyhow::Error) -> PluginError {
 ///   catch-all arm would make them `U16`, harmless while the library refused
 ///   half floats; now that it reads them, a tool keeping the type would round
 ///   each value into 0..=65535 (0.25 to 0, -1000 to 0). As `F32` their `u16`
-///   read is windowed like a wide plane's (see `window_half_floats`).
+///   read is windowed like any float plane's (see `window_values`).
 pub fn describe_image(stack: &Document) -> ImageInfo {
     let (width, height) = stack.dimensions().unwrap_or((0, 0));
     let f0 = stack.tiff.frames.first();

@@ -6,7 +6,11 @@ use crate::display::Display;
 use crate::document::{ChannelSettings, Document};
 use crate::histogram::{auto_window, Histogram};
 use crate::units::{SampleUnits, Window};
-use fast_tiff_lib::{DecodeScratch, DisplayMap, TiffStack};
+use anyhow::Context;
+use fast_tiff_lib::units::{Display as DisplayScale, File};
+use fast_tiff_lib::{
+    Crop, DecodeScratch, Frame, FrameInfo, SampleFormat, TiffStack, PARALLEL_MIN_PIXELS,
+};
 use scivis_render::{ChannelKind, Lut};
 
 /// How many samples an auto-contrast scan looks at, at most. The scan runs once
@@ -18,34 +22,24 @@ use scivis_render::{ChannelKind, Lut};
 const MINMAX_SAMPLE_BUDGET: usize = 1 << 18; // 262144
 
 /// Actual pixel min/max of channel `c`'s first frame with contrast in it, for
-/// integer-format data, in the file's own units — with the map the plane was
-/// decoded through. Used as the auto-contrast fallback when no display range
-/// came from the file's metadata.
+/// 8- and 16-bit integer data, in the file's own units. Used as the
+/// auto-contrast fallback when no display range came from the file's metadata.
 ///
-/// The map is the plane's [`DisplayMap`], which an `Int16` channel's texture
-/// holds: fixed for 8- and 16-bit data, and for a 32- or 64-bit integer plane
-/// the range the decoder rescaled it through — which only the decoder knows,
-/// since it picks the range from the plane itself.
+/// Read on the decoder's display scale, whose map is fixed for these depths,
+/// and put into file units through it.
 ///
 /// Scans at most [`MINMAX_SAMPLE_BUDGET`] samples, striding across the frame
 /// when it is larger. Decoding still costs a frame, but the scan itself stops
 /// being O(pixels) on a 4K image.
-pub(crate) fn channel_minmax(
-    tiff: &TiffStack,
-    channel: usize,
-    step: usize,
-) -> Option<(Window, DisplayMap)> {
+pub(crate) fn channel_minmax(tiff: &TiffStack, channel: usize, step: usize) -> Option<Window> {
     // One buffer and one scratch for the whole scan: the probes are planes of
     // one channel, of one size.
     let mut owned = Vec::new();
     let mut scratch = DecodeScratch::new();
-    let one = |idx: usize| -> Option<((f32, f32), DisplayMap)> {
+    let one = |idx: usize| -> Option<((f32, f32), fast_tiff_lib::DisplayMap)> {
         let frame = tiff.frame(idx).ok()?;
         // Borrowed straight from the file when it holds the plane as it is.
-        // The map is the read's: fixed for an 8- or 16-bit frame, and for a
-        // wide one the range its plane was ranged on, which only the read
-        // knows, since it picks the range from the plane itself.
-        let units = fast_tiff_lib::units::Display { range: None };
+        let units = DisplayScale { range: None };
         let (pixels, maps) = frame.read(units, 0, &mut owned, &mut scratch).ok()?;
         let map = maps.plane(0);
         let (mut lo, mut hi) = (u16::MAX, 0u16);
@@ -63,23 +57,96 @@ pub(crate) fn channel_minmax(
     // answer is put into file units.
     let ((lo, hi), map) = scan_for_contrast(tiff, channel, step, one)?;
     let file = |v: f32| map.to_file(v as f64) as f32;
-    Some((Window::new(file(lo), file(hi)), map))
+    Some(Window::new(file(lo), file(hi)))
 }
 
-/// Actual float min/max of channel `c`'s first frame with contrast in it, for
-/// 32-bit float data — matches ImageJ auto-ranging a float image to its own
-/// values rather than assuming a fixed integer-shaped scale.
+/// The smallest and largest finite value of channel `c`'s first frame with
+/// contrast in it, for a channel shown as floats: floats of any depth, and 32-
+/// and 64-bit integers ([`is_float_kind`]). Matches ImageJ auto-ranging a float
+/// image to its own values rather than assuming a fixed integer-shaped scale.
 pub(crate) fn channel_float_minmax(
     tiff: &TiffStack,
     channel: usize,
     step: usize,
 ) -> Option<Window> {
+    let mut values = Vec::new();
     let mut scratch = DecodeScratch::new();
+    // The plane the channel shows, read once. A frame of 32- or 64-bit samples
+    // that is that plane, one sample a pixel, is folded by the library as the
+    // file holds it ([`Frame::value_range`]), copying nothing when it is one
+    // uncompressed run. A half float's, which the library does not fold, and
+    // the first of several samples are read in file units and folded here
+    // ([`component_ranges`]). A frame of 8- or 16-bit integers has no float
+    // range.
     let measure = |idx: usize| {
-        let range = tiff.frame(idx).ok()?.value_range(&mut scratch).ok()??;
-        Some((range, ()))
+        let frame = tiff.frame(idx).ok()?;
+        let info = frame.info();
+        if !is_float_kind(info) {
+            return None;
+        }
+        let range = if info.samples_per_pixel <= 1 && info.bits_per_sample >= 32 {
+            frame.value_range(&mut scratch).ok()?
+        } else {
+            let ranges = component_ranges(&frame, &[0], &mut values, &mut scratch).ok()?;
+            ranges.into_iter().next()?
+        };
+        Some((range?, ()))
     };
     scan_for_contrast(tiff, channel, step, measure).map(|(range, ())| range.into())
+}
+
+/// The integer after `v`, or the next `f32` past 2^24, where one no longer
+/// tells neighbouring integers apart: the least window over a channel of one
+/// value.
+fn above(v: f32) -> f32 {
+    (v + 1.0).max(v.next_up())
+}
+
+/// The smallest and largest finite of `values`; `None` if none is.
+pub(crate) fn finite_range(values: &[f32]) -> Option<(f32, f32)> {
+    let (lo, hi) = values
+        .iter()
+        .filter(|v| v.is_finite())
+        .fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), &v| {
+            (lo.min(v), hi.max(v))
+        });
+    (lo <= hi).then_some((lo, hi))
+}
+
+/// The smallest and largest finite value of `values`, a plane being shown,
+/// every sample looked at; `None` if none is finite.
+///
+/// What a slider track that grows grows by as frames are shown
+/// ([`Display::widen_bounds`]), on every frame a view uploads, so every value
+/// a frame holds can be reached by the slider and by an auto contrast, a lone
+/// bright pixel included. Folded in sixteen lanes without a branch, which the
+/// compiler turns into vector min and max: 0.09 ms for a 512 x 512 plane and
+/// 1.5 ms for 2048 x 2048, from memory, against 0.45 and 7 ms folded one
+/// value at a time. The read-ahead folds the frames it decodes on its own
+/// thread (`prefetch::Request::ranges`).
+pub(crate) fn shown_range(values: &[f32]) -> Option<Window> {
+    const LANES: usize = 16;
+    let mut lo = [f32::INFINITY; LANES];
+    let mut hi = [f32::NEG_INFINITY; LANES];
+    let (chunks, rest) = values.as_chunks::<LANES>();
+    for chunk in chunks {
+        for ((&v, lo), hi) in chunk.iter().zip(&mut lo).zip(&mut hi) {
+            // An infinity or a NaN, whose exponent is all ones, stands in as
+            // the end it cannot move.
+            let finite = v.to_bits() & 0x7f80_0000 != 0x7f80_0000;
+            let low = if finite { v } else { f32::INFINITY };
+            let high = if finite { v } else { f32::NEG_INFINITY };
+            *lo = if low < *lo { low } else { *lo };
+            *hi = if high > *hi { high } else { *hi };
+        }
+    }
+    let lo = lo.iter().fold(f32::INFINITY, |a, &b| a.min(b));
+    let hi = hi.iter().fold(f32::NEG_INFINITY, |a, &b| a.max(b));
+    let (lo, hi) = rest
+        .iter()
+        .filter(|v| v.is_finite())
+        .fold((lo, hi), |(lo, hi), &v| (lo.min(v), hi.max(v)));
+    (lo <= hi).then_some(Window::new(lo, hi))
 }
 
 /// Where to look for a plane with contrast in it, as fractions of the
@@ -129,8 +196,8 @@ const PROBES: [(usize, usize); 8] = [
 /// channel's data.
 ///
 /// If every probe is flat, the first answer stands, widened by the smallest
-/// amount that is still a window — which is what a genuinely uniform image
-/// should get and what this has always done.
+/// amount that is still a window ([`above`]) — which is what a genuinely
+/// uniform image should get and what this has always done.
 ///
 /// `measure` returns the plane's range and whatever else the caller needs to
 /// read it by (the map an integer plane was decoded through), which comes back
@@ -141,27 +208,9 @@ fn scan_for_contrast<T: Copy>(
     step: usize,
     mut measure: impl FnMut(usize) -> Option<((f32, f32), T)>,
 ) -> Option<((f32, f32), T)> {
-    let step = step.max(1);
-    let total = tiff.frames.len();
-    if total == 0 {
-        return None;
-    }
-    let start = channel.min(total - 1);
-    // How many planes belong to this channel.
-    let planes = (total - start).div_ceil(step).max(1);
-
     let mut first = None;
-    let mut tried = [usize::MAX; PROBES.len()];
-    for (slot, &(num, den)) in PROBES.iter().enumerate() {
-        let n = (planes.saturating_mul(num) / den).min(planes - 1);
-        // A short stack maps several fractions onto one plane; decoding it
-        // repeatedly would make opening a two-plane file eight times as slow
-        // for no new information.
-        if tried[..slot].contains(&n) {
-            continue;
-        }
-        tried[slot] = n;
-        let Some(((lo, hi), with)) = measure(start + n * step) else {
+    for idx in probes(tiff.frames.len(), channel, step) {
+        let Some(((lo, hi), with)) = measure(idx) else {
             continue;
         };
         if hi > lo {
@@ -169,7 +218,245 @@ fn scan_for_contrast<T: Copy>(
         }
         first = first.or(Some(((lo, hi), with)));
     }
-    first.map(|((lo, hi), with)| ((lo, if hi > lo { hi } else { lo + 1.0 }), with))
+    first.map(|((lo, hi), with)| ((lo, if hi > lo { hi } else { above(lo) }), with))
+}
+
+/// The IFDs [`PROBES`] names for channel `channel` of a file of `total`, whose
+/// planes are every `step`-th IFD: in the order to look, each once.
+fn probes(total: usize, channel: usize, step: usize) -> impl Iterator<Item = usize> {
+    let step = step.max(1);
+    let start = channel.min(total.saturating_sub(1));
+    // How many planes belong to this channel.
+    let planes = (total - start).div_ceil(step);
+    let mut tried = [usize::MAX; PROBES.len()];
+    PROBES
+        .iter()
+        .enumerate()
+        .filter_map(move |(slot, &(num, den))| {
+            let n = (planes.saturating_mul(num) / den).min(planes.checked_sub(1)?);
+            // A short stack maps several fractions onto one plane; decoding it
+            // repeatedly would make opening a two-plane file eight times as
+            // slow for no new information.
+            if tried[..slot].contains(&n) {
+                return None;
+            }
+            tried[slot] = n;
+            Some(start + n * step)
+        })
+}
+
+/// Whether samples of `frame`'s type are shown as floats
+/// ([`ChannelKind::Float`]): floats of every depth, and integers of 32 and 64
+/// bits.
+///
+/// Those integers are counts, labels and sums, often far past what 16 bits
+/// hold and as often a few hundred, with no fixed range to show them on. As
+/// floats, each value is its own texel in every frame and the window is in
+/// the values themselves, as it is for a float stack: one scale for the whole
+/// stack, nothing rescaled or clamped on the way to the GPU.
+pub(crate) fn is_float_kind(frame: &FrameInfo) -> bool {
+    matches!(
+        (frame.bits_per_sample, frame.sample_format),
+        (16 | 32 | 64, SampleFormat::Float)
+            | (32 | 64, SampleFormat::UnsignedInt | SampleFormat::SignedInt)
+    )
+}
+
+/// The units of a float channel ([`is_float_kind`]) of `frame`'s type whose
+/// data spans `span`.
+fn float_units(frame: &FrameInfo, span: Window) -> SampleUnits {
+    match (frame.sample_format, frame.bits_per_sample) {
+        (SampleFormat::Float, 16) => SampleUnits::half_float(span),
+        (SampleFormat::Float, _) => SampleUnits::float(span),
+        (_, bits) => SampleUnits::integers_as_float(span, bits),
+    }
+}
+
+/// What the contrast scan found of one component of a float or wide-integer
+/// RGB stack ([`scan_components`]), in the file's values.
+#[derive(Clone, Copy, Default)]
+struct Component {
+    /// What the component spans in the first IFD it has any contrast in.
+    range: Option<Window>,
+    /// For one with none in any IFD looked at, the value it holds throughout
+    /// the first of them.
+    flat: Option<f32>,
+}
+
+impl Component {
+    /// The window the component opens on: what it spans; for one of a single
+    /// value, that value and the next ([`above`]), as a grayscale channel of
+    /// one value opens; `0..=1` for one never seen.
+    fn window(self) -> Window {
+        match (self.range, self.flat) {
+            (Some(range), _) => range,
+            (None, Some(v)) => Window::new(v, above(v)),
+            (None, None) => Window::new(0.0, 1.0),
+        }
+    }
+
+    /// The component as a float channel of a stack whose first frame is
+    /// `frame`, with a track of its own data.
+    fn settings(self, frame: &FrameInfo) -> ChannelSettings {
+        let window = self.window();
+        ChannelSettings {
+            bounds: slider_bounds(window, Some(window), None),
+            ..ChannelSettings::new(window, float_units(frame, window))
+        }
+    }
+}
+
+/// Look for what each component of a float or wide-integer RGB stack spans, in
+/// the IFDs [`probes`] names. `plan` says of each component whether it starts
+/// switched on.
+///
+/// The IFDs are looked at until every component that starts on has shown some
+/// contrast, which in most files is the first. One that starts off, an extra
+/// sample, is not looked for past them: an opaque alpha has no contrast
+/// anywhere, and would have every file with one decode eight IFDs to open.
+/// It is measured in the first IFD, and in a chunky frame in every IFD read
+/// for the others, which decodes its samples with theirs; a planar frame's is
+/// a plane of its own to decode, which is not read again.
+fn scan_components(tiff: &TiffStack, plan: &[bool]) -> Vec<Component> {
+    let mut found = vec![Component::default(); plan.len()];
+    let mut values = Vec::new();
+    let mut scratch = DecodeScratch::new();
+    for (n, idx) in probes(tiff.frames.len(), 0, 1).enumerate() {
+        let planar = tiff.frames.get(idx).is_some_and(|f| f.is_planar());
+        let missing: Vec<usize> = (0..plan.len())
+            .filter(|&c| found[c].range.is_none() && (plan[c] || n == 0 || !planar))
+            .collect();
+        if !missing.iter().any(|&c| plan[c]) {
+            break;
+        }
+        // An IFD that cannot be read says nothing; the next may.
+        let Ok(ranges) = tiff
+            .frame(idx)
+            .map_err(anyhow::Error::from)
+            .and_then(|f| component_ranges(&f, &missing, &mut values, &mut scratch))
+        else {
+            continue;
+        };
+        for (c, range) in missing.into_iter().zip(ranges) {
+            match range {
+                Some((lo, hi)) if hi > lo => found[c].range = Some(Window::new(lo, hi)),
+                Some((v, _)) => found[c].flat = found[c].flat.or(Some(v)),
+                None => {}
+            }
+        }
+    }
+    found
+}
+
+/// The finite range of each of `components` of `frame`, ascending sample
+/// planes of it; `None` for one with no finite value.
+///
+/// Read a band of rows at a time, into `values`, so that a frame too large to
+/// hold is measured as it is drawn, in pieces: a frame's planes as `f32` are
+/// 12 bytes a pixel and up. A band is whole strips, and so the whole frame
+/// when the frame is one strip; a band there is no memory for is an error
+/// like any other read's rather than the end of the process.
+///
+/// The planes of a chunky frame come out of one pass over it, with any that
+/// lies between two asked for; a planar frame's, which are strips of their
+/// own, are read alone.
+fn component_ranges(
+    frame: &Frame<'_>,
+    components: &[usize],
+    values: &mut Vec<f32>,
+    scratch: &mut DecodeScratch,
+) -> anyhow::Result<Vec<Option<(f32, f32)>>> {
+    let info = frame.info();
+    let (Some(&first), Some(&last)) = (components.first(), components.last()) else {
+        return Ok(Vec::new());
+    };
+    let passes: Vec<std::ops::Range<usize>> = if info.is_planar() {
+        components.iter().map(|&c| c..c + 1).collect()
+    } else {
+        std::iter::once(first..last + 1).collect()
+    };
+    // Enough rows that a band decodes on several cores where a frame does.
+    let rows = PARALLEL_MIN_PIXELS.div_ceil((info.width as usize).max(1));
+    let rows = u32::try_from(rows).unwrap_or(u32::MAX);
+    let mut ranges: Vec<Option<(f32, f32)>> = vec![None; components.len()];
+    let mut y = 0;
+    while y < info.height {
+        let want = y..y.saturating_add(rows).min(info.height);
+        let (band, covered) = frame.crop(Crop::Rows(want))?;
+        anyhow::ensure!(covered.rows.end > y, "no rows were read for row {y}");
+        y = covered.rows.end;
+        let n = band.plane_len(File)?.max(1);
+        for pass in &passes {
+            let mut widen = |plane: usize, values: &[f32]| {
+                let (Ok(at), Some((lo, hi))) =
+                    (components.binary_search(&plane), finite_range(values))
+                else {
+                    return;
+                };
+                let range = ranges[at].get_or_insert((lo, hi));
+                *range = (range.0.min(lo), range.1.max(hi));
+            };
+            if pass.len() == 1 {
+                // Straight from the file where it holds the plane as it is.
+                let (read, ()) = band.read(File, pass.start, values, scratch)?;
+                widen(pass.start, &read);
+                continue;
+            }
+            let need = n.checked_mul(pass.len()).context("a band too large")?;
+            if values.len() < need {
+                values.try_reserve_exact(need - values.len())?;
+                values.resize(need, 0.0);
+            }
+            let mut planes: Vec<&mut [f32]> = values[..need].chunks_exact_mut(n).collect();
+            band.read_into(File, pass.start, &mut planes, scratch)?;
+            for (plane, values) in pass.clone().zip(&planes) {
+                widen(plane, values);
+            }
+        }
+    }
+    Ok(ranges)
+}
+
+/// The channels of an RGB stack whose first frame is `frame`, one per entry of
+/// `plan`, which says whether each starts switched on.
+///
+/// Unsigned 8-bit samples are read as their stored bytes, one plane per
+/// channel, and ride the `R8Uint` path: half the texture memory and upload of
+/// widening each plane to 16 bits. 16-bit and signed 8-bit integers are read
+/// on the 16-bit display scale. Each of those opens on the whole of its
+/// type's range, so true colours show with no contrast to adjust.
+///
+/// Floats and 32- and 64-bit integers have no such range to open on. Each
+/// component is a float channel ([`is_float_kind`]) that opens on what its
+/// data spans ([`scan_components`]), its own, as each channel of a composite
+/// stack has: components need not be alike. `tifffile` writes any array of
+/// three or four planes as RGB, and from one range holding them all a
+/// component counting to 200 beside one counting to millions would be two
+/// levels, black and white.
+pub(crate) fn build_rgb_settings(
+    tiff: &TiffStack,
+    frame: Option<&FrameInfo>,
+    plan: &[bool],
+) -> Vec<ChannelSettings> {
+    let channels: Vec<ChannelSettings> = match frame {
+        Some(frame) if is_float_kind(frame) => scan_components(tiff, plan)
+            .into_iter()
+            .map(|component| component.settings(frame))
+            .collect(),
+        _ => {
+            let kind = match frame.map(|f| (f.bits_per_sample, f.sample_format)) {
+                Some((8, SampleFormat::UnsignedInt)) => ChannelKind::Int8,
+                _ => ChannelKind::Int16,
+            };
+            let units = SampleUnits::of(kind, frame);
+            vec![ChannelSettings::new(units.full_range(), units); plan.len()]
+        }
+    };
+    channels
+        .into_iter()
+        .zip(plan)
+        .map(|(channel, &enabled)| ChannelSettings { enabled, ..channel })
+        .collect()
 }
 
 /// Apply a Shift-drag's delta from one channel's contrast handles to all the
@@ -206,26 +493,28 @@ pub fn shift_sync(settings: &mut [ChannelSettings], before: &[Window]) {
     }
 }
 
-/// Integer sliders span the stored sample type. Float sliders span the
-/// measured data. Include the opening window so its handles are reachable.
-fn slider_bounds(
-    window: Window,
-    data: Option<Window>,
-    frame: Option<&fast_tiff_lib::FrameInfo>,
-) -> Window {
+/// Sliders of 8- and 16-bit integers span the stored sample type. Float
+/// sliders, and those of the 32- and 64-bit integers shown as floats, span
+/// the measured data, and those of integers and half floats grow as more of
+/// it is shown ([`Display::widen_bounds`]): a track of a 32-bit type's four
+/// billion values would put data counting to a few hundred in the width of
+/// one pixel, and the histogram auto contrast fits its window to, binned over
+/// the track, in its first bin. Include the opening window so its handles are
+/// reachable.
+fn slider_bounds(window: Window, data: Option<Window>, frame: Option<&FrameInfo>) -> Window {
     let integer_range = frame.and_then(|f| {
         let bits = f.bits_per_sample;
-        if !(1..=64).contains(&bits) {
+        if !(1..=16).contains(&bits) {
             return None;
         }
         let max = u64::MAX >> (64 - bits);
         match f.sample_format {
-            fast_tiff_lib::SampleFormat::UnsignedInt => Some(Window::new(0.0, max as f32)),
-            fast_tiff_lib::SampleFormat::SignedInt => {
+            SampleFormat::UnsignedInt => Some(Window::new(0.0, max as f32)),
+            SampleFormat::SignedInt => {
                 let hi = (max >> 1) as i64;
                 Some(Window::new((-1 - hi) as f32, hi as f32))
             }
-            fast_tiff_lib::SampleFormat::Float => None,
+            SampleFormat::Float => None,
         }
     });
     let Window { mut lo, mut hi } = integer_range.or(data).map_or(window, |r| window.union(r));
@@ -380,48 +669,30 @@ fn build_one(tiff: &TiffStack, c: usize, channels: usize) -> ChannelSettings {
         if !tiff.meta.is_imagej_composite() && frame.is_some_and(|f| f.is_palette()) {
             return ChannelSettings::new(Window::new(-0.5, 255.5), SampleUnits::RAW8);
         }
-        // 32- and 64-bit IEEE floats both go to the R32F GPU path (64-bit is
-        // downcast to f32 on decode). Integer data of every width — including
-        // 64-bit int — takes the u16-rescale path below instead.
-        let is_float = frame.is_some_and(|f| {
-            f.sample_format == fast_tiff_lib::SampleFormat::Float
-                && (f.bits_per_sample == 32 || f.bits_per_sample == 64)
-        });
         // Unsigned single-sample 8-bit uploads raw (R8Uint) instead of being
         // widened to 16-bit on the CPU each frame. 4-bit indices decode to
         // one byte each, so they ride the same R8Uint path.
         let is_u8 = frame.is_some_and(|f| {
             matches!(f.bits_per_sample, 4 | 8)
-                && f.sample_format == fast_tiff_lib::SampleFormat::UnsignedInt
+                && f.sample_format == SampleFormat::UnsignedInt
                 && f.samples_per_pixel == 1
         });
 
-        let (units, data) = if is_float {
-            let data = channel_float_minmax(tiff, c, channels);
-            (
-                SampleUnits::float(data.unwrap_or(Window::new(0.0, 1.0))),
-                data,
-            )
-        } else {
-            let scan = channel_minmax(tiff, c, channels);
-            let units = if is_u8 {
-                SampleUnits::RAW8
-            } else {
-                // What the texture will hold. A 32- or 64-bit integer plane is
-                // rescaled through a range taken from the plane itself, so the
-                // one the scan's plane was read with is the channel's.
-                //
-                // The decode still ranges every plane on its own, as it always
-                // has; this records the scale the window was measured on, so
-                // the window reaches the shader exactly as it did before units
-                // were types.
-                let range = match scan {
-                    Some((_, DisplayMap::Linear { lo, hi })) => Some((lo, hi)),
-                    _ => None,
+        let (units, data) = match frame.filter(|f| is_float_kind(f)) {
+            // Floats of every depth and 32- and 64-bit integers go to the R32F
+            // GPU path, as their own values (64-bit ones narrowed to f32 on
+            // decode).
+            Some(f) => {
+                let data = channel_float_minmax(tiff, c, channels);
+                (float_units(f, data.unwrap_or(Window::new(0.0, 1.0))), data)
+            }
+            None => {
+                let units = match is_u8 {
+                    true => SampleUnits::RAW8,
+                    false => SampleUnits::of(ChannelKind::Int16, frame),
                 };
-                SampleUnits::of(ChannelKind::Int16, frame, range)
-            };
-            (units, scan.map(|(window, _)| window))
+                (units, channel_minmax(tiff, c, channels))
+            }
         };
         // The file's own window when it declares one (ImageJ's `min=`/`max=`,
         // in ImageJ's units for the type), else the data's range, else the
@@ -445,16 +716,23 @@ impl Display {
             return;
         }
         for h in hists {
-            let Some(bounds) = self.settings().get(h.channel).map(|s| s.bounds) else {
+            let Some(s) = self.settings().get(h.channel) else {
                 continue;
             };
+            let (bounds, float) = (s.bounds, s.kind() == ChannelKind::Float);
             let Some(fitted) = auto_window(h) else {
                 continue;
             };
             // The histogram spans the union of every channel track, so a
-            // window fitted on it can reach past this one. Clamping keeps both
-            // handles somewhere the slider can actually draw them.
-            let mut window = fitted.clamp_to(bounds);
+            // window fitted on it can reach a bin past an integer channel's
+            // type, which its track spans: clamped back into it. A float
+            // channel's track is only what of its data has been seen, and the
+            // fit is to the frame on screen, so it stands, and the track
+            // widens to hold it (`set_window`).
+            let mut window = match float {
+                true => fitted,
+                false => fitted.clamp_to(bounds),
+            };
             // Both ends landing on the same side of the track would leave an
             // empty window, which divides by zero on the way to the shader.
             // Fall back to showing everything, which is at least a picture.

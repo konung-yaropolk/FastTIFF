@@ -25,9 +25,10 @@ Zarr, HDF5, NIfTI, DICOM or a synthetic array work just as well.
   (min/max), colored through its own 256-entry LUT, and the results summed.
   Zoom-out uses a bounded box filter so minification doesn't shimmer.
 - **Uploads each channel in its cheapest format.** 8-bit sources go to `R8Uint`
-  with no CPU widening; 16-bit and rescaled integers to `R16Uint`; 32-bit floats
-  to `R32F`, with window/level applied on the GPU in the data's own units. The
-  unused texture of each pair shrinks to a 1×1 dummy.
+  with no CPU widening; other 8- and 16-bit integers to `R16Uint`; floats, and
+  integers too wide for 16 bits, to `R32F`, with window/level applied on the GPU
+  in the data's own units. The unused texture of each pair shrinks to a 1×1
+  dummy.
 - **Ray-marches a 3D volume** in three modes — maximum-intensity projection,
   emission-absorption alpha compositing (the ImageJ 3D Viewer's "Volume" look),
   and a gradient-shaded isosurface — with nearest / trilinear / in-shader
@@ -131,7 +132,7 @@ let mut r = glow_backend::ImageRenderResources::new(gl.clone());
 | `Lut` | `[[u8; 3]; 256]` — RGB indexed by windowed intensity. |
 | `ChannelKind` | `Int8` / `Int16` / `Float` — which texture a channel uploads to. |
 | `ChannelUniform` | `{ min, max, enabled, is_float }` for one channel. |
-| `VolumeKind` | `U8` / `U16` / `F32` — a volume channel's sample format. |
+| `VolumeKind` | `U8` / `U16` / `F32` / `F32Wide` — a volume channel's sample format; `F32Wide` is floats no span puts in a half float's range (the FastTIFF viewer's 64-bit integers). |
 | `VolumeInterp` | `Nearest` / `Linear` / `Cubic`. |
 | `VolumeRender` | `Mip` / `Alpha` / `Surface`. |
 | `VolumeParams` | Camera basis + per-channel windows + mode, for one 3D frame. |
@@ -221,8 +222,9 @@ fn volume_caps(&self) -> VolumeCaps
 What the device holds of a volume, asked once when the backend is made:
 `max_3d_size`, its per-axis 3D-texture limit (reduce your volume to fit it
 before uploading; there is no automatic downscale), and whether it filters
-16-bit unorm (`unorm16`) and full-float (`float32`) textures, which decides
-how each kind of sample is stored.
+16-bit unorm (`unorm16`) and full-float (`float32`) textures, and whether the
+backend keeps `F32` volumes as half floats even where full floats filter
+(`half_floats`), which decides how each kind of sample is stored.
 
 ### Packing a volume (`pack`)
 
@@ -239,11 +241,15 @@ VolumeCaps::check(&self, layout: &pack::VolumeLayout) -> Result<(), VolumeUpload
 ```
 How this device stores a volume of `kind` (use `pack::common_kind` for mixed
 channels), and whether a packed volume is one it can take. The backends differ
-here on purpose. glow: native widths (`Unorm8`, `Unorm16`, `Float32`), since
-OpenGL 3 filters all three as core. wgpu: 8-bit → `Unorm8`; 16-bit → `Unorm16`
-with the `TEXTURE_FORMAT_16BIT_NORM` feature, else `Float16`; float → `Float16`,
-since a full float is filterable only under `FLOAT32_FILTERABLE`, which many
-devices lack and the backend does not ask for.
+here on purpose. glow: native widths (`Unorm8`, `Unorm16`, and `Float32` for
+both float kinds), since OpenGL 3 filters all three as core. wgpu:
+8-bit → `Unorm8`; 16-bit → `Unorm16` with the `TEXTURE_FORMAT_16BIT_NORM`
+feature, else `Float16`; float → `Float16` on every device, so a float volume
+is the same size wherever it is drawn (a builder normalizes its values to
+about `0..=1`); wide float → `Float32` with the `FLOAT32_FILTERABLE` feature,
+which many mobile GPUs and most browsers lack, else `Float16`, where a builder
+has to keep the values finite (the FastTIFF viewer saturates them at the
+largest half float).
 
 ```rust,ignore
 let layout = pack::VolumeLayout::new((w, h, d), channels, format);
@@ -403,8 +409,9 @@ fn optional_features(adapter: &wgpu::Adapter) -> wgpu::Features
 The optional device features worth requesting, intersected with what the adapter
 offers — pass as `required_features` at device creation. Today that's
 `TEXTURE_FORMAT_16BIT_NORM`, which keeps 16-bit volume data at full precision
-instead of rounding through f16's ~11 bits. Everything degrades cleanly without
-it, so this is a quality knob, not a requirement.
+instead of rounding through f16's ~11 bits, and `FLOAT32_FILTERABLE`, which
+lets a `F32Wide` volume hold every value in `R32Float`. Everything degrades
+cleanly without them, so these are quality knobs, not requirements.
 
 Also `BACKEND: &str` on both (`"wgpu"` / `"glow"`), for a UI that wants to show
 which one is live. A volume's bytes per sample are those of the format

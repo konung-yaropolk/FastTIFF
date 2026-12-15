@@ -43,8 +43,12 @@ pub struct ChannelSettings {
     /// Whether the channel is composited. A disabled channel is not decoded
     /// for the frame on screen.
     pub enabled: bool,
-    /// The slider track spans the integer sample type or the measured float
-    /// range, widened to include the opening window.
+    /// The slider track, and what the histograms are binned over: an 8- or
+    /// 16-bit integer channel's spans its sample type; a float channel's the
+    /// opening scan's range of its data, which for a channel of 32- or 64-bit
+    /// integers or of half floats is widened by every plane and volume shown
+    /// since ([`SampleUnits::track_grows`]). Every track holds the window,
+    /// wherever it is set ([`DisplayMut::set_window`]).
     pub bounds: Window,
     /// The window this channel started with — what the file asked for, or what
     /// was derived for it when no window was declared.
@@ -61,9 +65,10 @@ pub struct ChannelSettings {
     /// How this channel's samples are written down in the file and in its GPU
     /// texture. It says which texture format the channel uploads to
     /// ([`kind`](Self::kind)): `Int8` (R8Uint, raw 8-bit — zero-copy), `Float`
-    /// (R32F, raw float, window/level on the GPU), or `Int16` (R16Uint — the
-    /// default, incl. RGB planes and any data the CPU widens, offsets or
-    /// rescales onto the 16-bit scale). That drives both texture allocation and
+    /// (R32F, the file's values as `f32` — floats of every depth and 32- and
+    /// 64-bit integers — with window/level on the GPU), or `Int16` (R16Uint —
+    /// the default, incl. RGB planes and any data the CPU widens or offsets
+    /// onto the 16-bit scale). That drives both texture allocation and
     /// the decode path in `crate::sync`. And it holds the conversions the
     /// window goes through on its way to the shader, the 3D view and a saved
     /// file.

@@ -303,6 +303,10 @@ pub(crate) fn build_volume(
     }
     let ckinds: Vec<ChannelKind> = plan.units[..n].iter().map(|u| u.kind()).collect();
     let affines: Vec<(f32, f32)> = plan.units[..n].iter().map(|u| u.volume_affine()).collect();
+    let limits: Vec<Option<f32>> = plan.units[..n]
+        .iter()
+        .map(|u| u.volume_limit(plan.format))
+        .collect();
 
     let (sx, sy, sz) = plan.strides;
     let (sx, sy, sz) = (sx.max(1), sy.max(1), sz.max(1));
@@ -364,6 +368,7 @@ pub(crate) fn build_volume(
                 z: oz,
                 row,
                 bricks,
+                limits: &limits,
             };
             // Read once at each change of phase: before and after each
             // plane's decode, and after the slice is written.
@@ -572,18 +577,28 @@ struct SliceOut<'a, 's> {
     z: u32,
     row: &'a mut Vec<f32>,
     bricks: &'a mut BrickMaxima,
+    /// Per channel, the magnitude its stored values saturate at, where the
+    /// format would otherwise hold them as infinite
+    /// ([`SampleUnits::volume_limit`]).
+    limits: &'a [Option<f32>],
 }
 
 impl SliceOut<'_, '_> {
     /// Store [`row`](Self::row) into the first texels of row `y` of channel
-    /// `c` — a value a texel, in texture units — leaving in it what they
-    /// read back as, read the rest of the row (left as it was, by a short
+    /// `c` — a value a texel, in texture units, saturated at the channel's
+    /// [`limits`](Self::limits) entry — leaving in it what they read back
+    /// as, read the rest of the row (left as it was, by a short
     /// decode) after them, and fold the whole row into the brick maxima: the
     /// values the GPU will hold, as [`PackedVolume::finish`] would have
     /// found them (to the bit once [`PackedVolume::finish_with`] has made
     /// every zero maximum +0.0, see [`SliceWork::bricks`]).
     fn store_row(&mut self, c: usize, y: u32) {
         let layout = self.layout;
+        if let Some(&Some(limit)) = self.limits.get(c) {
+            for v in self.row.iter_mut() {
+                *v = v.clamp(-limit, limit);
+            }
+        }
         let (t, k) = layout.place(c);
         let texel = layout.texel_bytes(t);
         let width = layout.dims.0 as usize;

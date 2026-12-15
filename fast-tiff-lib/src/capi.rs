@@ -1688,11 +1688,20 @@ pub unsafe extern "C" fn ftl_float_minmax(
         let range = h
             .inner
             .frame(index)
-            .and_then(|frame| h.with_scratch(|scratch| frame.value_range(scratch)))
+            .and_then(|frame| {
+                let wide = matches!(frame.info().bits_per_sample, 32 | 64);
+                Ok((wide, h.with_scratch(|scratch| frame.value_range(scratch))?))
+            })
             .with_context(|| format!("frame {index}"));
         match range {
-            Ok(r) => {
-                let (lo, hi) = r.unwrap_or((f32::NAN, f32::NAN));
+            Ok((wide, r)) => {
+                // A range to scale by: what a constant frame, or one with no
+                // finite value, has none of is `0..=1`.
+                let (lo, hi) = match (wide, r) {
+                    (false, _) => (f32::NAN, f32::NAN),
+                    (true, Some((lo, hi))) if hi > lo => (lo, hi),
+                    (true, _) => (0.0, 1.0),
+                };
                 if !min.is_null() {
                     min.write(lo);
                 }

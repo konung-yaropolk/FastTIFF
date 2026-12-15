@@ -121,6 +121,7 @@ impl VolumeRenderer for Staging {
             max_3d_size: 2048,
             unorm16: true,
             float32: true,
+            half_floats: false,
         }
     }
     fn volume_memory_available(&self) -> Option<u64> {
@@ -321,6 +322,7 @@ fn building_a_volume_of_an_uncompressed_stack_copies_no_plane() {
         max_3d_size: 2048,
         unorm16: true,
         float32: true,
+        half_floats: false,
     };
     let screen = fast_tiff_viewer::PhysicalPx::UNKNOWN;
     let build = || fast_tiff_viewer::testing::build_volume(&doc, caps, usize::MAX, 0, screen);

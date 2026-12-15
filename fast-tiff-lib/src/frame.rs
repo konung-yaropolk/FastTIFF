@@ -495,9 +495,15 @@ impl<'a> Frame<'a> {
 
     /// The smallest and largest finite values of a 32- or 64-bit frame,
     /// integer or float, over every sample — the range ImageJ auto-contrasts a
-    /// 32-bit image to. `(0, 1)` when there is no usable range (no finite
-    /// value, or a constant frame); `None` for 8- and 16-bit frames, whose
-    /// range is their type's.
+    /// 32-bit image to — folded where the file holds them, copying nothing
+    /// when the frame is one uncompressed run.
+    ///
+    /// The values as they are: a constant frame answers its value twice, so
+    /// a caller looking for contrast can tell it from one that spans `0..=1`.
+    /// `None` for a frame with no finite value, and for 8- and 16-bit
+    /// frames, whose range is their type's. Scaling by it takes a range that
+    /// is one: the C API's `ftl_float_minmax` answers `0..=1` for a constant
+    /// frame and one with no finite value.
     pub fn value_range(&self, scratch: &mut DecodeScratch) -> Result<Option<(f32, f32)>> {
         core::value_range(self.src(), scratch)
     }

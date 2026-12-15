@@ -102,14 +102,9 @@ pub struct ChannelView {
     /// sample units: the file's values, as
     /// [`read_plane_f32`](crate::HostContextExt::read_plane_f32) returns them. An
     /// 8-bit channel's window is within `0..=255`, a signed channel's can be
-    /// negative, a float channel's is in the data's own values. Compare it with
-    /// `read_plane_f32` samples, not with `read_plane_u16` ones, which are on a
-    /// display scale of their own.
-    ///
-    /// One exception, until FastTIFF shows half floats as floats: it draws a
-    /// 16-bit float channel as the samples' stored bits, so that channel's
-    /// window is over those bits, not over its `read_plane_f32` values.
-    /// `read_plane_u16` applies it as it is drawn.
+    /// negative, a float channel's, and a 32- or 64-bit integer one's, is in
+    /// the data's own values. Compare it with `read_plane_f32` samples, not
+    /// with `read_plane_u16` ones, which are on a display scale of their own.
     pub min: f32,
     /// Contrast window high end — the value shown at full intensity — in the
     /// same units as [`min`](Self::min).

@@ -109,6 +109,9 @@ pub mod channels;
 mod colormap;
 mod dimensions;
 mod display;
+/// Wide integers and half floats are drawn as floats: one scale for a stack.
+#[cfg(test)]
+mod display_scale_tests;
 mod document;
 mod frame;
 pub mod histogram;

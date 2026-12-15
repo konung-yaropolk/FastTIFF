@@ -109,3 +109,53 @@ fn a_stack_at_either_edge_can_always_be_separated() {
         );
     }
 }
+
+/// A window over integers reads as whole numbers, wherever an auto contrast
+/// put its ends; a calibrated one, and a float one, keep their decimals.
+#[test]
+fn an_integer_window_reads_in_whole_numbers() {
+    assert_eq!(format_calibrated(None, 37.43, true), "37");
+    assert_eq!(format_calibrated(None, 37.43, false), "37.43");
+    assert_eq!(format_calibrated(None, 4_000_000_000.0, true), "4000000000");
+    assert_eq!(format_calibrated(Some((0.0, 0.5)), 3.0, true), "1.50");
+    assert_eq!(format_calibrated(None, 0.25, false), "0.25");
+}
+
+/// A drag over a channel of integers lands on whole numbers; an end nobody
+/// dragged, and a float channel's, stay as they are.
+#[test]
+fn a_dragged_integer_window_lands_on_whole_numbers() {
+    let before = (10.25, 90.75);
+    assert_eq!(snapped(before, (12.4, 90.75), true), (12.0, 90.75));
+    assert_eq!(snapped(before, (12.4, 92.6), true), (12.0, 93.0), "both");
+    assert_eq!(snapped(before, before, true), before, "not dragged");
+    assert_eq!(snapped(before, (12.4, 90.75), false), (12.4, 90.75));
+    // Rounded past the end that stayed, which follows.
+    assert_eq!(snapped((10.0, 10.8), (10.6, 10.8), true), (11.0, 11.0));
+    assert_eq!(snapped((10.3, 12.0), (10.3, 10.4), true), (10.0, 10.0));
+}
+
+/// A value that rounds to zero reads as zero, not as a negative zero.
+#[test]
+fn a_window_end_just_below_zero_reads_zero() {
+    assert_eq!(format_calibrated(None, -0.3, true), "0");
+    assert_eq!(format_calibrated(None, -0.5, true), "0");
+    assert_eq!(format_calibrated(None, -0.0, false), "0");
+    assert_eq!(format_calibrated(None, -0.7, true), "-1");
+    assert_eq!(format_calibrated(None, -0.3, false), "-0.30");
+}
+
+/// A window past the track is drawn where it is, the track widened to hold
+/// it, and not moved into the track: a slider that is not dragged changes no
+/// window, wherever the viewer put it.
+#[test]
+fn a_window_past_the_track_is_left_where_it_is() {
+    let ctx = egui::Context::default();
+    for (min, max) in [(-50.0, 2_000.0), (500.0, 100_000.0), (-9.0, -3.0)] {
+        let (mut lo, mut hi) = (min, max);
+        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+            range_slider(ui, 0, &mut lo, &mut hi, 0.0, 1_000.0, 200.0, None, true);
+        });
+        assert_eq!((lo, hi), (min, max));
+    }
+}

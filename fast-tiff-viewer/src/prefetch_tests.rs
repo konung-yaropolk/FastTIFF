@@ -13,6 +13,9 @@ const REV: Revision = Revision {
     enabled: 1,
 };
 
+/// No channel's range folded by the worker.
+const NO_RANGES: [bool; MAX_CHANNELS] = [false; MAX_CHANNELS];
+
 fn stack(compression: Compression) -> TiffStack {
     let opts = WriterOptions::new(W, H, SampleType::U16).compression(compression);
     let mut w = TiffWriter::new(std::io::Cursor::new(Vec::new()), opts).unwrap();
@@ -197,6 +200,7 @@ fn the_read_ahead_decodes_ahead_only_what_the_file_does_not_hold() {
             jobs: vec![job.clone()],
             parallel: false,
             binning: None,
+            ranges: NO_RANGES,
         };
         read_ahead(
             tiff,
@@ -262,7 +266,7 @@ fn an_uncompressed_frame_in_the_other_byte_order_is_published_ahead() {
     let job = ChannelJob { ifd_idx: 1, ..job };
     let want = decode_owned(&tiff, std::slice::from_ref(&job)).unwrap();
     let p = Prefetcher::new(Arc::new(tiff)).expect("the thread should spawn");
-    p.request(REV, 1, vec![job], None);
+    p.request(REV, 1, vec![job], None, NO_RANGES);
     let start = Instant::now();
     let got = loop {
         if let Some(r) = p.take_matching(REV, 1) {
@@ -354,7 +358,7 @@ fn the_read_ahead_answers_the_frame_asked_for_last() {
     let tiff = Arc::new(stack(Compression::Deflate));
     let p = Prefetcher::new(tiff).expect("the thread should spawn");
     for frame in [3, 4, 5] {
-        p.request(REV, frame, vec![job()], None);
+        p.request(REV, frame, vec![job()], None, NO_RANGES);
     }
     let start = Instant::now();
     let got = loop {
@@ -416,7 +420,7 @@ fn a_frame_read_ahead_under_an_old_layout_is_refused() {
         .services
         .start_prefetch(&stack.tiff)
         .expect("a compressed stack reads ahead");
-    p.request(before, 1, jobs, None);
+    p.request(before, 1, jobs, None, NO_RANGES);
 
     crate::dimensions::apply_dimension_override(&mut stack, 3, 1, 2);
     let after = stack.display.revision();
@@ -478,7 +482,7 @@ fn the_read_ahead_bins_the_frame_it_decodes() {
     let jobs = build_jobs(&stack, 2, &[true, true]);
     let binning = Binning::of(&stack);
     let p = stack.services.prefetch.as_ref().unwrap();
-    p.request(revision, 2, jobs, Some(binning));
+    p.request(revision, 2, jobs, Some(binning), NO_RANGES);
     let got = take(&stack, 2);
     stack.set_frame(2);
     assert_eq!(got.histograms, frame_histograms(&stack));
@@ -490,7 +494,7 @@ fn the_read_ahead_bins_the_frame_it_decodes() {
         .prefetch
         .as_ref()
         .unwrap()
-        .request(revision, 1, jobs, None);
+        .request(revision, 1, jobs, None, NO_RANGES);
     assert!(take(&stack, 1).histograms.is_empty());
 }
 
@@ -522,12 +526,12 @@ fn the_read_ahead_decodes_into_the_buffers_handed_back() {
         },
         _ => panic!("one channel asked for"),
     };
-    p.request(REV, 0, vec![job()], None);
+    p.request(REV, 0, vec![job()], None, NO_RANGES);
     let first = take(0);
     let at = ptr(&first);
     p.recycle(first);
     for frame in 1..4 {
-        p.request(REV, frame, vec![job()], None);
+        p.request(REV, frame, vec![job()], None, NO_RANGES);
         let next = take(frame);
         assert_eq!(
             ptr(&next),
@@ -537,8 +541,8 @@ fn the_read_ahead_decodes_into_the_buffers_handed_back() {
         p.recycle(next);
     }
     // Not handed back, the next frame cannot be decoded into it.
-    p.request(REV, 9, vec![job()], None);
+    p.request(REV, 9, vec![job()], None, NO_RANGES);
     let kept = take(9);
-    p.request(REV, 10, vec![job()], None);
+    p.request(REV, 10, vec![job()], None, NO_RANGES);
     assert_ne!(ptr(&take(10)), ptr(&kept));
 }

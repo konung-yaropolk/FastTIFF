@@ -131,6 +131,18 @@ fn range_bits(r: Option<(f32, f32)>) -> Option<(u32, u32)> {
     r.map(|(a, b)| (a.to_bits(), b.to_bits()))
 }
 
+/// `value_range` of `frame` as the old decoder's `frame_float_minmax` gave
+/// it: a range to scale by, `0..=1` for a wide frame that has none (constant,
+/// or nothing finite), where `value_range` gives the values as they are.
+fn scale_range(frame: &Frame<'_>, scratch: &mut DecodeScratch) -> Result<Option<(f32, f32)>> {
+    let wide = matches!(frame.info().bits_per_sample, 32 | 64);
+    Ok(match frame.value_range(scratch)? {
+        Some((lo, hi)) if hi > lo => Some((lo, hi)),
+        _ if wide => Some((0.0, 1.0)),
+        _ => None,
+    })
+}
+
 /// A buffer that already holds something, of the wrong length.
 fn dirty<T: Copy>(fill: T, len: usize) -> Vec<T> {
     vec![fill; len]
@@ -508,7 +520,7 @@ fn compare_frame_api(
     same(
         &format!("{label} value_range"),
         &old::frame_float_minmax(file, info, order).map(range_bits),
-        &frame.value_range(&mut warm).map(range_bits),
+        &scale_range(frame, &mut warm).map(range_bits),
     );
 
     compare_exact(frame, info, label, &mut warm);
@@ -1839,7 +1851,7 @@ fn compare_large(which: usize) {
             same(
                 &format!("{label} value_range"),
                 &old::frame_float_minmax(&file, &info, spec.order).map(range_bits),
-                &frame.value_range(&mut DecodeScratch::new()).map(range_bits),
+                &scale_range(&frame, &mut DecodeScratch::new()).map(range_bits),
             );
             if info.is_cmyk() {
                 same(

@@ -431,11 +431,14 @@ impl Texel for Float32 {
     }
 }
 
-/// The kind every channel of a volume is stored as: float if any channel is,
-/// else 16-bit if any is, else 8-bit. A stack's channels share a sample type
-/// in practice; this only decides the rare mixed case, conservatively.
+/// The kind every channel of a volume is stored as: wide float if any channel
+/// is, else float if any is, else 16-bit if any is, else 8-bit. A stack's
+/// channels share a sample type in practice; this only decides the rare
+/// mixed case, conservatively.
 pub fn common_kind(kinds: &[VolumeKind]) -> VolumeKind {
-    if kinds.contains(&VolumeKind::F32) {
+    if kinds.contains(&VolumeKind::F32Wide) {
+        VolumeKind::F32Wide
+    } else if kinds.contains(&VolumeKind::F32) {
         VolumeKind::F32
     } else if kinds.contains(&VolumeKind::U16) {
         VolumeKind::U16
@@ -822,7 +825,7 @@ pub fn read_sample(kind: VolumeKind, bytes: &[u8], i: usize) -> f32 {
     match kind {
         VolumeKind::U8 => bytes[i] as f32 / 255.0,
         VolumeKind::U16 => u16::from_ne_bytes([bytes[2 * i], bytes[2 * i + 1]]) as f32 / 65535.0,
-        VolumeKind::F32 => f32::from_ne_bytes([
+        VolumeKind::F32 | VolumeKind::F32Wide => f32::from_ne_bytes([
             bytes[4 * i],
             bytes[4 * i + 1],
             bytes[4 * i + 2],

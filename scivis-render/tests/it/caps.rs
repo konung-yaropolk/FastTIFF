@@ -5,14 +5,15 @@
 //! `src/renderer_tests.rs` pins that function for caps written out by hand.
 //! What each backend answers is set in its own `new`, from the device it is
 //! given, and is pinned here, on a real device: glow keeps every kind at its
-//! own width, wgpu a 16-bit volume as a unorm where the device filters one
-//! and a float volume always as a half float. A backend that answered
-//! otherwise would still draw (a 16-bit volume as half floats looks much the
-//! same), and the other GPU suites upload only 8-bit volumes, so nothing else
-//! would see it: glow saying `float32: false` silently halves its float
-//! volumes' precision, and wgpu saying `float32: true` asks for a filtered
-//! R32Float that a device without `FLOAT32_FILTERABLE` refuses, the first
-//! time a float stack is shown in 3D.
+//! own width, wgpu a 16-bit volume as a unorm where the device filters one,
+//! a float volume always as a half float, and a wide float volume as a full
+//! float where the device filters one. A backend that answered otherwise
+//! would still draw (a 16-bit volume as half floats looks much the same),
+//! and the other GPU suites upload only 8-bit volumes, so nothing else would
+//! see it: glow saying `float32: false` silently halves its float volumes'
+//! precision, and wgpu saying `float32: true` on a device without
+//! `FLOAT32_FILTERABLE` asks for a filtered R32Float the device refuses, the
+//! first time a stack of 64-bit integers is shown in 3D.
 //!
 //! Then each kind is drawn: the 8-bit scene's volume as 16-bit and as float
 //! samples standing for the same values, through the textures each backend
@@ -30,7 +31,12 @@ use scivis_render::{
     VolumeCaps, VolumeImage, VolumeInterp, VolumeKind, VolumeRender, VolumeRenderer,
 };
 
-const KINDS: [VolumeKind; 3] = [VolumeKind::U8, VolumeKind::U16, VolumeKind::F32];
+const KINDS: [VolumeKind; 4] = [
+    VolumeKind::U8,
+    VolumeKind::U16,
+    VolumeKind::F32,
+    VolumeKind::F32Wide,
+];
 
 /// The size of every capture here: small, for a software rasterizer.
 const SIZE: (u32, u32) = (48, 36);
@@ -102,6 +108,7 @@ fn the_glow_backend_stores_every_kind_at_its_own_width() {
             max_3d_size: max_3d,
             unorm16: true,
             float32: true,
+            half_floats: false,
         }
     );
     for mode in [VolumeRender::Mip, VolumeRender::Alpha] {
@@ -135,7 +142,11 @@ fn the_wgpu_backend_stores_float_as_half_and_16_bit_as_the_device_filters() {
                 .device
                 .features()
                 .contains(wgpu::Features::TEXTURE_FORMAT_16BIT_NORM),
-            float32: false,
+            float32: gpu
+                .device
+                .features()
+                .contains(wgpu::Features::FLOAT32_FILTERABLE),
+            half_floats: true,
         }
     );
     for mode in [VolumeRender::Mip, VolumeRender::Alpha] {

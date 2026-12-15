@@ -183,8 +183,9 @@ mod glue {
     }
 
     /// Backend hook for `eframe::NativeOptions`: ask the renderer which optional
-    /// device features are worth having (16-bit-norm textures, for full-precision
-    /// volume data) and request them when the adapter offers them.
+    /// device features are worth having (16-bit-norm textures and filtered
+    /// 32-bit floats, for full-precision volume data) and request them when the
+    /// adapter offers them.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn tune_native_options(options: &mut eframe::NativeOptions) {
         if let egui_wgpu::WgpuSetup::CreateNew(setup) = &mut options.wgpu_options.wgpu_setup {

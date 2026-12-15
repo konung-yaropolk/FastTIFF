@@ -69,7 +69,8 @@ mod bench {
     const HELP: &str = "\
 volume_bench [options]
   --only NAMES        comma-separated stacks to run (default: all of
-                      u8-none,u16-none,u16-lzw,u16-zstd,4d-lzw,f32-none)
+                      u8-none,u16-none,u16-lzw,u16-zstd,4d-lzw,f32-none,
+                      u32-none,u32-lzw)
   --rounds N          builds of each stack (default 3; a 4D stack builds every
                       timepoint each round)
   --budget-mib N      GPU bytes the volume may take, MiB (default 768: the
@@ -83,6 +84,7 @@ volume_bench [options]
   --u16 WxHxZ         the 16-bit stacks (default 2048x2048x256: 2 GiB)
   --4d WxHxZxTxC      the 4D stack, 16-bit (default 1024x1024x64x8x2: 2 GiB)
   --f32 WxHxZ         the float stack (default 1024x1024x256: 1 GiB)
+  --u32 WxHxZ         the 32-bit integer stacks (default 1024x1024x256: 1 GiB)
   --dir PATH          where the stacks are written (default: the OS temp dir)
   --digest BOOL       hash every volume built and print the first's per stack
                       (default false)";
@@ -131,6 +133,7 @@ volume_bench [options]
         u16: (u32, u32, u32),
         four_d: (u32, u32, u32, u32, u32),
         f32: (u32, u32, u32),
+        u32: (u32, u32, u32),
         dir: PathBuf,
         digest: bool,
     }
@@ -154,12 +157,14 @@ volume_bench [options]
                 max_3d_size: 2048,
                 unorm16: true,
                 float32: false,
+                half_floats: true,
             },
             screen: PhysicalPx::new(1920.0, 1080.0),
             u8: (2048, 2048, 256),
             u16: (2048, 2048, 256),
             four_d: (1024, 1024, 64, 8, 2),
             f32: (1024, 1024, 256),
+            u32: (1024, 1024, 256),
             dir: std::env::temp_dir(),
             digest: false,
         };
@@ -200,6 +205,10 @@ volume_bench [options]
                 "--f32" => {
                     let [w, h, z] = dims::<3>(&value);
                     args.f32 = (w, h, z);
+                }
+                "--u32" => {
+                    let [w, h, z] = dims::<3>(&value);
+                    args.u32 = (w, h, z);
                 }
                 "--dir" => args.dir = PathBuf::from(value),
                 "--digest" => args.digest = truth(),
@@ -262,6 +271,22 @@ volume_bench [options]
             ty: SampleType::F32,
             compression: Compression::None,
         });
+        let (w, h, z) = args.u32;
+        for (name, compression) in [
+            ("u32-none", Compression::None),
+            ("u32-lzw", Compression::Lzw),
+        ] {
+            all.push(Stack {
+                name,
+                w,
+                h,
+                z,
+                t: 1,
+                c: 1,
+                ty: SampleType::U32,
+                compression,
+            });
+        }
         match &args.only {
             Some(only) => all
                 .into_iter()
@@ -341,6 +366,15 @@ volume_bench [options]
                     writer.write_frame_u16(&samples)?;
                 }
                 SampleType::F32 => writer.write_frame_f32(&samples)?,
+                // Spread past what 16 bits hold, as the data that is stored
+                // in 32 is.
+                SampleType::U32 => {
+                    let bytes: Vec<u8> = samples
+                        .iter()
+                        .flat_map(|&v| ((v * 1000.0) as u32).to_le_bytes())
+                        .collect();
+                    writer.write_frame_bytes(&bytes)?;
+                }
                 ty => anyhow::bail!("no synthetic {ty:?} stack"),
             }
         }

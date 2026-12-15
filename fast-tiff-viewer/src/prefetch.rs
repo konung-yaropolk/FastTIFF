@@ -57,12 +57,12 @@
 //! can never show the wrong frame.
 
 use crate::display::Revision;
-use crate::document::Document;
+use crate::document::{Document, Window};
 use crate::histogram::{Binning, Histogram};
 use crate::worker::{CancelToken, LatestWorker, Unclaimed};
 use fast_tiff_lib::units::{CmykRgb16, CmykRgb8, Display, File, Stored, Units};
 use fast_tiff_lib::{ByteOrder, Coverage, Crop, DecodeScratch, Frame, Pixels, TiffStack};
-use scivis_render::ChannelKind;
+use scivis_render::{ChannelKind, MAX_CHANNELS};
 use std::sync::{Arc, Mutex};
 
 /// One channel's decoded pixels, in the format its GPU texture expects.
@@ -301,8 +301,8 @@ impl Planes<'_> {
 enum Reading {
     /// An `R8Uint` channel: the file's own bytes.
     Stored(ByteOrder),
-    /// An `R16Uint` channel: the decoder's 16-bit display scale, a wide
-    /// plane ranged to its own values.
+    /// An `R16Uint` channel: the decoder's 16-bit display scale, fixed for
+    /// the 8- and 16-bit integers read on it.
     Display,
     /// An `R32F` channel: the file's own values.
     File,
@@ -344,10 +344,11 @@ macro_rules! with_units {
 /// How `job` reads `frame`: its units, and which of the read's planes.
 ///
 /// What each texture format has always been decoded as. A float channel is
-/// the file's own values of the frame's first plane. An 8- or 16-bit channel
-/// of a CMYK frame is one of the red, green and blue its inks convert to;
-/// one of an RGB frame is its sample plane, as bytes or on the display scale;
-/// and any other is the frame's first plane, likewise. An 8-bit RGB channel
+/// the file's own values: of its sample plane in an RGB frame, of the first
+/// plane in any other. An 8- or 16-bit channel of a CMYK frame is one of the
+/// red, green and blue its inks convert to; one of an RGB frame is its sample
+/// plane, as bytes or on the display scale; and any other is the frame's
+/// first plane, likewise. An 8-bit RGB channel
 /// is refused for a frame that is not 8-bit (or 4-bit, whose indices are
 /// bytes too), as the reader it replaced refused it: its bytes would be
 /// another depth's.
@@ -355,6 +356,7 @@ fn reading(job: &ChannelJob, frame: &Frame<'_>) -> anyhow::Result<(Reading, usiz
     let info = frame.info();
     let cmyk = info.is_cmyk();
     Ok(match job.kind {
+        ChannelKind::Float if job.rgb => (Reading::File, job.plane),
         ChannelKind::Float => (Reading::File, 0),
         ChannelKind::Int8 if cmyk => (Reading::CmykRgb8, job.plane),
         ChannelKind::Int8 if job.rgb => {
@@ -556,12 +558,11 @@ pub(crate) fn decode_jobs<'a>(
         jobs.iter().map(|j| (j.channel, None)).collect();
     let channels: Vec<usize> = jobs.iter().map(|j| j.channel).collect();
 
-    // Batched: every job is a plane of one IFD with one integer kind.
+    // Batched: every job is a plane of one IFD with one kind.
     let batched = jobs.len() > 1
         && jobs
             .iter()
-            .all(|j| j.rgb && j.ifd_idx == jobs[0].ifd_idx && j.kind == jobs[0].kind)
-        && matches!(jobs[0].kind, ChannelKind::Int8 | ChannelKind::Int16);
+            .all(|j| j.rgb && j.ifd_idx == jobs[0].ifd_idx && j.kind == jobs[0].kind);
     if batched {
         let frame = frame_of(&jobs[0]);
         let (reading, _) = reading(&jobs[0], frame)?;
@@ -702,6 +703,10 @@ pub(crate) struct DecodedChannel {
     pub height: u32,
     pub kind: ChannelKind,
     pub data: Decoded,
+    /// The finite range of `data`, folded by the worker while it held the
+    /// plane, when the request asked for it ([`Request::ranges`]) and the
+    /// plane has a finite value; `None` otherwise.
+    pub range: Option<Window>,
 }
 
 /// A fully-decoded frame produced by the worker, tagged with what it was asked
@@ -735,6 +740,12 @@ struct Request {
     parallel: bool,
     /// How to bin the frame once decoded, when its histograms are wanted.
     binning: Option<Binning>,
+    /// The display channels whose planes' finite range to fold once decoded
+    /// ([`DecodedChannel::range`]): those whose slider track grows with what
+    /// is shown (`SampleUnits::track_grows`), so that the interface thread,
+    /// which widens the track, does not pass over every value of a frame
+    /// read ahead.
+    ranges: [bool; MAX_CHANNELS],
 }
 
 /// How many frames' buffers [`Prefetcher::recycle`] keeps for the worker:
@@ -787,19 +798,22 @@ impl Prefetcher {
     }
 
     /// Ask the worker to decode `frame_index`'s `jobs`, built under display
-    /// `revision`, and with `binning` to bin them into
-    /// [`PrefetchResult::histograms`]. Fire-and-forget. A different frame (or
-    /// revision) replaces whatever was asked before and cancels it; the same
-    /// one again is ignored while it is still pending, `binning` included.
+    /// `revision`, with `binning` to bin them into
+    /// [`PrefetchResult::histograms`], and to fold the range of the channels
+    /// `ranges` selects into [`DecodedChannel::range`]. Fire-and-forget. A
+    /// different frame (or revision) replaces whatever was asked before and
+    /// cancels it; the same one again is ignored while it is still pending,
+    /// `binning` and `ranges` included.
     ///
-    /// Page-touch mode decodes nothing ahead, so it bins nothing either: the
-    /// interface thread bins what it reads inline.
+    /// Page-touch mode decodes nothing ahead, so it bins and folds nothing
+    /// either: the interface thread does, with what it reads inline.
     pub(crate) fn request(
         &self,
         revision: Revision,
         frame_index: usize,
         jobs: Vec<ChannelJob>,
         binning: Option<Binning>,
+        ranges: [bool; MAX_CHANNELS],
     ) {
         self.worker.request(
             (revision, frame_index),
@@ -807,6 +821,7 @@ impl Prefetcher {
                 jobs,
                 parallel: fast_tiff_lib::parallel_decode_enabled(),
                 binning,
+                ranges,
             },
         );
     }
@@ -908,15 +923,26 @@ fn read_ahead(
             .collect(),
         None => Vec::new(),
     };
+    // Folded here for the same reason, and on every frame: 1.5 ms a plane of
+    // 2048 x 2048 that the interface thread would otherwise spend.
     let channels = req
         .jobs
         .iter()
-        .map(|job| DecodedChannel {
-            channel: job.channel,
-            width: job.width,
-            height: job.height,
-            kind: job.kind,
-            data: bufs.take(job.channel),
+        .map(|job| {
+            let range = match bufs.view(job.channel) {
+                Samples::F32(values) if req.ranges.get(job.channel) == Some(&true) => {
+                    crate::channels::shown_range(values)
+                }
+                _ => None,
+            };
+            DecodedChannel {
+                channel: job.channel,
+                width: job.width,
+                height: job.height,
+                kind: job.kind,
+                data: bufs.take(job.channel),
+                range,
+            }
         })
         .collect();
     Some(PrefetchResult {

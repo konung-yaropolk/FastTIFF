@@ -336,7 +336,17 @@ beside a file. Details are in [`oir-reader/README.md`](oir-reader/README.md).
 
 - Multi-frame grayscale, multi-channel composite, and RGB TIFFs (chunky or
   planar) in 8-bit, 16-bit, and 32-bit (integer or float) - 32-bit and float
-  data is auto-ranged into the display, RGB is split into R/G/B planes.
+  data is auto-ranged into the display, RGB is split into R/G/B planes. A
+  channel of floats of any depth, 16-bit included, or of 32- or 64-bit
+  integers, and such a component of an RGB image, is drawn from its values,
+  the window applied on the GPU: one scale for the whole stack, so a value has
+  the same brightness in every frame, slice and tile row, in 2D and 3D, and a
+  frame far brighter than the first is not cut off once the window is widened
+  to it. For integers and half floats the contrast slider's track, and the
+  histogram's, grow to hold every value of each frame shown and the brightest
+  of the 3D volume, so the slider and Auto reach a frame far brighter than
+  the first; for 32- and 64-bit floats they span the first frame with
+  contrast, as they always have.
 - CMYK (Separated) TIFFs, 8- and 16-bit: the four ink plates are converted to
   RGB for display, since ink subtracts from white where the compositing shader
   adds. The status bar says `CMYK->RGB` so it is clear the three channels shown

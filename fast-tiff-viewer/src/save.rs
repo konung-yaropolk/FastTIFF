@@ -57,13 +57,8 @@
 //! one thing only: a stack ImageJ does not open is not saved uncompressed for
 //! an overlay ImageJ would never show (below, and [`imagej_overlay`]).
 //!
-//! The display range a half-float stack is saved with (`min=`/`max=`) is in
-//! the units its window is in, which until the viewer shows a half-float
-//! channel as float (step B7 of the analysis design) are its stored bits
-//! under Identity: tifffile reads `min=1 max=64512` from a stack running from
-//! 1.0 to -inf. Once B7 puts that window in float units the save writes float
-//! units with no change here, and a file saved before then reopens with a
-//! window of two bit patterns read as floats.
+//! The display range a stack is saved with (`min=`/`max=`) is the window on
+//! screen, in the samples' own values: a half-float stack's as any float's.
 //!
 //! # Compressed: Deflate, level 1, no predictor
 //!
@@ -876,8 +871,7 @@ fn metadata_of(stack: &SaveSource) -> StackMetaWrite {
     // file open on auto-contrast, which is a visible change to something the
     // user did not touch. In ImageJ's units for the samples, which are the
     // file's own except for signed 16-bit (see `SampleUnits::to_imagej`), and
-    // the same definition opening a file reads the range back with. A half
-    // float's window is in its stored bits until B7 (module docs).
+    // the same definition opening a file reads the range back with.
     if let Some(first) = stack.display.settings().first() {
         let (lo, hi) = first.units.to_imagej(first.window);
         out = out.range(lo, hi);

@@ -36,8 +36,8 @@
 //!   read. There is no filtering to reproduce, which is the other reason the
 //!   copy is defined at the image's own size rather than at the zoom on screen.
 //!
-//! The parts that *are* reproduced are the window/level with its one-unit floor
-//! on the span, the LUT lookup through a linear sampler, and the clamped
+//! The parts that *are* reproduced are the window/level with its floor on the
+//! span ([`span_floor`]), the LUT lookup through a linear sampler, and the clamped
 //! additive blend. Each has its own test.
 //!
 //! # A band at a time, and a limit
@@ -73,7 +73,7 @@ use crate::prefetch::{
 };
 use anyhow::{Context, Result};
 use fast_tiff_lib::{Crop, PARALLEL_MIN_PIXELS};
-use scivis_render::Lut;
+use scivis_render::{ChannelKind, Lut};
 use std::ops::Range;
 
 /// A composed image, ready for the clipboard: 8-bit RGBA, row-major, no padding.
@@ -150,16 +150,31 @@ fn rgba_bytes(width: u32, height: u32) -> u64 {
     (width as u64 * height as u64).saturating_mul(4)
 }
 
-/// `value` mapped into 0..1 by a channel's contrast window.
+/// The least span the shader divides a channel's window by, in the units of
+/// its texture.
 ///
-/// The `max(span, 1.0)` is not a guard against division by zero, or not only
-/// that: it is what the shader does, so it is what this does. A window whose
-/// handles have been dragged together spans less than one sample unit, and the
-/// floor makes such a window behave as a one-unit window rather than as an
-/// infinitely steep one. Copying a picture that was thresholded differently
-/// from the one on screen would be a quiet, plausible-looking wrong answer.
-pub(crate) fn windowed(value: f32, min: f32, max: f32) -> f32 {
-    let span = (max - min).max(1.0);
+/// For an integer texture one step of it: a window whose handles have been
+/// dragged together then behaves as a one-unit window, a threshold, rather
+/// than dividing by zero. A float channel's values may all lie within a
+/// fraction of one, where a floor of one would draw every window narrower than
+/// that as if it were that wide, and so too dark; its floor is only there to
+/// divide by.
+pub(crate) fn span_floor(kind: ChannelKind) -> f32 {
+    match kind {
+        ChannelKind::Int8 | ChannelKind::Int16 => 1.0,
+        ChannelKind::Float => 1e-30,
+    }
+}
+
+/// `value` mapped into 0..1 by a channel's contrast window, whose span is at
+/// least `floor` ([`span_floor`]).
+///
+/// The floor is not a guard against division by zero, or not only that: it is
+/// what the shader does, so it is what this does. Copying a picture that was
+/// thresholded differently from the one on screen would be a quiet,
+/// plausible-looking wrong answer.
+pub(crate) fn windowed(value: f32, min: f32, max: f32, floor: f32) -> f32 {
+    let span = (max - min).max(floor);
     ((value - min) / span).clamp(0.0, 1.0)
 }
 
@@ -212,7 +227,8 @@ fn to_byte(v: f32) -> u8 {
 }
 
 /// One channel as it is composed: where its samples are among the decoded
-/// bands, its window in its texture's units, and its LUT.
+/// bands, its window in its texture's units with the floor on its span, and
+/// its LUT.
 struct Layer<'a> {
     /// Its IFD's band, in [`compose`]'s sources.
     source: usize,
@@ -220,10 +236,16 @@ struct Layer<'a> {
     plane: usize,
     min: f32,
     max: f32,
+    floor: f32,
     lut: &'a Lut,
 }
 
 impl Layer<'_> {
+    /// Where `value`, a sample of this channel, sits in its window.
+    fn windowed(&self, value: f32) -> f32 {
+        windowed(value, self.min, self.max, self.floor)
+    }
+
     /// This channel's decoded samples, and where `row` starts in them.
     fn samples<'s>(
         &self,
@@ -332,6 +354,7 @@ fn compose(
             plane: sources[source].jobs.len(),
             min,
             max,
+            floor: span_floor(s.kind()),
             lut,
         });
         sources[source].jobs.push(job);
@@ -441,7 +464,7 @@ fn compose_one(layer: &Layer<'_>, data: Samples<'_>, first: usize, out: &mut [u8
         let Some(value) = sample(data, first + i) else {
             break;
         };
-        let rgb = lut_sample(layer.lut, windowed(value, layer.min, layer.max));
+        let rgb = lut_sample(layer.lut, layer.windowed(value));
         for (o, v) in px.iter_mut().zip(rgb) {
             *o = to_byte(v);
         }
@@ -466,7 +489,7 @@ fn compose_many(
             let Some(value) = sample(data, first + i) else {
                 break;
             };
-            let rgb = lut_sample(layer.lut, windowed(value, layer.min, layer.max));
+            let rgb = lut_sample(layer.lut, layer.windowed(value));
             for (o, v) in sum.iter_mut().zip(rgb) {
                 *o += v;
             }

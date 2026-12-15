@@ -144,8 +144,16 @@ fn channel_value(itex: texture_2d<u32>, ftex: texture_2d<f32>, is_float: bool, u
     return sample_channel(itex, uv, footprint);
 }
 
+// The least span a window is divided by, for one whose ends have met. An
+// integer channel's is one step of its texture, which no narrower window could
+// tell apart. A float channel's values may all lie within a fraction of one
+// (a ratio, a probability, a half float), so its floor is only there to divide
+// by; `windowed` in fast-tiff-viewer's snapshot.rs is the same on the CPU.
+const FLOAT_SPAN_FLOOR: f32 = 1e-30;
+
 fn apply_channel(value: f32, channel_index: i32, cp: ChannelParams) -> vec3<f32> {
-    let span = max(cp.min_max.y - cp.min_max.x, 1.0);
+    let least = select(1.0, FLOAT_SPAN_FLOOR, cp.is_float > 0.5);
+    let span = max(cp.min_max.y - cp.min_max.x, least);
     let t = clamp((value - cp.min_max.x) / span, 0.0, 1.0);
     let color = textureSample(lut_tex, lut_sampler, vec2<f32>(t, 0.5), channel_index).rgb;
     return color * cp.enabled;

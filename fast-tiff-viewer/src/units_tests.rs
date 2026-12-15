@@ -31,13 +31,29 @@ fn every_unit() -> Vec<(&'static str, SampleUnits)> {
         ),
         ("signed 16-bit", SampleUnits::display(DisplayMap::Signed16)),
         (
-            "rescaled wide",
-            SampleUnits::display(DisplayMap::Linear {
-                lo: -1000.0,
-                hi: 250_000.0,
-            }),
+            "wide integers",
+            SampleUnits::integers_as_float(Window::new(-1000.0, 250_000.0), 32),
+        ),
+        (
+            "64-bit integers",
+            SampleUnits::integers_as_float(Window::new(-1000.0, 250_000.0), 64),
+        ),
+        (
+            "half floats",
+            SampleUnits::half_float(Window::new(-3.0, 70_000.0)),
         ),
     ]
+}
+
+/// The span a float unit of [`every_unit`] was made with.
+fn span_of(what: &str) -> Window {
+    match what {
+        "float" => Window::new(0.0, 1.0),
+        "float, wide span" => Window::new(-3.0, 70_000.0),
+        "wide integers" | "64-bit integers" => Window::new(-1000.0, 250_000.0),
+        "half floats" => Window::new(-3.0, 70_000.0),
+        other => unreachable!("{other} has no span"),
+    }
 }
 
 /// Whether `v` survives a trip through a half float without becoming infinite.
@@ -114,10 +130,7 @@ fn the_whole_range_fills_the_texture() {
 fn the_volume_window_is_normalized_as_the_voxels_are() {
     for (what, units) in every_unit() {
         let (lo, hi) = if units.kind() == ChannelKind::Float {
-            units.to_unorm(match what {
-                "float" => Window::new(0.0, 1.0),
-                _ => Window::new(-3.0, 70_000.0),
-            })
+            units.to_unorm(span_of(what))
         } else {
             units.to_unorm(units.full_range())
         };
@@ -146,6 +159,71 @@ fn the_volume_window_is_normalized_as_the_voxels_are() {
         "{lo}..{hi}"
     );
     assert!(half_float_holds(hi), "{hi}");
+}
+
+/// A channel of 32- or 64-bit integers is normalized over at least the span
+/// that puts every 32-bit value in a half float: a frame or slice far brighter
+/// than the one the channel's span was taken from is stored finite, and in
+/// order, rather than infinite, past any window.
+#[test]
+fn every_32_bit_integer_fits_a_half_float_volume() {
+    let units = SampleUnits::integers_as_float(Window::new(0.0, 1000.0), 32);
+    let (_, top) = units.to_unorm(Window::new(0.0, u32::MAX as f32));
+    assert!(half_float_holds(top), "{top}");
+    // From a span starting at the least i32, the greatest still fits.
+    let least = i32::MIN as f32;
+    let units = SampleUnits::integers_as_float(Window::new(least, least + 1000.0), 32);
+    let (bottom, top) = units.to_unorm(Window::new(i32::MIN as f32, i32::MAX as f32));
+    assert!(
+        close(bottom, 0.0) && half_float_holds(top),
+        "{bottom}..{top}"
+    );
+    // Floats are normalized over their span alone, whose values a float
+    // channel's window may run to a fraction of one of.
+    let units = SampleUnits::float(Window::new(0.0, 1000.0));
+    assert_eq!(units.to_unorm(Window::new(0.0, 1000.0)), (0.0, 1.0));
+}
+
+/// A window over integers reads best in whole numbers: over every channel's
+/// values but those of floats.
+#[test]
+fn integer_values_are_told_from_floats() {
+    for (what, units) in every_unit() {
+        let floats = what.starts_with("float") || what.starts_with("half");
+        assert_eq!(units.integer_valued(), !floats, "{what}");
+    }
+}
+
+/// The slider track grows with what is shown for a float channel of integers
+/// or half floats; an 8- or 16-bit channel's is its type, and one of 32- or
+/// 64-bit floats keeps the opening scan's.
+#[test]
+fn the_track_grows_for_integers_and_half_floats() {
+    for (what, units) in every_unit() {
+        let grows = what.ends_with("integers") || what == "half floats";
+        assert_eq!(units.track_grows(), grows, "{what}");
+    }
+}
+
+/// A channel's volume is of its texture's kind, but for one of 64-bit
+/// integers: a wide float, a full float wherever the GPU filters one. Only
+/// that channel saturates, and only in a half-float volume, at the largest
+/// half float.
+#[test]
+fn sixty_four_bit_integers_have_a_volume_kind_of_their_own() {
+    use scivis_render::pack::TexelFormat::*;
+    for (what, units) in every_unit() {
+        let wide = what == "64-bit integers";
+        let kind = match wide {
+            true => VolumeKind::F32Wide,
+            false => units.kind().volume_kind(),
+        };
+        assert_eq!(units.volume_kind(), kind, "{what}");
+        for format in [Unorm8, Unorm16, Float16, Float32] {
+            let limit = (wide && format == Float16).then_some(65_504.0);
+            assert_eq!(units.volume_limit(format), limit, "{what}, {format:?}");
+        }
+    }
 }
 
 /// ImageJ keeps a signed 16-bit image offset into unsigned and states its
@@ -185,12 +263,16 @@ fn each_unit_names_its_texture_kind() {
         SampleUnits::display(DisplayMap::Signed16).kind(),
         ChannelKind::Int16
     );
+    assert_eq!(
+        SampleUnits::integers_as_float(Window::new(0.0, 1.0), 64).kind(),
+        ChannelKind::Float
+    );
     for kind in [ChannelKind::Int8, ChannelKind::Int16, ChannelKind::Float] {
-        assert_eq!(SampleUnits::of(kind, None, None).kind(), kind);
+        assert_eq!(SampleUnits::of(kind, None).kind(), kind);
     }
     // With nothing to say what the 16-bit scale is of, it is its own unit.
     assert_eq!(
-        SampleUnits::of(ChannelKind::Int16, None, None).display_map(),
+        SampleUnits::of(ChannelKind::Int16, None).display_map(),
         Some(DisplayMap::Identity)
     );
 }
@@ -261,16 +343,11 @@ fn check_against_the_decoder(sample: SampleType, values: &[f64]) {
             .collect(),
         ChannelKind::Float => file.to_vec(),
     };
-    // A rescaled texture is quantized to steps of its range over the 16-bit
-    // scale; every other one holds the file's values exactly.
-    let step = match s.units.display_map() {
-        Some(DisplayMap::Linear { lo, hi }) => (hi - lo) / f32::from(u16::MAX),
-        _ => 0.0,
-    };
+    // Every texture holds the file's values exactly, or a map of them.
     for (i, (&t, &f)) in texture.iter().zip(file.iter()).enumerate() {
         let back = s.units.texture_to_file(t);
         assert!(
-            close(back, f) || (back - f).abs() <= step,
+            close(back, f),
             "{sample:?} pixel {i}: texture {t} reads back as {back}, the file says {f}"
         );
     }
@@ -298,34 +375,24 @@ fn every_depth_reads_its_texture_back_as_the_files_values() {
         &[-32_768.0, -1.0, 0.0, 1.0, 12_345.0, 32_767.0],
     );
     check_against_the_decoder(SampleType::F32, &[-2.5, 0.0, 0.125, 1e6]);
-    // A wide integer plane is rescaled through its own range, and the channel
-    // records that range: its ends read back exactly, the rest to within a
-    // step of the 16-bit scale.
+    // A wide integer plane is drawn from its values, as a float one is.
     check_against_the_decoder(SampleType::I32, &[-70_000.0, 0.0, 65_535.0, 1_000_000.0]);
     check_against_the_decoder(SampleType::U32, &[5.0, 70_000.0, 4_000_000.0]);
 }
 
-/// A 32-bit integer channel's window reaches the shader exactly as it did when
-/// the window was held on the rescaled 16-bit scale: the whole of the data is
-/// the whole of the texture.
+/// A 32-bit integer channel is a float channel: its texture holds its
+/// values, and its window, the data's range, reaches the shader as it is.
 #[test]
-fn a_wide_integer_window_is_the_rescaled_range() {
+fn a_wide_integer_channel_is_drawn_from_its_values() {
     let bytes = one_plane_bytes(SampleType::I32, &[-70_000.0, 0.0, 1_000_000.0]);
     let stack = Document::from_bytes(bytes, "wide.tif".into(), false).unwrap();
     let s = stack.display.settings()[0];
-    assert_eq!(s.kind(), ChannelKind::Int16);
-    assert_eq!(
-        s.units.display_map(),
-        Some(DisplayMap::Linear {
-            lo: -70_000.0,
-            hi: 1_000_000.0
-        })
-    );
-    let (lo, hi) = s.units.to_texture(s.window);
-    assert!(
-        close(lo, 0.0) && close(hi, f32::from(u16::MAX)),
-        "{lo}..{hi}"
-    );
+    assert_eq!(s.kind(), ChannelKind::Float);
+    assert!(s.units.integer_valued());
+    assert_eq!(s.units.display_map(), None);
+    assert_eq!(s.window, Window::new(-70_000.0, 1_000_000.0));
+    assert_eq!(s.units.to_texture(s.window), (-70_000.0, 1_000_000.0));
+    assert_eq!(s.units.to_imagej(s.window), (-70_000.0, 1_000_000.0));
 }
 
 /// An 8-bit file's declared range is the window it opens with, in its own

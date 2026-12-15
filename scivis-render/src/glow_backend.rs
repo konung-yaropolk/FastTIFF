@@ -149,6 +149,7 @@ impl VolumeGl {
                 max_3d_size: gl.get_parameter_i32(glow::MAX_3D_TEXTURE_SIZE).max(0) as u32,
                 unorm16: true,
                 float32: true,
+                half_floats: false,
             },
             u_vol_a: u("vol_a"),
             u_vol_b: u("vol_b"),

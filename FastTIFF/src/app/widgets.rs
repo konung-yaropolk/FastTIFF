@@ -11,16 +11,48 @@ use fast_tiff_viewer::{DocumentMut, Window, MAX_CHANNELS};
 /// window and bound the viewer holds is in — for display, applying the stack's
 /// linear calibration (`c0 + c1 * raw`) when present so the user sees real
 /// values; otherwise shows the value itself. Picks a coarse/fine precision by
-/// magnitude.
-pub(super) fn format_calibrated(calibration: Option<(f64, f64)>, raw: f32) -> String {
+/// magnitude, and shows the uncalibrated values of a channel of `integers`
+/// (see `SampleUnits::integer_valued`) as whole numbers: a window an auto
+/// contrast fitted between two of them is still a window over counts.
+pub(super) fn format_calibrated(
+    calibration: Option<(f64, f64)>,
+    raw: f32,
+    integers: bool,
+) -> String {
     let v = match calibration {
         Some((c0, c1)) => c0 + c1 * raw as f64,
         None => raw as f64,
     };
-    if v.abs() >= 100.0 || v.fract().abs() < 1e-6 {
-        format!("{v:.0}")
+    let whole = integers && calibration.is_none();
+    if whole || v.abs() >= 100.0 || v.fract().abs() < 1e-6 {
+        // What rounds to zero is written as zero: a window end an auto
+        // contrast left just below it reads "0", not "-0".
+        match format!("{v:.0}") {
+            zero if zero == "-0" => "0".to_owned(),
+            whole => whole,
+        }
     } else {
         format!("{v:.2}")
+    }
+}
+
+/// A window `before` that a slider made `after`, each end the slider moved
+/// snapped to a whole number for a channel of `integers`: what is dragged
+/// over counts lands on counts, and reads as the text beside it says. An end
+/// that did not move is left alone, so a window set some other way (an auto
+/// contrast, a file's own range) stays as it was set where it was not
+/// dragged.
+fn snapped(before: (f32, f32), after: (f32, f32), integers: bool) -> (f32, f32) {
+    let snap = |was: f32, is: f32| match integers && is != was {
+        true => is.round(),
+        false => is,
+    };
+    let (lo, hi) = (snap(before.0, after.0), snap(before.1, after.1));
+    // Rounding the end that moved can carry it past one that did not, which
+    // then follows, as the slider pushes it.
+    match after.1 != before.1 {
+        true => (lo.min(hi), hi),
+        false => (lo, hi.max(lo)),
     }
 }
 
@@ -53,11 +85,12 @@ const DISABLED_HANDLE_OPACITY: f32 = 1.0;
 /// end handles are sliced in half by the frame.
 const HANDLE_RADIUS: f32 = 6.0;
 
-/// A two-handle horizontal range slider editing `(min, max)` within the
-/// inclusive track `[lo, hi]` (all in the file's own sample units, as the
-/// viewer holds every window — see `fast_tiff_viewer::SampleUnits`). The handles can't
-/// cross. `salt` disambiguates the interaction ids when several sliders share
-/// a parent (e.g. one per channel). `tint`, when set, colors the selected span
+/// A two-handle horizontal range slider editing `(min, max)` along the
+/// inclusive track `[lo, hi]`, widened to hold them where they lie past it
+/// (all in the file's own sample units, as the viewer holds every window — see
+/// `fast_tiff_viewer::SampleUnits`). The handles can't cross. `salt`
+/// disambiguates the interaction ids when several sliders share a parent
+/// (e.g. one per channel). `tint`, when set, colors the selected span
 /// with the channel's display color (composite/RGB or pseudocolor); otherwise
 /// the default selection color is used.
 ///
@@ -86,10 +119,14 @@ pub(super) fn range_slider(
     tint: Option<Color32>,
     enabled: bool,
 ) -> egui::Rect {
-    // Defensive: keep the handles inside the track and ordered, even if the
-    // values were pushed out of range elsewhere (e.g. by the shift-sync).
-    *min = (*min).clamp(lo, hi);
-    *max = (*max).clamp(lo, hi).max(*min);
+    // A window past the track widens the track drawn rather than being moved
+    // into it: a slider changes a window only by being dragged, and the
+    // viewer's tracks hold their windows anyway. Ordered, defensively.
+    let (lo, hi) = (
+        if min.is_finite() { lo.min(*min) } else { lo },
+        if max.is_finite() { hi.max(*max) } else { hi },
+    );
+    *max = (*max).max(*min);
     let height = 18.0;
     let (rect, _) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
     let span = (hi - lo).max(f32::EPSILON);
@@ -287,6 +324,9 @@ fn draw_head(ui: &mut egui::Ui, head: RowHead<'_>) -> bool {
 /// file units — passed as separate borrows rather than the whole
 /// `ChannelSettings` so `head` can hold `&mut enabled` from the same struct at
 /// the same time.
+// Eight plain values, all of them the row's own: bundling them into a struct
+// for two callers would only move the list.
+#[allow(clippy::too_many_arguments)]
 fn contrast_row(
     ui: &mut egui::Ui,
     layout: ContrastLayout,
@@ -294,15 +334,22 @@ fn contrast_row(
     head: RowHead<'_>,
     (window, track): (&mut Window, Window),
     calibration: Option<(f64, f64)>,
+    integers: bool,
     tint: Option<Color32>,
 ) -> egui::Rangef {
     let Window { lo, hi } = track;
+    let before = (window.lo, window.hi);
     let Window { lo: min, hi: max } = window;
     let value = format!(
         "{} – {}",
-        format_calibrated(calibration, *min),
-        format_calibrated(calibration, *max),
+        format_calibrated(calibration, *min, integers),
+        format_calibrated(calibration, *max, integers),
     );
+    // What a drag on the slider below made of the window, onto whole numbers
+    // for a channel of integers.
+    let snap = |min: &mut f32, max: &mut f32| {
+        (*min, *max) = snapped(before, (*min, *max), integers);
+    };
     match layout {
         ContrastLayout::Inline => {
             let mut track = egui::Rangef::NOTHING;
@@ -317,6 +364,7 @@ fn contrast_row(
                 // fills what is left of the row.
                 let w = (ui.available_width() - VALUE_RESERVE).max(MIN_CONTRAST_SLIDER_W);
                 track = range_slider(ui, salt, min, max, lo, hi, w, tint, live).x_range();
+                snap(min, max);
                 ui.add_enabled_ui(live, |ui| {
                     ui.label(RichText::new(value).small());
                 });
@@ -344,6 +392,7 @@ fn contrast_row(
                 ui.add_space(HANDLE_RADIUS);
                 let w = (ui.available_width() - HANDLE_RADIUS).max(MIN_CONTRAST_SLIDER_W);
                 track = range_slider(ui, salt, min, max, lo, hi, w, tint, live).x_range();
+                snap(min, max);
             });
             // Separate this channel's slider from the next one's head, which
             // would otherwise sit tight against it and read as one block.
@@ -374,9 +423,9 @@ fn contrast_row(
 /// slider spans its own `ChannelSettings::bounds`, which gives the finest drag
 /// resolution per channel. Pass `Some` to put every channel on one common
 /// range instead: the histogram window does, so that a handle's position means
-/// the same thing as a position on the plot above it. Widening a track can only
-/// relax the clamp `range_slider` applies, so an override never alters a value.
-/// Like every window here, it is in the file's own sample units.
+/// the same thing as a position on the plot above it. A track only places the
+/// handles, so an override never alters a value. Like every window here, it is
+/// in the file's own sample units.
 ///
 /// Returns the horizontal span the sliders were drawn across, so a caller can
 /// align a plot with the track underneath it. `None` when no slider was drawn:
@@ -476,6 +525,7 @@ pub(super) fn contrast_controls(
                 },
                 (&mut settings.window, track.unwrap_or(settings.bounds)),
                 calibration,
+                settings.units.integer_valued(),
                 channel_display
                     .get(c)
                     .and_then(|cd| tint_color(channel_tint(&cd.lut))),
@@ -508,6 +558,7 @@ pub(super) fn contrast_controls(
                 RowHead::Caption("Contrast:"),
                 (&mut window, track.unwrap_or(settings.bounds)),
                 calibration,
+                settings.units.integer_valued(),
                 single_tint,
             ));
             loaded.display_mut().set_window(0, window);

@@ -1136,7 +1136,8 @@ pub(crate) fn borrow_stored_frame<'a>(src: Src<'a, '_>, want: ByteOrder) -> Opti
 }
 
 /// The smallest and largest finite values of a 32- or 64-bit frame, over every
-/// sample in file order (see [`Frame::value_range`](crate::Frame::value_range)).
+/// sample in file order, as they are (see
+/// [`Frame::value_range`](crate::Frame::value_range)).
 pub(crate) fn value_range(
     src: Src<'_, '_>,
     scratch: &mut DecodeScratch,
@@ -1156,7 +1157,7 @@ pub(crate) fn value_range(
         let bytes = src.bytes.piece(run.start, run.end - run.start)?;
         let n = info.sample_count()?;
         mm.fold_wide(bytes, 0, 1, n, order, format, sb);
-        return Ok(Some(mm.range()));
+        return Ok(mm.finite());
     }
     let grid = guard(info, sb)?;
     let lay = Layout::of(info, sb)?;
@@ -1177,7 +1178,7 @@ pub(crate) fn value_range(
             None,
         )?;
         mm.fold_wide(&native[..total], 0, 1, total / sb, order, format, sb);
-        return Ok(Some(mm.range()));
+        return Ok(mm.finite());
     }
     let plan = StripPlan::of(info);
     let row_bytes = lay.width * lay.px_bytes();
@@ -1194,7 +1195,7 @@ pub(crate) fn value_range(
         Ok(())
     })();
     pool.give(buf);
-    result.map(|()| Some(mm.range()))
+    result.map(|()| mm.finite())
 }
 
 /// The run plane `plane` of a read is, when it is one: a single-sample

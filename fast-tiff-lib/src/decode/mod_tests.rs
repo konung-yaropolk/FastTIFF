@@ -306,6 +306,21 @@ fn value_range_matches_actual_data() {
     assert_eq!(range, Some((-3.0, 7.0)));
 }
 
+/// The values as they are, so a frame of one value can be told from one
+/// that spans `0..=1`; and nothing for a frame with no finite value.
+#[test]
+fn value_range_is_the_values_of_a_constant_frame_and_none_without_any() {
+    let range = |values: [f32; 3]| {
+        let file: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+        Frame::new(&file, &float_frame(3, 1), ByteOrder::Little)
+            .value_range(&mut DecodeScratch::new())
+            .unwrap()
+    };
+    assert_eq!(range([2.5, 2.5, f32::NAN]), Some((2.5, 2.5)));
+    assert_eq!(range([0.0, 1.0, 0.5]), Some((0.0, 1.0)));
+    assert_eq!(range([f32::NAN, f32::INFINITY, f32::NEG_INFINITY]), None);
+}
+
 #[test]
 fn value_range_is_none_for_integer_frames() {
     let frame = make_frame(2, 2, 1);

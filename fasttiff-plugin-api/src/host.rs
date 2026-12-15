@@ -81,8 +81,9 @@ pub trait HostContext {
     /// and 16-bit floats — is rescaled through the channel's contrast window
     /// ([`ChannelView`](crate::ChannelView)) onto `0..=65535`, the window's low
     /// end to 0 and its high end to 65535, clamped outside it: the plane as it
-    /// is drawn. A channel with no window is rescaled through its plane's own
-    /// range. A plugin that needs the untouched values should use
+    /// is drawn, from its values, however narrow the window. A channel with no
+    /// window is rescaled through its plane's own range. A plugin that needs
+    /// the untouched values should use
     /// [`read_plane_f32_into`](Self::read_plane_f32_into).
     ///
     /// `Ok` means every sample of `out` was written. A slice of the wrong

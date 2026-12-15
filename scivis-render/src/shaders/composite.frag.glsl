@@ -79,8 +79,13 @@ float sample_flt(sampler2D tex, vec2 uv, vec2 footprint) {
     return sum / (fn * fn);
 }
 
+// The least span a window is divided by: one step of an integer texture, and
+// for a float one only enough to divide by (see `FLOAT_SPAN_FLOOR` in
+// composite.wgsl).
+const float FLOAT_SPAN_FLOOR = 1e-30;
+
 vec3 apply_channel(float value, int idx, vec4 p) {
-    float span = max(p.y - p.x, 1.0);
+    float span = max(p.y - p.x, p.w > 0.5 ? FLOAT_SPAN_FLOOR : 1.0);
     float t = clamp((value - p.x) / span, 0.0, 1.0);
     vec3 color = texture(lut_tex, vec2(t, (float(idx) + 0.5) / float(MAX_CHANNELS))).rgb;
     return color * p.z;

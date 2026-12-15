@@ -89,7 +89,7 @@ fn a_channel_is_the_vec4_the_glsl_reads() {
     );
     // .x and .y the window, .z on, .w float, as `apply_channel` and the
     // per-channel lines read them.
-    assert!(glsl.contains("float span = max(p.y - p.x, 1.0);"));
+    assert!(glsl.contains("float span = max(p.y - p.x, p.w > 0.5 ? FLOAT_SPAN_FLOOR : 1.0);"));
     assert!(glsl.contains("return color * p.z;"));
     assert!(glsl.contains("ch_params[0].w > 0.5 ? sample_flt("));
 }

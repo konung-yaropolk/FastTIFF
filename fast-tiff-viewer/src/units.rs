@@ -14,8 +14,9 @@
 //! So a window now has one unit: the file's own, what
 //! a [`File`](fast_tiff_lib::units::File) read gives. An 8-bit
 //! channel's window is in `0..=255`, a signed 16-bit one's can be negative, a
-//! float one's is in the data's own values. That is the unit the sliders move
-//! in, the labels show, a plugin is handed and a measurement is made in.
+//! float one's, or a 32- or 64-bit integer one's, is in the data's own values.
+//! That is the unit the sliders move in, the labels show, a plugin is handed
+//! and a measurement is made in.
 //!
 //! [`Window`] is such a pair. [`SampleUnits`], fixed per channel when its
 //! settings are built, is the only place a window is converted: into what the
@@ -32,7 +33,8 @@
 //! numbers, converted once, and the pixels go to the GPU exactly as decoded.
 
 use fast_tiff_lib::{DisplayMap, FrameInfo};
-use scivis_render::ChannelKind;
+use scivis_render::pack::TexelFormat;
+use scivis_render::{ChannelKind, VolumeKind};
 
 /// What an `R8Uint` texel is divided by to become a normalized one: the
 /// largest byte.
@@ -45,6 +47,39 @@ pub(crate) const UNORM8_MAX: f32 = u8::MAX as f32;
 
 /// The same for an `R16Uint` texel: the largest `u16`.
 pub(crate) const UNORM16_MAX: f32 = u16::MAX as f32;
+
+/// The least span a channel of 32- or 64-bit integers normalizes its 3D
+/// volume over: the whole range of a 32-bit integer over the largest half
+/// float, 65504.
+///
+/// A float channel's volume is normalized over the data's span, which is the
+/// opening frame's ([`SampleUnits::float`]). A half float holds nothing past
+/// 65504, so a frame or slice of a counting stack far brighter than the one
+/// the span was taken from, a thousand counts against tens of millions, would
+/// be stored infinite, past any window. Over at least this span every value a
+/// 32-bit integer can hold, from wherever the span starts, is stored finite
+/// and in order. It costs integers nothing: a float keeps its relative
+/// precision at any scale, which down to half float's least normal value is
+/// a unit in two thousand, and below it, near the span's start, a 250th of
+/// one count.
+///
+/// No wider: one count is a 65568th here, above the volume shader's floor on
+/// a window's span (`1e-6`), so a window one count wide is still drawn as
+/// one, and a span for every 64-bit value would put the counts of a dim
+/// frame below the least half float. A channel whose opening frame spans
+/// more is normalized over that, and holds 65504 times it.
+///
+/// 64-bit integers can run past that, so their volume is a full float
+/// wherever the GPU filters one ([`SampleUnits::volume_kind`]), which holds
+/// every value. Where none does, a value past what a half float holds is
+/// stored as the largest half float ([`SampleUnits::volume_limit`]): it shows
+/// as that value, at the brightness of the start of the span plus 65504
+/// spans, but its voxels and the mips over them stay finite.
+const INTEGER_VOLUME_SPAN: f32 = 4_294_967_296.0 / 65_504.0;
+
+/// The largest finite half float: what a value of a channel of 64-bit
+/// integers past it is stored as in a half-float volume.
+const LARGEST_HALF: f32 = 65_504.0;
 
 /// A contrast window, in the file's own sample units: `lo` is shown black and
 /// `hi` at full intensity, with the channel's LUT colouring what lies between.
@@ -127,13 +162,31 @@ enum Texture {
     /// `R8Uint` of the file's own unsigned bytes: 8-bit samples, and 4-bit
     /// ones one to a byte. The texture's units are the file's.
     Raw8,
-    /// `R32F` of the file's own values (64-bit ones narrowed). The texture's
+    /// `R32F` of the file's own values (64-bit ones narrowed, 16-bit floats
+    /// widened, 32- and 64-bit integers to the nearest `f32`). The texture's
     /// units are the file's. `span` is what the 3D volume normalizes the
-    /// values by (see [`SampleUnits::volume_affine`]).
-    Float { span: Window },
+    /// values by (see [`SampleUnits::volume_affine`]); `values` says what the
+    /// file holds them as.
+    Float { span: Window, values: FloatValues },
     /// `R16Uint` of the `*_u16` readers' display scale: the map's
     /// [`to_display`](DisplayMap::to_display) of the file's values.
     Display(DisplayMap),
+}
+
+/// What the values of a float channel's texture are in the file. The texture
+/// holds them all alike, as `f32`; they differ in how a window over them
+/// reads, whether the slider track grows with what is shown, and how a 3D
+/// volume holds them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FloatValues {
+    /// 32- or 64-bit floats.
+    Floats,
+    /// 16-bit floats.
+    Halves,
+    /// Integers of 32 bits.
+    Int32,
+    /// Integers of 64 bits.
+    Int64,
 }
 
 impl SampleUnits {
@@ -155,8 +208,39 @@ impl SampleUnits {
     /// a dozen levels across its range. Normalized to its span it sits near
     /// `0..=1`, where the half float is at its finest.
     pub const fn float(span: Window) -> SampleUnits {
+        Self::float_of(span, FloatValues::Floats)
+    }
+
+    /// A [`Float`](ChannelKind::Float) channel of 16-bit floats: what
+    /// [`float`](Self::float) is to floats of 32 and 64 bits, widened to
+    /// `f32` exactly.
+    pub const fn half_float(span: Window) -> SampleUnits {
+        Self::float_of(span, FloatValues::Halves)
+    }
+
+    /// A [`Float`](ChannelKind::Float) channel of 32- or 64-bit integers
+    /// (`bits`): what [`float`](Self::float) is to floats. Its texture holds
+    /// the values as `f32`, which tells integers apart up to 2^24 and is
+    /// within a part in sixteen million of them past that, and the window is
+    /// applied to them in the shader: one scale for every frame, with nothing
+    /// rescaled or clamped on the way in.
+    ///
+    /// The integers show in the window's ends being whole numbers
+    /// ([`integer_valued`](Self::integer_valued)), and in a 3D volume
+    /// normalized over a span every 32-bit value fits in a half float
+    /// ([`volume_affine`](Self::volume_affine)), and a 64-bit one in a full
+    /// float wherever the GPU has one to give ([`volume_kind`](Self::volume_kind)).
+    pub const fn integers_as_float(span: Window, bits: u16) -> SampleUnits {
+        let values = match bits {
+            64 => FloatValues::Int64,
+            _ => FloatValues::Int32,
+        };
+        Self::float_of(span, values)
+    }
+
+    const fn float_of(span: Window, values: FloatValues) -> SampleUnits {
         SampleUnits {
-            texture: Texture::Float { span },
+            texture: Texture::Float { span, values },
         }
     }
 
@@ -171,16 +255,12 @@ impl SampleUnits {
     /// The units of a channel of `frame` uploaded as `kind`.
     ///
     /// For `Int16` that is the map the `*_u16` readers apply to `frame`
-    /// ([`DisplayMap::of`]), with `range` the one a 32- or 64-bit frame is
-    /// rescaled through. Without a frame, or for a wide frame with no range,
+    /// ([`DisplayMap::of`]), which is fixed for the 8- and 16-bit integers
+    /// that are uploaded so. Without a frame, or for a depth with no such map,
     /// the display scale is taken as the channel's own units: there is nothing
     /// to convert it by, and a window held in it is exactly the window the
     /// texture is shown with.
-    pub(crate) fn of(
-        kind: ChannelKind,
-        frame: Option<&FrameInfo>,
-        range: Option<(f32, f32)>,
-    ) -> Self {
+    pub(crate) fn of(kind: ChannelKind, frame: Option<&FrameInfo>) -> Self {
         match kind {
             ChannelKind::Int8 => Self::RAW8,
             // No data to take a span from: the unit one, the window a float
@@ -188,7 +268,7 @@ impl SampleUnits {
             ChannelKind::Float => Self::float(Window::new(0.0, 1.0)),
             ChannelKind::Int16 => Self::display(
                 frame
-                    .and_then(|f| DisplayMap::of(f, range))
+                    .and_then(|f| DisplayMap::of(f, None))
                     .unwrap_or(DisplayMap::Identity),
             ),
         }
@@ -200,6 +280,66 @@ impl SampleUnits {
             Texture::Raw8 => ChannelKind::Int8,
             Texture::Float { .. } => ChannelKind::Float,
             Texture::Display(_) => ChannelKind::Int16,
+        }
+    }
+
+    /// Whether the file's values are integers, so that a window reads best
+    /// with whole numbers at its ends: every channel but one of floats.
+    pub fn integer_valued(self) -> bool {
+        match self.texture {
+            Texture::Raw8 | Texture::Display(_) => true,
+            Texture::Float { values, .. } => {
+                matches!(values, FloatValues::Int32 | FloatValues::Int64)
+            }
+        }
+    }
+
+    /// Whether the channel's slider track grows to hold the planes shown
+    /// ([`Display::widen_bounds`](crate::display::Display::widen_bounds)): a
+    /// float channel's of integers or of half floats, whose track starts as
+    /// the opening scan's range of one plane. Not an 8- or 16-bit channel's,
+    /// whose track is its type; nor one of 32- or 64-bit floats, whose track
+    /// stays the opening scan's, as it always has, so that showing a frame
+    /// of them costs what it did.
+    pub fn track_grows(self) -> bool {
+        matches!(
+            self.texture,
+            Texture::Float { values, .. } if values != FloatValues::Floats
+        )
+    }
+
+    /// How the channel's 3D volume is stored, of the kinds a renderer
+    /// knows: as its 2D texture is ([`ChannelKind::volume_kind`]), but for a
+    /// channel of 64-bit integers, which no span fits in a half float
+    /// ([`INTEGER_VOLUME_SPAN`]): [`VolumeKind::F32Wide`], a full float
+    /// wherever the GPU filters one.
+    pub(crate) fn volume_kind(self) -> VolumeKind {
+        match self.texture {
+            Texture::Float {
+                values: FloatValues::Int64,
+                ..
+            } => VolumeKind::F32Wide,
+            _ => self.kind().volume_kind(),
+        }
+    }
+
+    /// The largest magnitude the channel's normalized values are stored at in
+    /// a volume of `format` ([`volume_affine`](Self::volume_affine)), past
+    /// which they saturate: the largest half float, for a channel of 64-bit
+    /// integers in a half-float volume, which would otherwise hold a value
+    /// past it as infinite, and every mip over it with it. `None` where
+    /// nothing needs it: every 32-bit integer fits its span, and a float that
+    /// is infinite in the file is infinite in the volume.
+    pub(crate) fn volume_limit(self, format: TexelFormat) -> Option<f32> {
+        match (self.texture, format) {
+            (
+                Texture::Float {
+                    values: FloatValues::Int64,
+                    ..
+                },
+                TexelFormat::Float16,
+            ) => Some(LARGEST_HALF),
+            _ => None,
         }
     }
 
@@ -237,17 +377,22 @@ impl SampleUnits {
     /// different scales. An integer channel is divided by the largest value
     /// its texture holds ([`UNORM8_MAX`], [`UNORM16_MAX`]), as a unorm texel
     /// is; a float channel is normalized over its span (see
-    /// [`float`](Self::float)), `lo` to 0 and `hi` to 1.
+    /// [`float`](Self::float)), `lo` to 0 and `hi` to 1, and one of integers
+    /// over at least [`INTEGER_VOLUME_SPAN`] from `lo`.
     pub(crate) fn volume_affine(self) -> (f32, f32) {
         match self.texture {
             Texture::Raw8 => (1.0 / UNORM8_MAX, 0.0),
             Texture::Display(_) => (1.0 / UNORM16_MAX, 0.0),
-            Texture::Float { span } => {
+            Texture::Float { span, values } => {
                 let width = span.width();
                 let width = if width.is_finite() && width > 0.0 {
                     width
                 } else {
                     1.0
+                };
+                let width = match values {
+                    FloatValues::Int32 | FloatValues::Int64 => width.max(INTEGER_VOLUME_SPAN),
+                    FloatValues::Floats | FloatValues::Halves => width,
                 };
                 let lo = if span.lo.is_finite() { span.lo } else { 0.0 };
                 (1.0 / width, -lo / width)
@@ -266,8 +411,7 @@ impl SampleUnits {
     }
 
     /// Everything the channel's texture can hold, in file units: `0..=255` for
-    /// an 8-bit channel, the sample type's whole range for an `Int16` one (or
-    /// the range a wide one is rescaled through).
+    /// an 8-bit channel, the sample type's whole range for an `Int16` one.
     ///
     /// What a channel shows when there is nothing to fit a window to: an RGB or
     /// CMYK component, which is meant to be seen whole, or a channel whose

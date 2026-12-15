@@ -369,9 +369,13 @@ fn every_fixture_reads_through_c_as_through_rust() {
 
                 let (mut lo, mut hi) = (0.0f32, 0.0f32);
                 assert_eq!(unsafe { ftl_float_minmax(s, i, &mut lo, &mut hi) }, FTL_OK);
+                // The frame's range where it has one; `0..=1` for a wide frame
+                // without (constant, or nothing finite).
+                let wide = matches!(f.bits_per_sample, 32 | 64);
                 match frame.value_range(&mut DecodeScratch::new()).unwrap() {
-                    Some(want) => assert_eq!((lo, hi), want, "{what}"),
-                    None => assert!(lo.is_nan() && hi.is_nan(), "{what}"),
+                    Some(want) if want.1 > want.0 => assert_eq!((lo, hi), want, "{what}"),
+                    _ if wide => assert_eq!((lo, hi), (0.0, 1.0), "{what}"),
+                    _ => assert!(lo.is_nan() && hi.is_nan(), "{what}"),
                 }
             }
             unsafe { ftl_stack_free(s) };

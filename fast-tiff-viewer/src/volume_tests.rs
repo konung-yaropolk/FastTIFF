@@ -357,6 +357,7 @@ fn into_slab(layout: &VolumeLayout, slab: &mut [u8], f: impl FnOnce(&mut SliceOu
         z: 0,
         row: &mut row,
         bricks: &mut bricks,
+        limits: &[],
     });
 }
 
@@ -563,6 +564,7 @@ fn a_build_counts_the_ifds_it_reads_and_the_bytes_it_decodes() {
         max_3d_size: 2048,
         unorm16: true,
         float32: true,
+        half_floats: false,
     };
     let stats_of = |opts: WriterOptions, frames: u64, frame_bytes: usize, budget: usize| {
         let mut writer = TiffWriter::new(std::io::Cursor::new(Vec::new()), opts).unwrap();

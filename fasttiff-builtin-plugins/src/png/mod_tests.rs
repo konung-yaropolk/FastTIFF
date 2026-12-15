@@ -250,17 +250,112 @@ fn a_signed_16_bit_window_is_applied_in_signed_units() {
 /// white. Handed the stored bits instead, as the host once did, every window
 /// gave one picture, `[0, 60, 64, 65, 66, 67, 68, 72]`: the bits over the
 /// whole 16-bit scale.
-///
-/// The window is over the stored bits (`0x4000..=0x4400`), which is what the
-/// viewer holds a half-float channel's window over, and draws, until it shows
-/// such a channel as float (B7). Then the window is `2.0..=4.0` in the values,
-/// and the greys stay these: 2.0..4.0 is one binade, whose halves are evenly
-/// spaced in their values as in their bits.
 #[test]
-fn a_half_float_window_is_applied_as_the_channel_is_drawn() {
-    let window = Window::new(f32::from(HALVES[2]), f32::from(HALVES[6]));
-    let grey = export_ramp_of(SampleType::F16, window);
+fn a_half_float_window_is_applied_to_its_values() {
+    let grey = export_ramp_of(SampleType::F16, Window::new(2.0, 4.0));
     assert_eq!(grey, [0, 0, 0, 64, 128, 191, 255, 255]);
+    // Across zero and several binades, where halves evenly spaced in their
+    // bits are not in their values: 1.0 is a quarter of the way to 4.0, and
+    // its bits are 15/17 of the way to 4.0's.
+    let grey = export_ramp_of(SampleType::F16, Window::new(0.0, 4.0));
+    assert_eq!(grey, [0, 64, 128, 159, 191, 223, 255, 255]);
+}
+
+/// The export is the picture on screen, for the stacks drawn as floats, from
+/// their values: 32-bit integers, whose second frame here reaches ten times
+/// as far as the first, and floats of every depth, whose windows may be
+/// narrower than one unit, and here narrower than `f32::EPSILON`. Grey and
+/// RGB, each component on its own scale. Checked against the copy of the 2D
+/// view, which is the shader's arithmetic done on the CPU, to a grey level
+/// either way: the copy reads the LUT between its entries, as the shader
+/// does, and the export its nearest entry.
+#[test]
+fn an_export_of_wide_or_float_samples_is_the_2d_view() {
+    const FRAMES: usize = 2;
+    let n = (W * H) as usize;
+    // The writer takes samples in this machine's byte order.
+    let ne = |sample: SampleType, v: f32| -> Vec<u8> {
+        match sample {
+            SampleType::I32 => (v as i32).to_ne_bytes().to_vec(),
+            SampleType::U32 => (v as u32).to_ne_bytes().to_vec(),
+            SampleType::F32 => v.to_ne_bytes().to_vec(),
+            SampleType::F64 => f64::from(v).to_ne_bytes().to_vec(),
+            SampleType::F16 => {
+                // A whole number of 1/1024ths between 0.5 and 1.0, or zero.
+                let bits = match v {
+                    0.0 => 0,
+                    _ => 0x3800 + ((v - 0.5) * 2048.0) as u16,
+                };
+                bits.to_ne_bytes().to_vec()
+            }
+            _ => unreachable!(),
+        }
+    };
+    // The second frame reaches ten times as far as the first, so most of it is
+    // past the window the channel opened on.
+    let integer = |f: usize, i: usize| (i * [100, 1000][f]) as f32;
+    let fraction = |f: usize, i: usize| match i {
+        0 => 0.0,
+        _ => 0.5 + (i * (f + 1)) as f32 / 64.0,
+    };
+    // Currents in amperes, say: the whole of the data within a billionth.
+    let tiny = |f: usize, i: usize| (i * (f + 1)) as f32 * 1e-10;
+    type Value<'a> = &'a dyn Fn(usize, usize) -> f32;
+    let cases: [(SampleType, Value<'_>, Window); 6] = [
+        (SampleType::I32, &integer, Window::new(100.0, 1400.0)),
+        (SampleType::U32, &integer, Window::new(150.0, 500.0)),
+        (SampleType::F16, &fraction, Window::new(0.5, 0.625)),
+        (SampleType::F32, &fraction, Window::new(0.5, 0.625)),
+        (SampleType::F32, &tiny, Window::new(0.0, 1e-9)),
+        (SampleType::F64, &tiny, Window::new(2e-10, 9e-10)),
+    ];
+    for (sample, value, window) in cases {
+        for spp in [1, 3] {
+            let opts = WriterOptions::new(W, H, sample)
+                .samples_per_pixel(spp)
+                .metadata(StackMetaWrite::new(1, 1));
+            let mut w = TiffWriter::new(Cursor::new(Vec::new()), opts).expect("writer");
+            for f in 0..FRAMES {
+                let bytes: Vec<u8> = (0..n * spp as usize)
+                    .flat_map(|i| ne(sample, value(f, i % n)))
+                    .collect();
+                w.write_frame_bytes(&bytes).expect("frame");
+            }
+            let bytes = w.finish().expect("finish").into_inner();
+            let mut doc = Document::from_bytes(bytes, "wide.tif".into(), false).expect("open");
+            assert_eq!(doc.display().channel_count(), spp as usize);
+            for c in 0..spp as usize {
+                doc.display_mut().set_window(c, window);
+            }
+            for f in 0..FRAMES {
+                doc.set_frame(f);
+                let shown = fast_tiff_viewer::snapshot::of_frame(&doc).expect("compose");
+                let mut host = StackHost::new(&doc, describe_view(&doc, f, false, view()));
+                let path = temp(&format!("{sample:?}-{spp}-{f}"));
+                let request = ExportRequest {
+                    path: path.clone(),
+                    params: Params::new(),
+                };
+                Png.export(&request, &mut host).expect("export");
+                let (_, _, rgb) = read_png(&path);
+                let _ = std::fs::remove_file(&path);
+                let shown: Vec<u8> = shown
+                    .rgba
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .flat_map(|px| [px[0], px[1], px[2]])
+                    .collect();
+                let what = format!("{sample:?} {window:?}, {spp} samples a pixel, frame {f}");
+                assert!(
+                    rgb.iter().zip(&shown).all(|(a, b)| a.abs_diff(*b) <= 1),
+                    "{what}: exported {rgb:?}, shown {shown:?}"
+                );
+                let greys: std::collections::BTreeSet<u8> = rgb.iter().copied().collect();
+                assert!(greys.len() >= 2, "{what}: {rgb:?} shows no contrast");
+            }
+        }
+    }
 }
 
 /// The format it offers is what the Save-as dialog will show.

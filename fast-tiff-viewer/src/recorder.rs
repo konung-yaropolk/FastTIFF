@@ -110,6 +110,7 @@ impl Default for Recorder {
                 max_3d_size: 2048,
                 unorm16: true,
                 float32: true,
+                half_floats: false,
             },
             free: None,
             upload_results: VecDeque::new(),

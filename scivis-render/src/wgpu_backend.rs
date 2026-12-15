@@ -53,11 +53,16 @@ pub const BACKEND: &str = "wgpu";
 ///
 /// Today that's `TEXTURE_FORMAT_16BIT_NORM` (nearly universal on desktop, often
 /// absent on WebGL): with it, 16-bit volume data keeps full precision in
-/// R16Unorm instead of rounding through f16's ~11 bits. Everything falls back
-/// cleanly when it's missing, so this is a quality knob, not a requirement:
-/// [`VolumeCaps::unorm16`] says whether the device has it.
+/// R16Unorm instead of rounding through f16's ~11 bits. And
+/// `FLOAT32_FILTERABLE` (most desktops, some browsers): with it, a
+/// [`VolumeKind::F32Wide`](crate::VolumeKind::F32Wide) volume holds every
+/// value in R32Float rather than saturating a half float. Everything falls
+/// back cleanly when they're missing, so these are quality knobs, not
+/// requirements: [`VolumeCaps::unorm16`] and [`VolumeCaps::float32`] say
+/// whether the device has them.
 pub fn optional_features(adapter: &wgpu::Adapter) -> wgpu::Features {
-    adapter.features() & wgpu::Features::TEXTURE_FORMAT_16BIT_NORM
+    adapter.features()
+        & (wgpu::Features::TEXTURE_FORMAT_16BIT_NORM | wgpu::Features::FLOAT32_FILTERABLE)
 }
 
 // The volume's uniform, as the shader lays it out. Each field matches the
@@ -136,7 +141,8 @@ pub struct ImageRenderResources {
     /// its volume took, for `take_late_upload_error`.
     volume_lost: Option<(VolumeUploadError, usize)>,
     /// What this device holds of a volume, asked once: its 3D limit, and
-    /// whether it has `TEXTURE_FORMAT_16BIT_NORM` (see `optional_features`).
+    /// whether it has `TEXTURE_FORMAT_16BIT_NORM` and `FLOAT32_FILTERABLE`
+    /// (see `optional_features`).
     caps: VolumeCaps,
     /// The size the view is painted at, in pixels (see `set_volume_target`);
     /// how much smaller to render it is `volume.downscale`.
@@ -321,10 +327,15 @@ impl ImageRenderResources {
             unorm16: device
                 .features()
                 .contains(wgpu::Features::TEXTURE_FORMAT_16BIT_NORM),
-            // Not asked for (see `optional_features`): FLOAT32_FILTERABLE is
-            // missing on many mobile GPUs and most browsers, and a half float
-            // holds a volume normalized to about 0..=1 well enough.
-            float32: false,
+            // Asked for where the adapter has it (see `optional_features`),
+            // for the volumes a half float cannot hold. Missing on many
+            // mobile GPUs and most browsers, and a half float holds a volume
+            // normalized to about 0..=1 well enough, so float volumes are half
+            // floats on every device.
+            float32: device
+                .features()
+                .contains(wgpu::Features::FLOAT32_FILTERABLE),
+            half_floats: true,
         };
 
         Self {
@@ -865,7 +876,9 @@ impl ImageRenderer for ImageRenderResources {
 impl VolumeRenderer for ImageRenderResources {
     /// 8-bit as 8-bit; 16-bit as a 16-bit unorm when the device has
     /// `TEXTURE_FORMAT_16BIT_NORM` (see [`optional_features`]) and as a half
-    /// float when it has not; float always as a half float.
+    /// float when it has not; float always as a half float; wide float as a
+    /// full float when the device has `FLOAT32_FILTERABLE`, else as a half
+    /// float.
     fn volume_caps(&self) -> VolumeCaps {
         self.caps
     }
@@ -1527,7 +1540,9 @@ fn volume_texture_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
         ty: wgpu::BindingType::Texture {
             // Every volume format used here is filterable: the 8-bit unorms
             // and half floats in core, the 16-bit unorms under the
-            // TEXTURE_FORMAT_16BIT_NORM feature they need anyway.
+            // TEXTURE_FORMAT_16BIT_NORM feature they need anyway, and the
+            // 32-bit floats of a wide float volume under FLOAT32_FILTERABLE,
+            // which is what lets such a volume be one.
             sample_type: wgpu::TextureSampleType::Float { filterable: true },
             view_dimension: wgpu::TextureViewDimension::D3,
             multisampled: false,

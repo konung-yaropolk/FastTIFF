@@ -7,7 +7,7 @@ use crate::display::{ChannelLayout, Dims};
 use crate::document::{ChannelSettings, Document};
 use crate::notice::ShapeNote;
 use crate::units::SampleUnits;
-use scivis_render::{ChannelKind, MAX_CHANNELS};
+use scivis_render::MAX_CHANNELS;
 
 /// Which IFD, and which sample plane inside it, holds channel `c` of slice `z`
 /// at timepoint `t`.
@@ -177,13 +177,17 @@ pub(crate) fn apply_resolved_dimensions_reporting(
     loaded.display.mode = loaded.tiff.meta.mode;
     let shown = crate::display::Display::shown_channels(resolved.channels);
     loaded.display.reseed_luts(&loaded.tiff.meta, shown);
-    loaded
-        .display
-        .set_settings(build_channel_settings_reporting(
-            &loaded.tiff,
-            resolved.channels,
-            on_channel,
-        ));
+    // The components of an RGB or CMYK file are given their settings by
+    // `setup_rgb` or `setup_cmyk`, which an open runs next. Scanning for the
+    // channels counted here would decode a frame, or several, for settings
+    // that are then replaced.
+    let settings = if shares_an_ifd {
+        on_channel(0, 1);
+        Vec::new()
+    } else {
+        build_channel_settings_reporting(&loaded.tiff, resolved.channels, on_channel)
+    };
+    loaded.display.set_settings(settings);
     loaded.set_frame(0);
     loaded.set_slice(0);
 }
@@ -201,10 +205,12 @@ pub(crate) fn rgb_channel_plan(spp: usize) -> Vec<bool> {
 
 /// Reconfigures a freshly-loaded RGB stack (chunky or planar): every sample
 /// plane becomes a display channel with an identity full-range window (so true
-/// colors show without any contrast tweaking). Additively blending the red,
-/// green and blue ramps in the composite shader reconstructs the original RGB
-/// pixel. Frame navigation still walks IFDs (one full-color image per IFD) —
-/// see `Display::rgb`.
+/// colors show without any contrast tweaking), or for floats and wide integers,
+/// whose type has no range to show, one over the component's data (see
+/// [`build_rgb_settings`](crate::channels::build_rgb_settings)). Additively
+/// blending the red, green and blue ramps in the composite shader reconstructs
+/// the original RGB pixel. Frame navigation still walks IFDs (one full-color
+/// image per IFD) — see `Display::rgb`.
 ///
 /// Samples past the third (TIFF ExtraSamples — alpha, or anything else a writer
 /// packed in) get channels too, but **start disabled**. They're real data the
@@ -232,29 +238,9 @@ pub(crate) fn setup_rgb(loaded: &mut Document) {
             .map(fast_tiff_lib::default_composite_lut)
             .collect(),
     );
-    // Unsigned 8-bit RGB is read as its stored bytes, one plane per channel
-    // (`units::Stored`, through `prefetch::decode_jobs`), and rides the R8Uint
-    // path — half the texture memory + upload of widening each plane to u16.
-    // Deeper or signed RGB is read on the 16-bit display scale
-    // (`units::Display`). Either way each component opens on the whole of its
-    // type's range.
     let first = loaded.tiff.frames.first();
-    let kind = if first.is_some_and(|f| {
-        f.bits_per_sample == 8 && f.sample_format == fast_tiff_lib::SampleFormat::UnsignedInt
-    }) {
-        ChannelKind::Int8
-    } else {
-        ChannelKind::Int16
-    };
-    let units = SampleUnits::of(kind, first, None);
-    loaded.display.set_settings(
-        plan.iter()
-            .map(|&enabled| ChannelSettings {
-                enabled,
-                ..ChannelSettings::new(units.full_range(), units)
-            })
-            .collect(),
-    );
+    let settings = crate::channels::build_rgb_settings(&loaded.tiff, first, &plan);
+    loaded.display.set_settings(settings);
     loaded.set_frame(0);
     loaded.set_slice(0);
 }

@@ -149,9 +149,8 @@ pub(crate) fn f16_to_f32_bits(h: u16) -> u32 {
     bits | sign
 }
 
-/// Smallest and largest finite values, folded in order. `(0, 1)` when there
-/// is no usable range — empty, all-NaN or constant data — so nothing
-/// downstream divides by a zero-width window.
+/// Smallest and largest finite values, folded in order: as they are
+/// ([`finite`](Self::finite)), or as a range to scale by ([`range`](Self::range)).
 #[derive(Clone, Copy)]
 pub(super) struct MinMax {
     lo: f32,
@@ -230,11 +229,19 @@ impl MinMax {
         )
     }
 
+    /// The smallest and largest finite value folded, the same value twice
+    /// for constant data; `None` when none was finite (or none was folded).
+    pub fn finite(self) -> Option<(f32, f32)> {
+        (self.lo <= self.hi).then_some((self.lo, self.hi))
+    }
+
+    /// [`finite`](Self::finite) as a range to scale by: `(0, 1)` when there
+    /// is no usable range (empty, all-NaN or constant data), so nothing
+    /// downstream divides by a zero-width window.
     pub fn range(self) -> (f32, f32) {
-        if !self.lo.is_finite() || !self.hi.is_finite() || self.hi <= self.lo {
-            (0.0, 1.0)
-        } else {
-            (self.lo, self.hi)
+        match self.finite() {
+            Some((lo, hi)) if hi > lo => (lo, hi),
+            _ => (0.0, 1.0),
         }
     }
 }

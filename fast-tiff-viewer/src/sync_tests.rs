@@ -656,6 +656,7 @@ fn the_volume_is_packed_as_the_device_stores_it() {
             max_3d_size: 2048,
             unorm16: false,
             float32: false,
+            half_floats: true,
         },
         ..Recorder::default()
     };
@@ -930,6 +931,7 @@ fn the_plan_takes_the_format_and_the_limit_from_the_caps() {
         max_3d_size: 2048,
         unorm16: true,
         float32: true,
+        half_floats: false,
     };
     let plan = plan_volume(doc, glow, 1, (2, 1, 3));
     assert_eq!(
@@ -944,6 +946,7 @@ fn the_plan_takes_the_format_and_the_limit_from_the_caps() {
         max_3d_size: 256,
         unorm16: false,
         float32: false,
+        half_floats: true,
     };
     let plan = plan_volume(doc, small, 0, (1, 1, 1));
     assert_eq!(plan.format, TexelFormat::Float16);
@@ -1235,6 +1238,7 @@ fn a_volume_reduced_for_the_screen_alone_is_not_remarked_on() {
                 max_3d_size,
                 unorm16: true,
                 float32: true,
+                half_floats: false,
             },
             ..Recorder::default()
         };

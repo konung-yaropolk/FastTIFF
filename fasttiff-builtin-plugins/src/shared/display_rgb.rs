@@ -7,14 +7,13 @@
 //! matter of reading the plane in those units too. The exporters do this for
 //! integer data: `read_plane_f32`, and the window over that.
 //!
-//! An [`F32`](PixelType::F32) plane, which the host reports for 32- and 64-bit
-//! integers and floats and for 16-bit floats, is read through `read_plane_u16`
-//! instead, which rescales it through the channel's window onto the 16-bit
-//! scale: the window is then already applied and the value is the display
-//! value, exactly as the renderer's own float path quantizes it. A half-float
-//! plane comes back the same way, through the window as the viewer draws the
-//! channel (over the samples' stored bits, until it shows half floats as
-//! floats). Which case applies is read from [`ImageInfo::pixel_type`].
+//! An [`F32`](PixelType::F32) plane, which the host reports for floats of
+//! every depth and for 32- and 64-bit integers, is read through
+//! `read_plane_u16` instead, which hands it over as the 2D view draws it: the
+//! window is then already applied, however narrow (a float channel's may span
+//! a fraction of one unit, and is drawn as it is set), and the value is the
+//! pixel's place in it on the 16-bit scale. Which case applies is read from
+//! [`ImageInfo::pixel_type`].
 
 use fasttiff_plugin_api::{HostContext, HostContextExt, ImageInfo, PixelType, Plane, PluginError};
 

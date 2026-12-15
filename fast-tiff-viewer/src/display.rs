@@ -418,6 +418,44 @@ impl Display {
         match self.settings.get_mut(c) {
             Some(s) if s.window != window => {
                 s.window = window;
+                // Wherever it was set, the track holds it, so a slider draws
+                // both handles where they are and a drag starts from there.
+                let end = |v: f32, or: f32| if v.is_finite() { v } else { or };
+                let held = Window::new(end(window.lo, s.bounds.lo), end(window.hi, s.bounds.hi));
+                s.bounds = s.bounds.union(held);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Widen channel `c`'s slider track to hold `seen`, finite values of it
+    /// shown: the range of a plane a view uploaded, or of a volume. Returns
+    /// whether the track moved.
+    ///
+    /// The track of a float channel of integers or half floats starts as what
+    /// of its data the opening scan read, which says nothing of a later frame:
+    /// a stack of counts or sums can run a thousand times past its first
+    /// plane. Held there, the slider could not reach such a frame's values and
+    /// its histogram, binned over the track, would pile them in the last bin,
+    /// so neither a drag nor an auto contrast could show it. Grown with what
+    /// is shown, it can. Only such a channel's track grows
+    /// ([`SampleUnits::track_grows`](crate::SampleUnits::track_grows)): an 8-
+    /// or 16-bit channel's spans its type already, and one of 32- or 64-bit
+    /// floats keeps the opening scan's, as it always has.
+    ///
+    /// No revision moves: nothing decoded depends on the track. The
+    /// histograms do, which are binned over it, and their key holds it
+    /// ([`crate::histogram`]), so they are binned again over the new one.
+    pub(crate) fn widen_bounds(&mut self, c: usize, seen: Window) -> bool {
+        match self.settings.get_mut(c) {
+            Some(s)
+                if s.units.track_grows()
+                    && seen.lo.is_finite()
+                    && seen.hi.is_finite()
+                    && !(s.bounds.contains(seen.lo) && s.bounds.contains(seen.hi)) =>
+            {
+                s.bounds = s.bounds.union(seen);
                 true
             }
             _ => false,
@@ -619,10 +657,11 @@ impl<'a> DisplayMut<'a> {
     }
 
     /// Set channel `c`'s contrast window. Returns whether that changed
-    /// anything.
+    /// anything. A window past either end of the channel's slider track
+    /// ([`ChannelSettings::bounds`]) widens the track to hold it.
     ///
     /// No revision moves: the window is applied as the frame is drawn, and
-    /// nothing decoded or binned depends on it. Refused, changing nothing, for
+    /// nothing decoded depends on it. Refused, changing nothing, for
     /// a [`Palette`](ChannelLayout::Palette) channel, as
     /// [`auto_contrast`](Self::auto_contrast) and
     /// [`reset_contrast`](Self::reset_contrast) are: its window is the pinned

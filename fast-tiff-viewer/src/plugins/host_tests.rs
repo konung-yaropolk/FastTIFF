@@ -243,33 +243,28 @@ fn a_half_float_stack_is_f32_and_keeps_its_values() {
 }
 
 /// And as an `F32` plane its `u16` read is rescaled through the channel's
-/// window, as a 32-bit plane's is. The decoder takes no range for a 16-bit
-/// frame, so the host applies it, over the stored bits: the viewer holds a
-/// half-float channel's window over those, and draws them, until B7 shows
-/// the channel as float. Without a window the plane is rescaled through its
-/// own range, as a wide plane is. Before, the read was the bits themselves,
-/// whatever the window, and the PNG export drew them over the whole 16-bit
-/// scale.
+/// window, as a 32-bit plane's is: the window is in the samples' values, and
+/// so is what it is applied to. The decoder takes no range for a 16-bit frame
+/// and would hand over the samples' stored bits, so the host applies it.
+/// Without a window the plane is rescaled through its own range, as a wide
+/// plane is.
 #[test]
 fn a_half_float_planes_u16_read_is_windowed_as_it_is_drawn() {
     let doc = fixture("tests/fixtures", "tff_f16_spp1_p2_none-le.tif");
     let p = Plane::new(0, 0, 0);
-    let mut owned = Vec::new();
-    let frame = doc.tiff.frame(0).unwrap();
-    let (bits, _) = frame
-        .read(
-            Display { range: None },
-            0,
-            &mut owned,
-            &mut DecodeScratch::new(),
-        )
-        .unwrap();
-    let bits = bits.to_vec();
-    let (min, max) = (*bits.iter().min().unwrap(), *bits.iter().max().unwrap());
+    let mut values = Vec::new();
+    host_of(&doc).read_plane_f32(p, &mut values).unwrap();
+    let (min, max) = values
+        .iter()
+        .fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), &v| {
+            (lo.min(v), hi.max(v))
+        });
+    assert!(min < 0.0 && max > 0.0, "the stored bits are not in order");
     let rescaled = |lo: f32, hi: f32| -> Vec<u16> {
-        bits.iter()
-            .map(|&b| {
-                let t = ((f32::from(b) - lo) / (hi - lo)).clamp(0.0, 1.0);
+        values
+            .iter()
+            .map(|&v| {
+                let t = ((v - lo) / (hi - lo)).clamp(0.0, 1.0);
                 (t * 65535.0).round() as u16
             })
             .collect()
@@ -283,8 +278,8 @@ fn a_half_float_planes_u16_read_is_windowed_as_it_is_drawn() {
     };
 
     // The middle half of the data's range: some pixels below it, some above.
-    let quarter = (f32::from(max) - f32::from(min)) / 4.0;
-    let (lo, hi) = (f32::from(min) + quarter, f32::from(max) - quarter);
+    let quarter = (max - min) / 4.0;
+    let (lo, hi) = (min + quarter, max - quarter);
     let mut view = describe_view(&doc, 0, false, VIEW);
     view.channels[0].min = lo;
     view.channels[0].max = hi;
@@ -292,12 +287,18 @@ fn a_half_float_planes_u16_read_is_windowed_as_it_is_drawn() {
     assert_eq!(got, rescaled(lo, hi));
     assert!(got.contains(&0) && got.contains(&u16::MAX));
     assert!(got.iter().any(|&v| v != 0 && v != u16::MAX));
-    assert_ne!(got, bits, "the window was not applied");
 
+    // The window the channel opens with is its data's range, which is also
+    // what a plane with no window is rescaled through.
+    let opening = describe_view(&doc, 0, false, VIEW);
+    assert_eq!(
+        (opening.channels[0].min, opening.channels[0].max),
+        (min, max)
+    );
+    assert_eq!(read(opening), rescaled(min, max));
     let mut view = describe_view(&doc, 0, false, VIEW);
     view.channels.clear();
-    let got = read(view);
-    assert_eq!(got, rescaled(f32::from(min), f32::from(max)));
+    assert_eq!(read(view), rescaled(min, max));
 }
 
 /// The index of pixel `(x, y)` in a [`four_bit`] file.
@@ -410,10 +411,11 @@ fn an_odd_width_4_bit_stack_in_strips_is_its_indices() {
     }
 }
 
-/// A little-endian TIFF of two 2x1 frames, one strip each, both 16-bit:
-/// frame 0 unsigned, frame 1 signed. The index holds every frame to frame
-/// 0's size and depth, but not to its sign.
-fn mixed_signs() -> Vec<u8> {
+/// A little-endian TIFF of two 2x1 frames, one strip each, both 16-bit: each
+/// a SampleFormat (1 unsigned, 2 signed, 3 float) and its samples' bits. The
+/// index holds every frame to frame 0's size and depth, but not to its
+/// format.
+fn mixed_formats(frames: [(u32, [u16; 2]); 2]) -> Vec<u8> {
     // Each IFD: count, 9 entries of 12 bytes, next-IFD offset.
     const ENTRIES: u16 = 9;
     let ifd_len = 2 + 12 * ENTRIES as u32 + 4;
@@ -422,7 +424,8 @@ fn mixed_signs() -> Vec<u8> {
     let data1 = data0 + 4;
     let mut f = b"II*\0".to_vec();
     f.extend(ifd0.to_le_bytes());
-    for (format, data, next) in [(1u32, data0, ifd1), (2, data1, 0)] {
+    let [(format0, samples0), (format1, samples1)] = frames;
+    for (format, data, next) in [(format0, data0, ifd1), (format1, data1, 0)] {
         f.extend(ENTRIES.to_le_bytes());
         // (tag, type SHORT = 3 or LONG = 4, value), in tag order.
         for (tag, ty, value) in [
@@ -434,7 +437,7 @@ fn mixed_signs() -> Vec<u8> {
             (273, 4, data),       // StripOffsets
             (278, 4, 1),          // RowsPerStrip
             (279, 4, 4),          // StripByteCounts
-            (339, 3, format),     // SampleFormat: 1 unsigned, 2 signed
+            (339, 3, format),     // SampleFormat
         ] {
             f.extend(tag.to_le_bytes());
             f.extend(ty.to_le_bytes());
@@ -449,9 +452,44 @@ fn mixed_signs() -> Vec<u8> {
         f.extend(next.to_le_bytes());
     }
     assert_eq!(f.len() as u32, data0);
-    f.extend([7u16, 60000].iter().flat_map(|v| v.to_le_bytes()));
-    f.extend([-5i16, 9].iter().flat_map(|v| v.to_le_bytes()));
+    for samples in [samples0, samples1] {
+        f.extend(samples.iter().flat_map(|v| v.to_le_bytes()));
+    }
     f
+}
+
+/// A frame of 16-bit integers in a half-float stack is read as `u16` as its
+/// channel is drawn: its values through the window. The decoder would hand
+/// over the stored bits, which the exporters took for pixels the window had
+/// been applied to, as an `F32` stack's are.
+#[test]
+fn a_frame_of_integers_in_a_half_float_stack_is_windowed_too() {
+    // 0.0 and 8.0, then 2 and 6, signed or not, then each the other way
+    // round: an integer stack's samples arrive as they are, for the plugin to
+    // window.
+    const HALVES: (u32, [u16; 2]) = (3, [0, 0x4800]);
+    for format in [1, 2] {
+        let bytes = mixed_formats([HALVES, (format, [2, 6])]);
+        let doc = Document::from_bytes(bytes, PathBuf::from("mixed.tif"), false).expect("open");
+        let mut host = host_of(&doc);
+        assert_eq!(host.image().pixel_type, PixelType::F32);
+        let window = doc.display.settings()[0].window;
+        assert_eq!(window, Window::new(0.0, 8.0));
+        let mut read = |t| {
+            let mut out = Vec::new();
+            host.read_plane_u16(Plane::new(0, 0, t), &mut out).unwrap();
+            out
+        };
+        assert_eq!(read(0), [0, 65535]);
+        assert_eq!(read(1), [16384, 49151], "format {format}");
+    }
+    let bytes = mixed_formats([(1, [2, 6]), HALVES]);
+    let doc = Document::from_bytes(bytes, PathBuf::from("mixed.tif"), false).expect("open");
+    let mut host = host_of(&doc);
+    assert_eq!(host.image().pixel_type, PixelType::U16);
+    let mut out = Vec::new();
+    host.read_plane_u16(Plane::new(0, 0, 0), &mut out).unwrap();
+    assert_eq!(out, [2, 6]);
 }
 
 /// A frame whose samples are not of the type `image()` reports — frame 0's —
@@ -461,8 +499,9 @@ fn mixed_signs() -> Vec<u8> {
 /// such frames does not allocate one a plane.
 #[test]
 fn a_frame_of_another_sign_is_narrowed_to_the_stacks_type() {
-    let doc = Document::from_bytes(mixed_signs(), PathBuf::from("mixed.tif"), false)
-        .expect("the stack opens");
+    let bytes = mixed_formats([(1, [7, 60000]), (2, [-5i16 as u16, 9])]);
+    let doc =
+        Document::from_bytes(bytes, PathBuf::from("mixed.tif"), false).expect("the stack opens");
     let mut host = host_of(&doc);
     let image = host.image();
     assert_eq!((image.pixel_type, image.frames), (PixelType::U16, 2));
@@ -488,10 +527,10 @@ fn a_frame_of_another_sign_is_narrowed_to_the_stacks_type() {
         [0, 9],
         "frame 1 narrowed as its f32 read is"
     );
-    let kept = host.narrowing.as_ptr();
+    let kept = host.values.as_ptr();
     read(&mut host, 1);
     assert_eq!(
-        host.narrowing.as_ptr(),
+        host.values.as_ptr(),
         kept,
         "the f32 buffer is kept for the run"
     );
