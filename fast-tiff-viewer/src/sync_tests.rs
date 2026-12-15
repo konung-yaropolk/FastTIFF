@@ -562,6 +562,73 @@ fn a_zoom_past_the_texture_limit_maps_every_frame_onto_the_window_held() {
     );
 }
 
+/// The memory a document's caches hold is the viewer's one budget, the window
+/// worker's bands as well as the interface thread's: it is shared out between
+/// them once they have something to keep, and goes back as the document does,
+/// for the next one to have.
+#[test]
+fn the_caches_of_a_document_share_the_viewers_budget() {
+    use crate::bandcache::{IDLE_CACHE_BYTES, MAX_CACHE_BYTES};
+    const TOTAL: u64 = 16 << 20;
+    let limits = |v: &Viewer| -> Vec<u64> {
+        let report = v.memory_budget().report();
+        report.iter().map(|a| a.limit).collect()
+    };
+    let used = |v: &Viewer| -> u64 { v.memory_budget().report().iter().map(|a| a.used).sum() };
+
+    let mut viewer = opened();
+    viewer.set_memory_budget(TOTAL);
+    assert!(
+        limits(&viewer).is_empty(),
+        "nothing kept yet, so nothing asked for"
+    );
+
+    // All of the frame at the stride that fits, and then the right half at
+    // full resolution, which the worker cuts from decoded bands.
+    let mut r = Recorder {
+        max_2d: W / 2,
+        ..Recorder::default()
+    };
+    let mut inputs = FrameInputs::default();
+    inputs.image.viewport = crate::PhysicalPx::new((W / 2) as f32, (H / 2) as f32);
+    sync_until(&mut viewer, &mut r, &inputs, |v, _| {
+        v.resident_window().is_some()
+    });
+    inputs.image.uv_offset = [0.5, 0.0];
+    inputs.image.uv_scale = [0.5, 1.0];
+    inputs.image.viewport = crate::PhysicalPx::new((W / 2) as f32, H as f32);
+    sync_until(&mut viewer, &mut r, &inputs, |v, _| {
+        v.resident_window().is_some_and(|w| w.stride == 1)
+    });
+    if cfg!(feature = "threads") {
+        let asked = IDLE_CACHE_BYTES + MAX_CACHE_BYTES;
+        let cut = |share: u64| TOTAL * share / asked;
+        assert_eq!(
+            limits(&viewer),
+            [cut(IDLE_CACHE_BYTES), cut(MAX_CACHE_BYTES)],
+            "this thread's bands and the worker's"
+        );
+    } else {
+        assert_eq!(limits(&viewer), [TOTAL], "no worker, no second cache");
+    }
+    // Each holds the one band there is of frame 0, of both channels.
+    let band = u64::from(W * H) * 2 * 2;
+    assert_eq!(used(&viewer), band * limits(&viewer).len() as u64);
+
+    // Another file: nothing of the last one is charged once its worker, which
+    // is told to stop rather than waited for, has let go, and the next one
+    // asks for nothing until it has a band to keep.
+    viewer
+        .load_bytes(stack_of(SampleType::U8, 1, 1, 2), "next.tif".into())
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !limits(&viewer).is_empty() {
+        assert!(Instant::now() < deadline, "{:?}", viewer.memory_budget());
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(viewer.memory_budget().total(), TOTAL);
+}
+
 /// In the 3D view: no planes, the volume built to half the free memory the
 /// renderer reports (the default budget when it cannot say), uploaded once
 /// as the device stores it, and the ray-march set every frame, at the

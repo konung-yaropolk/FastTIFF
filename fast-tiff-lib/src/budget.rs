@@ -1,0 +1,261 @@
+//! One allowance of memory for everything a program keeps but could do
+//! without.
+//!
+//! A program that reads large stacks caches in more than one place: decoded
+//! planes, decoded strips, ranges of the file. Give each cache a limit of its
+//! own and together they hold the sum of the limits, a figure nobody chose.
+//! A [`MemoryBudget`] is that figure. Each cache opens an [`Account`] in it
+//! with its *share*, the most it has a use for, records what it holds, and
+//! lets go of something when the account says it is over:
+//!
+//! ```
+//! use fast_tiff_lib::budget::MemoryBudget;
+//!
+//! let memory = MemoryBudget::new(1 << 30);
+//! let account = memory.register("decoded planes", 256 << 20);
+//! let mut held: std::collections::VecDeque<Vec<u8>> = Default::default();
+//! # let decoded = || vec![0u8; 1024];
+//!
+//! let plane = decoded();
+//! account.charge(plane.len() as u64);
+//! held.push_back(plane);
+//! while account.over_budget() {
+//!     let Some(oldest) = held.pop_front() else { break };
+//!     account.release(oldest.len() as u64);
+//! }
+//! assert_eq!(account.used(), 1024);
+//! ```
+//!
+//! This is the bookkeeping alone. Nothing here allocates on anyone's behalf,
+//! measures anything or calls anybody back: an account is polled by the cache
+//! that owns it, which evicts on its own thread and in its own order. How
+//! large the total is, and the shares, is for the program to decide.
+//!
+//! # Shares and limits
+//!
+//! An account may hold its whole share while the shares come to no more than
+//! the total. Where they come to more, each is cut in the same proportion, so
+//! the [limits](Account::limit) never add up to more than the total and do not
+//! depend on who registered first. A share counts from
+//! [`register`](MemoryBudget::register) until the account is dropped, whether
+//! or not anything is charged to it, so an account is best opened when there
+//! is something to keep.
+//!
+//! A limit moves when the total is set or another account comes or goes, and
+//! the account finds out when it next asks.
+//!
+//! Every figure is a `u64`. A `usize` is 32 bits on wasm32, where a total of
+//! 4 GiB in one is 0.
+
+use std::fmt;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+/// A total of memory that several caches share; see the [module](self).
+///
+/// A handle: a clone is the same budget, for a cache on another thread to
+/// register with. The [`Default`] one has no total, so that every account in
+/// it may hold its whole share.
+#[derive(Clone)]
+pub struct MemoryBudget {
+    books: Arc<Mutex<Books>>,
+}
+
+struct Books {
+    total: u64,
+    /// The open accounts, in the order they registered.
+    open: Vec<Line>,
+    /// What the next account is known by.
+    next_id: u64,
+}
+
+struct Line {
+    id: u64,
+    name: &'static str,
+    share: u64,
+    used: u64,
+}
+
+impl Books {
+    fn line(&self, id: u64) -> &Line {
+        let line = self.open.iter().find(|l| l.id == id);
+        line.expect("an account is in the books until it is dropped")
+    }
+
+    fn line_mut(&mut self, id: u64) -> &mut Line {
+        let line = self.open.iter_mut().find(|l| l.id == id);
+        line.expect("an account is in the books until it is dropped")
+    }
+
+    /// What an account of `share` may hold, beside the others open.
+    fn limit(&self, share: u64) -> u64 {
+        // In u128: the shares of a few accounts with no limit of their own do
+        // not add up in a u64, nor do two figures of 4 GiB multiply in one.
+        let asked: u128 = self.open.iter().map(|l| u128::from(l.share)).sum();
+        let total = u128::from(self.total);
+        if asked <= total {
+            return share;
+        }
+        // Rounded down, so the limits come to the total at most. No larger
+        // than `share`, so it fits.
+        (u128::from(share) * total / asked) as u64
+    }
+}
+
+impl MemoryBudget {
+    /// A budget of `total` bytes, with no account open.
+    pub fn new(total: u64) -> Self {
+        MemoryBudget {
+            books: Arc::new(Mutex::new(Books {
+                total,
+                open: Vec::new(),
+                next_id: 0,
+            })),
+        }
+    }
+
+    /// The bytes all the accounts may hold between them.
+    pub fn total(&self) -> u64 {
+        self.lock().total
+    }
+
+    /// Change the total. An account that is over for it finds out when it
+    /// next asks.
+    pub fn set_total(&self, total: u64) {
+        self.lock().total = total;
+    }
+
+    /// Open an account for something that has a use for up to `share` bytes.
+    /// `name` is for [`report`](Self::report); two accounts may have the same
+    /// one.
+    pub fn register(&self, name: &'static str, share: u64) -> Account {
+        let mut books = self.lock();
+        let id = books.next_id;
+        books.next_id += 1;
+        books.open.push(Line {
+            id,
+            name,
+            share,
+            used: 0,
+        });
+        drop(books);
+        Account {
+            budget: self.clone(),
+            id,
+        }
+    }
+
+    /// What each open account may hold and does, in the order they
+    /// registered.
+    pub fn report(&self) -> Vec<AccountReport> {
+        let books = self.lock();
+        let open = books.open.iter();
+        open.map(|l| AccountReport {
+            name: l.name,
+            limit: books.limit(l.share),
+            used: l.used,
+        })
+        .collect()
+    }
+
+    /// The books. Nothing is left half written in them by a panic, so one
+    /// elsewhere that held the lock is no reason to fail here.
+    fn lock(&self) -> MutexGuard<'_, Books> {
+        self.books.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// A budget with no total: every account may hold its whole share.
+impl Default for MemoryBudget {
+    fn default() -> Self {
+        MemoryBudget::new(u64::MAX)
+    }
+}
+
+impl fmt::Debug for MemoryBudget {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MemoryBudget")
+            .field("total", &self.total())
+            .field("accounts", &self.report())
+            .finish()
+    }
+}
+
+/// One account of a [`MemoryBudget`], as [`MemoryBudget::report`] gives it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AccountReport {
+    /// What it was registered as.
+    pub name: &'static str,
+    /// The bytes it may hold ([`Account::limit`]).
+    pub limit: u64,
+    /// The bytes charged to it.
+    pub used: u64,
+}
+
+/// One cache's part of a [`MemoryBudget`]; see the [module](self).
+///
+/// Held by what it counts for, and dropped with it: dropping an account gives
+/// back its share and whatever is still charged to it.
+#[derive(Debug)]
+pub struct Account {
+    budget: MemoryBudget,
+    id: u64,
+}
+
+impl Account {
+    /// Record `bytes` more held.
+    ///
+    /// Always succeeds, since the bytes are there by the time anyone can say
+    /// how many they are: ask [`over_budget`](Self::over_budget) next, or
+    /// [`limit`](Self::limit) before keeping something that may not fit at
+    /// all.
+    pub fn charge(&self, bytes: u64) {
+        let mut books = self.budget.lock();
+        let line = books.line_mut(self.id);
+        line.used = line.used.saturating_add(bytes);
+    }
+
+    /// Record `bytes` let go of, which were charged before.
+    pub fn release(&self, bytes: u64) {
+        let mut books = self.budget.lock();
+        let line = books.line_mut(self.id);
+        let used = line.used;
+        line.used = used.saturating_sub(bytes);
+        drop(books);
+        debug_assert!(bytes <= used, "{bytes} bytes released of {used} held");
+    }
+
+    /// Whether more is charged than the account may hold.
+    pub fn over_budget(&self) -> bool {
+        let books = self.budget.lock();
+        let line = books.line(self.id);
+        line.used > books.limit(line.share)
+    }
+
+    /// The bytes the account may hold: its share, or the part of it that is
+    /// left where the shares come to more than the total.
+    pub fn limit(&self) -> u64 {
+        let books = self.budget.lock();
+        books.limit(books.line(self.id).share)
+    }
+
+    /// The bytes charged and not released.
+    pub fn used(&self) -> u64 {
+        self.budget.lock().line(self.id).used
+    }
+
+    /// Change the share, for a cache that has come to have more use for
+    /// memory, or less.
+    pub fn set_share(&self, share: u64) {
+        self.budget.lock().line_mut(self.id).share = share;
+    }
+}
+
+impl Drop for Account {
+    fn drop(&mut self) {
+        self.budget.lock().open.retain(|l| l.id != self.id);
+    }
+}
+
+#[cfg(test)]
+#[path = "budget_tests.rs"]
+mod tests;

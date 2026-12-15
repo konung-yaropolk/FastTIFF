@@ -153,6 +153,35 @@ fn a_result_held_nowhere_is_refused_on_either() {
     );
 }
 
+// ------------------------------------------- what the caches may hold
+
+/// A quarter of what is free on the desktop, and never so little that the
+/// decoded bands lose the 384 MiB (and 32 more) they kept before there was a
+/// budget.
+#[test]
+fn the_desktop_gives_the_caches_a_quarter_of_the_free_memory() {
+    let (mib, gib) = (1u64 << 20, 1u64 << 30);
+    assert_eq!(Target::Desktop.memory_budget(|| Some(8 * gib)), 2 * gib);
+    // Past 4 GiB, which a 32-bit `usize` would not hold.
+    assert_eq!(Target::Desktop.memory_budget(|| Some(64 * gib)), 16 * gib);
+    // A busy laptop: a quarter would be 256 MiB, less than the bands hold.
+    for free in [0, gib, 2 * gib] {
+        let budget = Target::Desktop.memory_budget(|| Some(free));
+        assert_eq!(budget, 512 * mib, "{free} bytes free");
+        assert!(budget >= (384 + 32) * mib);
+    }
+    assert_eq!(Target::Desktop.memory_budget(|| Some(3 * gib)), 768 * mib);
+    // macOS does not say.
+    assert_eq!(Target::Desktop.memory_budget(|| None), gib);
+}
+
+/// A tab's heap is the tab's, whatever the machine has.
+#[test]
+fn the_browser_gives_the_caches_a_fixed_part_of_the_tab() {
+    let budget = Target::Browser.memory_budget(|| panic!("a page is not told"));
+    assert_eq!(budget, 1 << 30, "a quarter of what a 32-bit heap can reach");
+}
+
 // ------------------------------------------------------ where a file goes
 
 #[test]

@@ -15,6 +15,11 @@ use crate::bandcache::{
     band_range, band_rows, bands_covering, BandCache, IDLE_CACHE_BYTES, MAX_CACHE_BYTES,
 };
 use crate::prefetch::Decoded;
+use fast_tiff_lib::budget::MemoryBudget;
+
+/// The shares as lengths, for a test to allocate by.
+const MAX: usize = MAX_CACHE_BYTES as usize;
+const IDLE: usize = IDLE_CACHE_BYTES as usize;
 
 /// The mosaic this exists for: 40000 wide, three 8-bit channels.
 const WIDE: u32 = 40_000;
@@ -121,7 +126,7 @@ fn bands_are_a_sensible_size_for_the_frame() {
     );
     let bytes = rpb as usize * WIDE as usize * RGB8;
     assert!(
-        bytes <= MAX_CACHE_BYTES,
+        bytes <= MAX,
         "a single band must fit the cache, got {bytes} bytes"
     );
     assert!(rpb >= 1);
@@ -273,7 +278,7 @@ fn storing_the_same_band_twice_does_not_double_count() {
 #[test]
 fn the_band_being_looked_at_survives_eviction() {
     let mut c = BandCache::default();
-    let big = MAX_CACHE_BYTES / 3 + 1; // three will not fit
+    let big = MAX / 3 + 1; // three will not fit
     c.put(0, vec![0], 0, ALL, plane(big));
     c.put(0, vec![0], 1, ALL, plane(big));
     assert!(
@@ -295,7 +300,7 @@ fn the_band_being_looked_at_survives_eviction() {
 #[test]
 fn the_cache_stays_within_its_budget() {
     let mut c = BandCache::default();
-    let each = MAX_CACHE_BYTES / 8;
+    let each = MAX / 8;
     for band in 0..40 {
         c.put(0, vec![0], band, ALL, plane(each));
         assert!(
@@ -317,7 +322,7 @@ fn an_oversized_band_is_declined_without_evicting_anything() {
     let mut c = BandCache::default();
     c.put(0, vec![0], 0, ALL, plane(1024));
     let before = c.bytes();
-    c.put(0, vec![0], 1, ALL, plane(MAX_CACHE_BYTES + 1));
+    c.put(0, vec![0], 1, ALL, plane(MAX + 1));
     assert_eq!(
         c.bytes(),
         before,
@@ -331,23 +336,23 @@ fn an_oversized_band_is_declined_without_evicting_anything() {
 }
 
 /// Once a background worker is decoding windows it keeps bands of its own, and
-/// this copy stops being asked for anything but cold builds. Cutting its budget
+/// this copy stops being asked for anything but cold builds. Cutting its share
 /// is what stops the two caches costing twice the memory for one cache's worth
 /// of use — and cutting it has to take effect on what is already held, not just
 /// on what arrives next.
 #[test]
-fn a_reduced_budget_evicts_down_to_it_at_once() {
+fn a_reduced_share_evicts_down_to_it_at_once() {
     let mut c = BandCache::default();
-    let each = MAX_CACHE_BYTES / 8;
+    let each = MAX / 8;
     for band in 0..6 {
         c.put(0, vec![0], band, ALL, plane(each));
     }
     assert!(
         c.bytes() > IDLE_CACHE_BYTES,
-        "the setup has to start over the new budget"
+        "the setup has to start over the new share"
     );
 
-    c.set_budget(IDLE_CACHE_BYTES);
+    c.set_share(IDLE_CACHE_BYTES);
     assert!(
         c.bytes() <= IDLE_CACHE_BYTES,
         "still holding {} bytes",
@@ -355,21 +360,89 @@ fn a_reduced_budget_evicts_down_to_it_at_once() {
     );
     // And it stays cut: further bands do not push it back up.
     c.put(0, vec![0], 99, ALL, plane(each));
-    assert!(c.bytes() <= IDLE_CACHE_BYTES, "the budget did not stick");
+    assert!(c.bytes() <= IDLE_CACHE_BYTES, "the share did not stick");
 }
 
-/// The reduced budget is still a working cache, not a disabled one: a cold
-/// build decodes band by band, and those bands have to stay put long enough for
-/// the build to finish.
+/// The reduced share is still a working cache, not a disabled one: a band
+/// exactly the size of the share is accepted, for a later view to find.
 #[test]
-fn the_reduced_budget_still_holds_a_band() {
+fn the_reduced_share_still_holds_a_band() {
     let mut c = BandCache::default();
-    c.set_budget(IDLE_CACHE_BYTES);
-    c.put(0, vec![0], 0, ALL, plane(IDLE_CACHE_BYTES));
+    c.set_share(IDLE_CACHE_BYTES);
+    c.put(0, vec![0], 0, ALL, plane(IDLE));
     assert!(
         c.get(0, &[0], 0, ALL).is_some(),
-        "a band exactly the budget should fit"
+        "a band exactly the share should fit"
     );
+}
+
+/// With room for all it asks for, a cache holds what it always has: 384 MiB,
+/// and 32 MiB once a worker has taken over.
+#[test]
+fn a_cache_with_room_to_spare_holds_its_whole_share() {
+    for memory in [MemoryBudget::default(), MemoryBudget::new(1 << 30)] {
+        let mut c = BandCache::new(&memory);
+        c.put(0, vec![0], 0, ALL, plane(16));
+        assert_eq!(c.limit(), 402_653_184);
+        c.set_share(IDLE_CACHE_BYTES);
+        assert_eq!(c.limit(), 33_554_432);
+        assert_eq!(memory.report()[0].limit, 33_554_432);
+    }
+}
+
+/// A share counts in the budget whether or not anything is held, so a cache
+/// asks for one only when it is first offered a band: most documents, whose
+/// frames each fit one texture, never store any, and should not leave less
+/// for the caches that do.
+#[test]
+fn a_cache_asks_for_its_share_with_the_first_band() {
+    let memory = MemoryBudget::new(1 << 30);
+    let mut c = BandCache::new(&memory);
+    c.hold_layout(1);
+    assert!(c.get(0, &[0], 0, ALL).is_none());
+    c.set_share(IDLE_CACHE_BYTES);
+    c.clear();
+    assert!(memory.report().is_empty(), "{memory:?}");
+
+    c.put(0, vec![0], 0, ALL, plane(16));
+    let report = memory.report();
+    assert_eq!(report.len(), 1, "{memory:?}");
+    assert_eq!((report[0].limit, report[0].used), (IDLE_CACHE_BYTES, 16));
+    // And keeps it for good, held or not.
+    c.clear();
+    assert_eq!(memory.report()[0].used, 0);
+    drop(c);
+    assert!(memory.report().is_empty());
+}
+
+/// A budget too small for what is registered in it is shared out, and a cache
+/// told so by nobody finds out at its next build, which empties it down to
+/// what is left for it even if it has every band the build wants.
+#[test]
+fn a_cache_gives_way_to_a_budget_that_shrank() {
+    let memory = MemoryBudget::new(1000);
+    let mut c = BandCache::new(&memory);
+    c.hold_layout(1);
+    for band in 0..10 {
+        c.put(0, vec![0], band, ALL, plane(100));
+    }
+    assert_eq!((c.bytes(), c.len()), (1000, 10));
+
+    let other = memory.register("another cache", MAX_CACHE_BYTES);
+    assert_eq!(c.limit(), 500, "half each");
+    assert_eq!(c.bytes(), 1000, "nobody has asked yet");
+    c.hold_layout(1);
+    assert_eq!((c.bytes(), c.len()), (500, 5));
+    assert!(
+        c.get(0, &[0], 9, ALL).is_some() && c.get(0, &[0], 4, ALL).is_none(),
+        "the oldest went"
+    );
+
+    // And has it all to itself again once the other has gone.
+    drop(other);
+    assert_eq!(c.limit(), 1000);
+    drop(c);
+    assert!(memory.report().is_empty(), "nothing is left registered");
 }
 
 #[test]

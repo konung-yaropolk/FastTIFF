@@ -234,6 +234,12 @@ pub(super) trait Platform: Sized {
 
     /// Show `dir` in the system's file manager, best effort.
     fn reveal_folder(dir: &Path) -> std::io::Result<()>;
+
+    /// What the viewer's caches may hold between them
+    /// ([`Viewer::set_memory_budget`](fast_tiff_viewer::Viewer::set_memory_budget)):
+    /// [`Target::memory_budget`], of what this host can find out about the
+    /// machine.
+    fn memory_budget() -> u64;
 }
 
 // ------------------------------------------------------------- the decisions
@@ -332,6 +338,22 @@ const NOT_IN_MEMORY: &str = "the result is not in memory";
 /// Why a result too large to copy was not handed over in memory.
 const TOO_LARGE: &str =
     "no file could be written for it, and it is too large to hand over in memory";
+
+/// What the caches may hold on a desktop that does not say how much memory is
+/// free: the decoded bands' share and more, as they kept before there was a
+/// budget.
+const UNKNOWN_MEMORY_BUDGET: u64 = 1 << 30;
+
+/// The least the caches may hold on the desktop, however little is free: the
+/// decoded bands' 384 MiB and the interface thread's 32 more, rounded up.
+/// Cut below that, the window being looked at no longer fits, and every pan
+/// across a frame too large for one texture decodes it all again.
+const LEAST_MEMORY_BUDGET: u64 = 512 << 20;
+
+/// What the caches may hold in a browser tab, whatever the machine has: a
+/// quarter of the 4 GiB a 32-bit heap can reach, as much as a 3D volume may
+/// come to there. The file itself is in that heap too.
+const BROWSER_MEMORY_BUDGET: u64 = 1 << 30;
 
 impl Target {
     /// Whether this is the browser.
@@ -488,6 +510,25 @@ impl Target {
             (Target::Desktop, false, Some(_)) => Delivery::Refuse(TOO_LARGE),
             (Target::Browser, _, Some(_)) => Delivery::SendBytes,
             (_, _, None) => Delivery::Refuse(NOT_IN_MEMORY),
+        }
+    }
+
+    /// What the viewer's caches may hold between them: memory kept only to
+    /// save decoding something again. `available` is the physical memory the
+    /// system says is free, and is asked only on the desktop.
+    ///
+    /// A quarter of it there, as it is when the window opens: the file, a
+    /// volume being built, a plugin's result and every other program on the
+    /// machine want the rest. Never less than [`LEAST_MEMORY_BUDGET`],
+    /// though, which the caches held before there was a budget whatever was
+    /// free. A browser tab has a ceiling of its own, and a page is not told
+    /// what the machine has.
+    pub(super) fn memory_budget(self, available: impl FnOnce() -> Option<u64>) -> u64 {
+        match self {
+            Target::Desktop => available().map_or(UNKNOWN_MEMORY_BUDGET, |free| {
+                (free / 4).max(LEAST_MEMORY_BUDGET)
+            }),
+            Target::Browser => BROWSER_MEMORY_BUDGET,
         }
     }
 }

@@ -522,6 +522,10 @@ impl Platform for Desktop {
             .spawn()
             .map(|_| ())
     }
+
+    fn memory_budget() -> u64 {
+        Target::Desktop.memory_budget(crate::process::available_memory)
+    }
 }
 
 /// The window-sizing half of the panel's bookkeeping: what only a host that

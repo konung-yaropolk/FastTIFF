@@ -171,8 +171,9 @@ pub fn fits_in_memory(size: usize) -> bool {
 ///
 /// `None` where this platform is not asked rather than where the question
 /// failed — see [`fits_in_memory`], which treats not knowing as a reason to be
-/// careful rather than as an error.
-fn available_memory() -> Option<u64> {
+/// careful rather than as an error. The caches' memory budget is a share of
+/// it too.
+pub(crate) fn available_memory() -> Option<u64> {
     #[cfg(windows)]
     {
         use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};

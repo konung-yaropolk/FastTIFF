@@ -80,6 +80,8 @@ use fast_tiff_viewer::view2d::{ImagePx, LogicalRect, LogicalVec, View2d};
 use fast_tiff_viewer::{FrameInputs, Viewer};
 
 let mut viewer = Viewer::new();
+// What its caches may keep between them; without it, each keeps its own most.
+viewer.set_memory_budget(budget_bytes);
 viewer.open(path)?;
 let mut view = View2d::default();
 let mut inputs = FrameInputs::default();

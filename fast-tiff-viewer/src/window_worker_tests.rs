@@ -422,8 +422,11 @@ mod worker {
         )
         .unwrap();
 
-        let worker = WindowWorker::new(std::sync::Arc::new(TiffStack::open(&path).unwrap()))
-            .expect("worker should start");
+        let worker = WindowWorker::new(
+            std::sync::Arc::new(TiffStack::open(&path).unwrap()),
+            BandCache::default(),
+        )
+        .expect("worker should start");
         worker.request(0, want, REV, jobs.clone());
         let built = wait_for(&worker, 0, &want, REV).expect("worker produced nothing");
 
@@ -454,8 +457,11 @@ mod worker {
         let jobs = jobs_for(&tiff);
         let want = roi(16, 16, 48, 32, 1);
 
-        let worker = WindowWorker::new(std::sync::Arc::new(TiffStack::open(&path).unwrap()))
-            .expect("worker should start");
+        let worker = WindowWorker::new(
+            std::sync::Arc::new(TiffStack::open(&path).unwrap()),
+            BandCache::default(),
+        )
+        .expect("worker should start");
         worker.request(0, want, REV, jobs);
 
         for _ in 0..600 {
@@ -510,8 +516,11 @@ mod worker {
         let jobs = jobs_for(&tiff);
         let built_for = roi(0, 0, 96, 64, 1);
 
-        let worker = WindowWorker::new(std::sync::Arc::new(TiffStack::open(&path).unwrap()))
-            .expect("worker should start");
+        let worker = WindowWorker::new(
+            std::sync::Arc::new(TiffStack::open(&path).unwrap()),
+            BandCache::default(),
+        )
+        .expect("worker should start");
         worker.request(0, built_for, REV, jobs);
 
         // The view has moved on to something smaller and inside it — which is
@@ -540,8 +549,11 @@ mod worker {
         let jobs = jobs_for(&tiff);
         let built_for = roi(0, 0, 48, 32, 1);
 
-        let worker = WindowWorker::new(std::sync::Arc::new(TiffStack::open(&path).unwrap()))
-            .expect("worker should start");
+        let worker = WindowWorker::new(
+            std::sync::Arc::new(TiffStack::open(&path).unwrap()),
+            BandCache::default(),
+        )
+        .expect("worker should start");
         worker.request(0, built_for, REV, jobs);
 
         for _ in 0..600 {
@@ -578,8 +590,11 @@ mod worker {
         let tiff = TiffStack::open(&path).unwrap();
         let jobs = jobs_for(&tiff);
 
-        let worker = WindowWorker::new(std::sync::Arc::new(TiffStack::open(&path).unwrap()))
-            .expect("worker should start");
+        let worker = WindowWorker::new(
+            std::sync::Arc::new(TiffStack::open(&path).unwrap()),
+            BandCache::default(),
+        )
+        .expect("worker should start");
         let last = roi(0, 0, 100, 70, 1);
         for stride in [8u32, 4, 2] {
             worker.request(0, roi(0, 0, 100, 70, stride), REV, jobs.clone());
@@ -627,8 +642,8 @@ mod worker {
     fn a_window_from_before_a_dimension_override_is_not_taken_after_it() {
         use crate::prefetch::build_jobs;
         let mut stack = two_channel_movie();
-        let worker =
-            WindowWorker::new(std::sync::Arc::clone(&stack.tiff)).expect("worker should start");
+        let worker = WindowWorker::new(std::sync::Arc::clone(&stack.tiff), BandCache::default())
+            .expect("worker should start");
         let whole = Roi::full(64, 64);
         let before = stack.display.revision();
         worker.request(1, whole, before, build_jobs(&stack, 1, &[true, true]));

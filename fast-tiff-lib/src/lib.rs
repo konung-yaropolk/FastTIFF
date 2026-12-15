@@ -77,6 +77,7 @@
 //! `?` takes it into `anyhow`, `Box<dyn Error>` and the like, and `{:#}`
 //! prints its whole cause chain.
 
+pub mod budget;
 #[cfg(feature = "capi")]
 pub mod capi;
 pub mod decode;

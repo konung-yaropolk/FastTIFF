@@ -1183,6 +1183,9 @@ impl ViewerApp {
     /// ([`render::init`]).
     pub fn new(initial: Option<Opened>, render: Render) -> Self {
         let mut app = Self::assemble(Some(render), TARGET, Current::registry());
+        // Once, for the life of the window. A test's window (`assemble`) has
+        // no total, so what its caches keep does not depend on the machine.
+        app.core.set_memory_budget(Current::memory_budget());
         Current::sweep_old_results();
         if let Some(opened) = initial {
             app.apply_opened(opened);

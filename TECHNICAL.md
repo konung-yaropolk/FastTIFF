@@ -487,11 +487,13 @@ beside a file. Details are in [`oir-reader/README.md`](oir-reader/README.md).
   is what made the zoomed-out view the slowest one to build, which is backwards.
 
   Bands come off a grid fixed to the frame rather than to the window, and the
-  last few are kept (capped, a few hundred MB), so moving the view re-uses what
-  it already decompressed: pan sideways and the rows on screen do not change at
-  all, so nothing is decoded again; pan vertically and everything but the newly
-  exposed edge is re-used. The grid is independent of zoom, so zooming over one
-  spot re-uses its bands too.
+  last few are kept (384 MB at most, out of one allowance every such cache
+  shares: a quarter of the memory free when the program starts but never less
+  than 512 MB, or 1 GB in a browser tab and where the system does not say), so
+  moving the view re-uses what it already decompressed: pan sideways and the
+  rows on screen do not change at all, so nothing is decoded again; pan
+  vertically and everything but the newly exposed edge is re-used. The grid is
+  independent of zoom, so zooming over one spot re-uses its bands too.
 
   A **tiled** TIFF does better still. A strip spans the whole image width, so a
   narrow window of a wide mosaic decodes about ten times what it displays — the

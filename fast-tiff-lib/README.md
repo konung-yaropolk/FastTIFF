@@ -493,6 +493,16 @@ playback of a large compressed stack dropping frames). It's **off by default**,
 and a small frame-size floor means tiny frames always decode serially regardless.
 The host application is expected to flip it on only when needed.
 
+### One memory budget for several caches (`budget`)
+
+A program that keeps decoded data in more than one cache can give them one
+total between them: `budget::MemoryBudget::new(total)`, and an `Account` per
+cache from `register(name, share)`. The cache charges and releases what it
+holds and evicts while `over_budget()` says so; where the shares come to more
+than the total, each is cut in proportion. It is bookkeeping only, in `u64`
+throughout (a total past 4 GiB is exact on wasm32): nothing is allocated,
+measured or called back.
+
 ## Writing
 
 The write side is a streaming stack writer in the spirit of

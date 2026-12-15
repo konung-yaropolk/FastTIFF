@@ -860,7 +860,14 @@ fn edited_scratch_save_keeps_contrast_and_releases_original() {
         .save_document(&dest, &mut |_| true)
         .unwrap()
         .unwrap();
+    // The caches start over with the new file, on the budget of the viewer
+    // that still shows it.
+    let memory = fast_tiff_lib::budget::MemoryBudget::new(1 << 20);
+    doc.services = crate::document::Services::new(memory.clone());
     crate::document::DocumentMut::new(&mut doc).finish_scratch_save(saved);
+    let band = vec![crate::prefetch::Decoded::U8(vec![0; 16])];
+    doc.services.bands.put(0, vec![0], 0, (0, 4), band);
+    assert_eq!(memory.report()[0].used, 16, "{memory:?}");
     assert_eq!(doc.tiff.meta.channel_display[0].range, Some((-1., 10.)));
     assert!(!temp.exists());
     drop(doc);

@@ -19,23 +19,31 @@
 //! the newly exposed edge. The grid is also independent of zoom — the stride is
 //! applied when a band is *sampled*, not when it is decoded — so zooming in and
 //! out over one spot re-uses the same bands too.
+//!
+//! How much of it all is kept is the viewer's one memory budget's to say
+//! ([`Viewer::set_memory_budget`](crate::Viewer::set_memory_budget)): from the
+//! first band it is offered, a cache asks it for [`MAX_CACHE_BYTES`] and
+//! evicts down to what it is given.
 
 use crate::prefetch::Decoded;
+use fast_tiff_lib::budget::{Account, MemoryBudget};
 use std::ops::Range;
 
-/// Bytes of decoded band worth keeping.
+/// Bytes of decoded band worth keeping: a cache's share of the memory budget.
 ///
 /// Sized to hold a screen-height window at full resolution plus a little for
 /// panning, on the kind of frame this exists for. Larger would buy reuse over
 /// longer journeys across the image at a memory cost that is hard to justify
 /// for a viewer; smaller and a single window would not fit, which is the one
 /// case that has to hit.
-pub(crate) const MAX_CACHE_BYTES: usize = 384 << 20;
+pub(crate) const MAX_CACHE_BYTES: u64 = 384 << 20;
 
-/// Bytes the interface thread's cache keeps once a background worker has taken
-/// over window decoding — enough for one band, so a cold build is not made
-/// worse, but not a second full cache standing idle.
-pub(crate) const IDLE_CACHE_BYTES: usize = TARGET_BAND_BYTES;
+/// The share of the interface thread's cache once a background worker has taken
+/// over window decoding: what a cold build there (a new file, frame or channel
+/// set) may keep for a later view, one band's worth rather than a second full
+/// cache standing idle. The build itself does not need it, as each band is
+/// drawn as soon as it is decoded.
+pub(crate) const IDLE_CACHE_BYTES: u64 = TARGET_BAND_BYTES as u64;
 
 /// Bytes a single band should come to, before rounding to a power-of-two row
 /// count. Small enough that the grid is fine-grained for vertical panning,
@@ -77,7 +85,7 @@ struct Entry {
     band: u32,
     cols: (u32, u32),
     planes: Vec<Decoded>,
-    bytes: usize,
+    bytes: u64,
 }
 
 /// A least-recently-used cache of decoded bands.
@@ -100,36 +108,61 @@ struct Entry {
 /// the old mapping's pixels into a new window.
 pub(crate) struct BandCache {
     entries: Vec<Entry>,
-    bytes: usize,
-    budget: usize,
+    /// The budget the entries are charged to.
+    memory: MemoryBudget,
+    /// How much of it the cache asks for: [`MAX_CACHE_BYTES`], or
+    /// [`IDLE_CACHE_BYTES`] once another thread decodes the windows.
+    share: u64,
+    /// What the entries are charged to, and what says how much they may come
+    /// to. Opened when the first band is offered: a share counts whether or
+    /// not anything is held, and most documents, whose frames each fit one
+    /// texture, never store a band.
+    account: Option<Account>,
     /// The [`Revision::layout`](crate::display::Revision::layout) the entries
     /// were decoded under, once anything has said.
     layout: Option<u64>,
 }
 
+/// A cache on a budget of its own, with room for all it asks for.
 impl Default for BandCache {
     fn default() -> Self {
-        Self {
-            entries: Vec::new(),
-            bytes: 0,
-            budget: MAX_CACHE_BYTES,
-            layout: None,
-        }
+        Self::new(&MemoryBudget::default())
     }
 }
 
 impl BandCache {
+    /// An empty cache charged to `memory`.
+    pub(crate) fn new(memory: &MemoryBudget) -> Self {
+        Self {
+            entries: Vec::new(),
+            memory: memory.clone(),
+            share: MAX_CACHE_BYTES,
+            account: None,
+            layout: None,
+        }
+    }
+
     /// Make this the cache of channel layout `layout` (a
     /// [`Revision::layout`](crate::display::Revision::layout)): drop everything
     /// held if it was decoded under another one.
     ///
     /// [`crate::window::assemble`] calls it before every build, so no holder
-    /// of a cache has to remember to.
+    /// of a cache has to remember to. It is also where a limit that has come
+    /// down since the last build takes effect: a build that finds all its
+    /// bands held stores none, and would not ask.
     pub(crate) fn hold_layout(&mut self, layout: u64) {
         if self.layout != Some(layout) {
             self.clear();
             self.layout = Some(layout);
         }
+        self.evict();
+    }
+
+    /// Bytes this cache may hold as things stand, or, before it has been
+    /// offered anything, the share it will ask for.
+    #[cfg(test)]
+    pub(crate) fn limit(&self) -> u64 {
+        self.account.as_ref().map_or(self.share, Account::limit)
     }
 
     /// The decoded planes of `band`, if they are still held.
@@ -152,10 +185,12 @@ impl BandCache {
     }
 
     /// Hold a decoded band, evicting the least recently used until the total is
-    /// back under `MAX_CACHE_BYTES`.
+    /// back within the account's limit.
     ///
     /// A band too large to fit on its own is simply not held rather than
-    /// emptying the cache for something that cannot stay.
+    /// emptying the cache for something that cannot stay. And the limit is the
+    /// whole budget's to move at any time, so a band just stored may not be
+    /// there to [`get`](Self::get): what is needed now is used first.
     pub(crate) fn put(
         &mut self,
         frame: usize,
@@ -164,14 +199,21 @@ impl BandCache {
         cols: (u32, u32),
         planes: Vec<Decoded>,
     ) {
-        let bytes: usize = planes.iter().map(Decoded::bytes).sum();
-        if bytes > self.budget {
+        let bytes: u64 = planes.iter().map(|p| p.bytes() as u64).sum();
+        let account = self
+            .account
+            .get_or_insert_with(|| self.memory.register("decoded bands", self.share));
+        if bytes > account.limit() {
             return;
         }
         self.entries.retain(|e| {
-            !(e.band == band && e.cols == cols && e.frame == frame && e.channels == channels)
+            let replaced =
+                e.band == band && e.cols == cols && e.frame == frame && e.channels == channels;
+            if replaced {
+                account.release(e.bytes);
+            }
+            !replaced
         });
-        self.bytes = self.entries.iter().map(|e| e.bytes).sum();
         self.entries.push(Entry {
             frame,
             channels,
@@ -180,28 +222,35 @@ impl BandCache {
             planes,
             bytes,
         });
-        self.bytes += bytes;
+        account.charge(bytes);
         self.evict();
     }
 
-    /// Change how much this cache may hold, evicting down to the new figure.
+    /// Change how much of the budget this cache asks for, evicting down to
+    /// what it is then given.
     ///
     /// Window decoding moves to a background thread once one is running, and
     /// that thread caches its own bands. The copy on the interface thread then
     /// serves only the cold builds — a new file, a new frame, a new channel
     /// set — which are misses whatever it is holding. Rather than pay for two
-    /// full caches so one of them can go unread, its budget is cut when the
+    /// full caches so one of them can go unread, its share is cut when the
     /// worker starts.
-    pub(crate) fn set_budget(&mut self, bytes: usize) {
-        self.budget = bytes;
+    pub(crate) fn set_share(&mut self, bytes: u64) {
+        self.share = bytes;
+        if let Some(account) = &self.account {
+            account.set_share(bytes);
+        }
         self.evict();
     }
 
     /// Drop least-recently-used bands until the total is back within budget.
     fn evict(&mut self) {
-        while self.bytes > self.budget && !self.entries.is_empty() {
+        let Some(account) = &self.account else {
+            return;
+        };
+        while account.over_budget() && !self.entries.is_empty() {
             let dropped = self.entries.remove(0);
-            self.bytes -= dropped.bytes;
+            account.release(dropped.bytes);
         }
     }
 
@@ -209,13 +258,15 @@ impl BandCache {
     /// a new file, or a re-interpretation of the current one.
     pub(crate) fn clear(&mut self) {
         self.entries.clear();
-        self.bytes = 0;
+        if let Some(account) = &self.account {
+            account.release(account.used());
+        }
     }
 
     /// Bytes currently held.
     #[cfg(test)]
-    pub(crate) fn bytes(&self) -> usize {
-        self.bytes
+    pub(crate) fn bytes(&self) -> u64 {
+        self.account.as_ref().map_or(0, Account::used)
     }
 
     /// How many bands are held.

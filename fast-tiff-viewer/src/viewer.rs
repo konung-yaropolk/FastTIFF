@@ -13,11 +13,12 @@
 use crate::camera::{CameraState, VolumeNavPrefs};
 use crate::channels::refresh_pseudocolor;
 use crate::dimensions::{apply_dimension_override, shape_note};
-use crate::document::{Document, DocumentMut};
+use crate::document::{Document, DocumentMut, Services};
 use crate::frame::Pose;
 use crate::notice::{Notice, NoticeKind, Notices};
 use crate::residency::Residency;
 use crate::roi::Roi;
+use fast_tiff_lib::budget::MemoryBudget;
 use scivis_render::{VolumeInterp, VolumeRender};
 use std::path::PathBuf;
 
@@ -277,6 +278,9 @@ pub struct Viewer {
     /// by an open, which re-seeds everything per-document with it; see
     /// [`document`](Self::document).
     pub(crate) document: Option<Document>,
+    /// What the caches of every document shown here are charged to; see
+    /// [`set_memory_budget`](Self::set_memory_budget).
+    memory: MemoryBudget,
     /// What there is to tell the user, one notice per kind: see
     /// [`notices`](Self::notices). Set here (an open, an axis override) and by
     /// the sync (a decode, a volume upload).
@@ -370,6 +374,27 @@ impl Viewer {
     /// be replaced in place.
     pub fn document_mut(&mut self) -> Option<DocumentMut<'_>> {
         self.document.as_mut().map(DocumentMut::new)
+    }
+
+    /// Let the caches here hold `bytes` between them, whichever document is
+    /// open: what is kept in memory only to save decoding it again. The
+    /// decoded bands of a frame too large for one texture are the one so far;
+    /// the pictures on screen, a volume being built and a file held in memory
+    /// are not caches, and are not counted.
+    ///
+    /// For the frontend to set, which knows the machine: a browser tab has a
+    /// heap of 4 GiB at most whatever the computer has. Until it does there is
+    /// no total, and each cache keeps as much as it has a use for. Each also
+    /// keeps no more than that, so a generous figure costs nothing. A smaller
+    /// one than is held takes effect as each cache is next used.
+    pub fn set_memory_budget(&mut self, bytes: u64) {
+        self.memory.set_total(bytes);
+    }
+
+    /// The budget [`set_memory_budget`](Self::set_memory_budget) sets, to see
+    /// who holds what of it, or to charge a cache of the frontend's own to.
+    pub fn memory_budget(&self) -> &MemoryBudget {
+        &self.memory
     }
 
     /// Whether multi-channel grayscale stacks are tinted with the standard
@@ -520,7 +545,10 @@ impl Viewer {
     /// every per-document default. Shared so the two entry points can't drift.
     fn adopt(&mut self, opened: anyhow::Result<Document>) -> anyhow::Result<()> {
         match opened {
-            Ok(doc) => {
+            Ok(mut doc) => {
+                // Nothing has started in it yet, and what does is charged
+                // here.
+                doc.services = Services::new(self.memory.clone());
                 let meta = &doc.tiff.meta;
                 let interval_fps = meta
                     .frame_interval_s

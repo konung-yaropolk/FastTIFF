@@ -198,4 +198,8 @@ impl Platform for Browser {
             "a browser has no file manager",
         ))
     }
+
+    fn memory_budget() -> u64 {
+        Target::Browser.memory_budget(|| None)
+    }
 }

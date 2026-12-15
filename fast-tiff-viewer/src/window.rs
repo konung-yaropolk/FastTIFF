@@ -202,10 +202,13 @@ pub(crate) fn assemble(
     // Caching only pays when a later view can hit it. A window spanning more
     // bands than the cache holds — the zoomed-out overview, which covers every
     // row and never moves — would evict each band before it could be re-used.
-    let span_bytes = (grid.end - grid.start) as usize
-        * rows_per_band as usize
-        * frame_w as usize
-        * per_sample.max(1);
+    // Judged against all a cache asks for, not what it may hold just now: a
+    // tiled frame's bands are narrowed to the window's columns, so a cut share
+    // can still hold them, and `put` turns away whatever it cannot.
+    let span_bytes = u64::from(grid.end - grid.start)
+        * u64::from(rows_per_band)
+        * u64::from(frame_w)
+        * per_sample.max(1) as u64;
     let worth_caching = span_bytes <= bandcache::MAX_CACHE_BYTES;
 
     // The columns the window wants. On a tiled frame these narrow the decode to
@@ -316,23 +319,23 @@ pub(crate) fn assemble(
             // back to the grid, or the next hit would be offset by up to a whole
             // piece.
             let trimmed = trim_to(decoded, cut_w, &got_rows, &rows);
+            // Drawn first: the cache may turn it away.
+            blit_band(
+                &mut planes,
+                &trimmed,
+                roi,
+                cut_w,
+                cols.0,
+                &rows,
+                t0,
+                t1,
+                tw,
+                stride,
+            );
             if worth_caching {
                 bands.put(frame_index, channels.clone(), band, cols, trimmed);
-            } else {
-                blit_band(
-                    &mut planes,
-                    &trimmed,
-                    roi,
-                    cut_w,
-                    cols.0,
-                    &rows,
-                    t0,
-                    t1,
-                    tw,
-                    stride,
-                );
-                continue;
             }
+            continue;
         }
         let Some(band_planes) = bands.get(frame_index, &channels, band, cols) else {
             continue;
@@ -519,12 +522,12 @@ impl WindowWorker {
     /// Spawn a worker over `tiff` — the window's own, shared. `None` if the
     /// thread fails to spawn, in which case the caller builds windows inline
     /// as before.
-    pub(crate) fn new(tiff: Arc<TiffStack>) -> Option<Self> {
-        // A band cache of its own, so the two threads never contend over one.
-        // Nothing else can reach it, so it is `assemble` that empties it when
-        // a request arrives under another channel layout.
-        let mut bands = BandCache::default();
-        // And a scratch of its own, kept from window to window.
+    ///
+    /// `bands` is a cache of the worker's own, so the two threads never contend
+    /// over one. Nothing else can reach it, so it is `assemble` that empties it
+    /// when a request arrives under another channel layout.
+    pub(crate) fn new(tiff: Arc<TiffStack>, mut bands: BandCache) -> Option<Self> {
+        // A scratch of its own too, kept from window to window.
         let mut scratch = ReadScratch::default();
         let build =
             move |(frame_index, roi, revision): &WindowKey, job: Job, cancel: &CancelToken| {

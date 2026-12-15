@@ -1,0 +1,156 @@
+use super::*;
+
+const MIB: u64 = 1 << 20;
+const GIB: u64 = 1 << 30;
+
+/// What the limits of the open accounts come to.
+fn granted(memory: &MemoryBudget) -> u128 {
+    let report = memory.report();
+    report.iter().map(|a| u128::from(a.limit)).sum()
+}
+
+#[test]
+fn a_budget_is_shared_between_threads() {
+    fn send_sync_static<T: Send + Sync + 'static>() {}
+    send_sync_static::<MemoryBudget>();
+    send_sync_static::<Account>();
+}
+
+/// While the shares fit in the total, each account has the whole of its own,
+/// and how much is left over makes no difference to it.
+#[test]
+fn an_account_holds_its_whole_share_while_the_shares_fit() {
+    let memory = MemoryBudget::new(GIB);
+    let a = memory.register("a", 384 * MIB);
+    assert_eq!(a.limit(), 384 * MIB);
+    let b = memory.register("b", 640 * MIB);
+    assert_eq!((a.limit(), b.limit()), (384 * MIB, 640 * MIB));
+    // Anything at all is within a budget with no total.
+    let any = MemoryBudget::default();
+    let c = any.register("c", 384 * MIB);
+    assert_eq!(c.limit(), 384 * MIB);
+}
+
+/// Where they do not, each is cut in proportion, whoever came first, and has
+/// its whole share again once there is room.
+#[test]
+fn shares_past_the_total_are_cut_in_proportion() {
+    let memory = MemoryBudget::new(600);
+    let a = memory.register("a", 400);
+    let b = memory.register("b", 800);
+    assert_eq!((a.limit(), b.limit()), (200, 400));
+    b.set_share(400);
+    assert_eq!((a.limit(), b.limit()), (300, 300));
+    b.set_share(200);
+    assert_eq!((a.limit(), b.limit()), (400, 200));
+    memory.set_total(60);
+    assert_eq!((a.limit(), b.limit()), (40, 20));
+    drop(b);
+    assert_eq!(a.limit(), 60);
+    memory.set_total(0);
+    assert_eq!(a.limit(), 0);
+}
+
+/// Whatever is registered, resized and dropped, in whatever order, the limits
+/// never come to more than the total: what the budget is for.
+#[test]
+fn limits_never_add_up_to_more_than_the_total() {
+    let mut seed = 0x2545_F491_4F6C_DD1Du64;
+    let mut random = |below: u64| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed % below
+    };
+    let memory = MemoryBudget::new(0);
+    let mut open: Vec<Account> = Vec::new();
+    for step in 0..2_000 {
+        // Sizes from bytes to terabytes, and now and then "any amount".
+        let bits = random(42);
+        let size = random(2 << bits);
+        let share = match random(8) {
+            0 => u64::MAX - random(3),
+            _ => size,
+        };
+        match random(5) {
+            0 | 1 if open.len() < 12 => open.push(memory.register("x", share)),
+            2 if !open.is_empty() => drop(open.swap_remove(random(open.len() as u64) as usize)),
+            3 if !open.is_empty() => open[random(open.len() as u64) as usize].set_share(share),
+            _ => memory.set_total(size),
+        }
+        let total = memory.total();
+        assert!(
+            granted(&memory) <= u128::from(total),
+            "step {step}: {:?}",
+            memory
+        );
+        assert_eq!(memory.report().len(), open.len(), "step {step}");
+    }
+}
+
+/// Totals past 4 GiB are exact: nothing of them goes through a `usize`, which
+/// on wasm32 would make one of 6 GiB 2 GiB and one of 4 GiB nothing, and the
+/// product a cut is worked out from does not fit in a `u64` either.
+#[test]
+fn a_total_past_4_gib_does_not_wrap() {
+    let memory = MemoryBudget::new(6 * GIB);
+    assert_eq!(memory.total(), 6_442_450_944);
+    let a = memory.register("a", 4 * GIB);
+    assert_eq!(a.limit(), 4 * GIB);
+    // 4 GiB x 6 GiB is 2^64 and half as much again.
+    let b = memory.register("b", 4 * GIB);
+    assert_eq!((a.limit(), b.limit()), (3 * GIB, 3 * GIB));
+
+    a.charge(3 * GIB);
+    assert!(!a.over_budget());
+    a.charge(1);
+    assert!(a.over_budget(), "one byte past 3 GiB");
+    assert_eq!(a.used(), 3 * GIB + 1);
+}
+
+/// An account is over past its limit, not at it, and one account's charges
+/// are nothing to another: a cache evicts for what it holds itself.
+#[test]
+fn an_account_is_over_budget_for_its_own_charges_alone() {
+    let memory = MemoryBudget::new(200);
+    let a = memory.register("a", 100);
+    let b = memory.register("b", 100);
+    a.charge(60);
+    a.charge(40);
+    assert!(!a.over_budget());
+    a.charge(1);
+    assert!(a.over_budget() && !b.over_budget());
+    a.release(41);
+    assert!(!a.over_budget());
+    assert_eq!((a.used(), b.used()), (60, 0));
+
+    // A limit that moved is found out about by asking.
+    memory.set_total(80);
+    assert_eq!(a.limit(), 40);
+    assert!(a.over_budget());
+}
+
+/// What is dropped with something still charged to it, as a cache is with its
+/// entries, leaves the books.
+#[test]
+fn dropping_an_account_gives_everything_back() {
+    let memory = MemoryBudget::new(100);
+    let kept = memory.register("kept", 100);
+    let gone = memory.clone().register("gone", 100);
+    gone.charge(50);
+    kept.charge(7);
+    let report = memory.report();
+    let line = |name, limit, used| AccountReport { name, limit, used };
+    assert_eq!(report, [line("kept", 50, 7), line("gone", 50, 50)]);
+    drop(gone);
+    assert_eq!(memory.report(), [line("kept", 100, 7)]);
+}
+
+#[test]
+#[cfg(debug_assertions)]
+#[should_panic(expected = "5 bytes released of 3 held")]
+fn releasing_what_was_never_charged_is_a_bug() {
+    let account = MemoryBudget::default().register("a", 10);
+    account.charge(3);
+    account.release(5);
+}

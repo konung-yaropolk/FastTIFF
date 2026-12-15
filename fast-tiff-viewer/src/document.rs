@@ -9,6 +9,7 @@
 //! so a second frontend gets the c/z/t interpretation, contrast defaults, LUT
 //! selection and read-ahead wiring for free instead of reimplementing them.
 
+use crate::bandcache::{BandCache, IDLE_CACHE_BYTES};
 use crate::channels::refresh_pseudocolor;
 use crate::dimensions::{apply_resolved_dimensions_reporting, setup_cmyk, setup_rgb};
 use crate::display::{ChannelLayout, Display, DisplayMut};
@@ -16,6 +17,7 @@ use crate::loader::LoadStage;
 use crate::prefetch::Prefetcher;
 pub use crate::units::{SampleUnits, Window};
 use crate::volume::VolumeBuilder;
+use fast_tiff_lib::budget::MemoryBudget;
 use fast_tiff_lib::TiffStack;
 use scivis_render::ChannelKind;
 use std::path::PathBuf;
@@ -169,8 +171,11 @@ pub struct Document {
 /// it with the document, stops the job under way. Each is `None` while it has
 /// not been needed, when its thread could not start, and always in a build
 /// without threads; the work is then done inline, the same path either way.
-#[derive(Default)]
 pub(crate) struct Services {
+    /// What the caches here are charged to: the budget of the viewer showing
+    /// the document, and until one does ([`Services::default`]) one of their
+    /// own with no total.
+    memory: MemoryBudget,
     /// Background read-ahead: decode-ahead for frames that need decoding,
     /// page-touch for frames read straight from the file. See
     /// [`crate::prefetch`].
@@ -187,16 +192,36 @@ pub(crate) struct Services {
     /// decompressed instead of decompressing it again.
     ///
     /// Only ever filled for frames too large to upload whole; an ordinary
-    /// image never puts anything in it. Keyed by display channel, and so
+    /// image never puts anything in it, and so takes nothing of the budget.
+    /// Keyed by display channel, and so
     /// emptied by the next build under another channel layout
     /// ([`BandCache::hold_layout`](crate::bandcache::BandCache::hold_layout)).
     /// See [`crate::bandcache`].
-    pub(crate) bands: crate::bandcache::BandCache,
+    pub(crate) bands: BandCache,
     /// The histograms of the frame on screen; see [`Document::histograms`].
     pub(crate) histograms: crate::histogram::FrameHistograms,
 }
 
+impl Default for Services {
+    fn default() -> Self {
+        Self::new(MemoryBudget::default())
+    }
+}
+
 impl Services {
+    /// Nothing running and nothing kept, with what will be charged to
+    /// `memory`.
+    pub(crate) fn new(memory: MemoryBudget) -> Self {
+        Self {
+            prefetch: None,
+            window_worker: None,
+            volume_builder: None,
+            bands: BandCache::new(&memory),
+            histograms: Default::default(),
+            memory,
+        }
+    }
+
     /// The read-ahead worker over `tiff`, started if it is not running.
     ///
     /// Whether it decodes a frame ahead or only touches its pages is not
@@ -218,12 +243,13 @@ impl Services {
         tiff: &Arc<TiffStack>,
     ) -> Option<&crate::window::WindowWorker> {
         if self.window_worker.is_none() {
-            self.window_worker = crate::window::WindowWorker::new(Arc::clone(tiff));
+            self.window_worker =
+                crate::window::WindowWorker::new(Arc::clone(tiff), BandCache::new(&self.memory));
             if self.window_worker.is_some() {
                 // The worker keeps its own bands, and from here on it is the
                 // one decoding windows. Holding a second full cache here would
                 // be memory for a thread that has stopped asking.
-                self.bands.set_budget(crate::bandcache::IDLE_CACHE_BYTES);
+                self.bands.set_share(IDLE_CACHE_BYTES);
             }
         }
         self.window_worker.as_ref()
@@ -614,7 +640,7 @@ impl<'a> DocumentMut<'a> {
             return false;
         }
         if let Some(tiff) = saved.mapped {
-            self.doc.services = Services::default();
+            self.doc.services = Services::new(self.doc.services.memory.clone());
             self.doc.tiff = Arc::new(tiff);
         }
         self.doc.path = saved.path;
