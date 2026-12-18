@@ -106,14 +106,14 @@ current nightly and update the [Windows 7 build instructions](README.md#deprecat
 
 ## Test and lint
 
-After changing crate versions or dependencies, refresh all tracked lockfiles
-and commit the resulting changes with the manifests. The example plugin,
-benchmark and fuzz harness each resolve local dependencies independently.
-The sync command uses Cargo's offline cache. For new dependencies missing
-from the cache, run `cargo fetch` in the affected project's directory first.
+Full, quick and named local builds automatically refresh the tracked
+lockfiles before running checks. Review and commit any changes with the
+manifests. The example plugin, benchmark and fuzz harness each resolve
+local dependencies independently. GitHub CI checks the committed files.
+Naming the `lockfiles` step explicitly also skips automatic updates locally.
 
 ```sh
-bash scripts/ci-local.sh --sync-lockfiles
+bash scripts/ci-local.sh --sync-lockfiles  # refresh only, using Cargo's offline cache
 bash scripts/ci-local.sh lockfiles  # read-only check used by CI
 ```
 

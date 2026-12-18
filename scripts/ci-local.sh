@@ -12,6 +12,9 @@
 #   scripts/ci-local.sh --sync-lockfiles  refresh them offline and stop
 #   scripts/ci-local.sh NAME...    only the steps named (see --list)
 #
+# Local builds sync tracked lockfiles first. Commit changed locks with the
+# manifests. Naming the lockfiles check explicitly keeps the run strict.
+#
 # Runs from Git Bash on Windows, and on Linux and macOS. Every step runs even
 # when an earlier one fails; each one's output goes to target/ci-local/<step>.log
 # and the end prints a table and exits non-zero if anything failed.
@@ -52,7 +55,7 @@ lockfiles() {
         echo "$lock"
         cargo tree "$@" --manifest-path "$manifest" --depth 0 >/dev/null || failed=1
     done <<< "$locks"
-    if [ "$failed" -ne 0 ] && [ "$1" = --locked ]; then
+    if [ "$failed" -ne 0 ] && [ "${1:-}" = --locked ]; then
         echo "For stale locks, run bash scripts/ci-local.sh --sync-lockfiles and commit the lockfile changes with the manifests."
     fi
     return "$failed"
@@ -87,6 +90,30 @@ done
 for n in ${ONLY[@]+"${ONLY[@]}"}; do
     grep -qE "^step $n( |\$)" "$SELF" || { echo "no step named '$n' (see --list)" >&2; exit 2; }
 done
+
+# Keep inspection commands read-only. CI must test the committed locks.
+should_sync_lockfiles() {
+    [ -z "${CI:-}" ] && [ "$LIST" -eq 0 ] || return 1
+    [ ${#ONLY[@]} -eq 0 ] && return 0
+    local name build=0
+    for name in "${ONLY[@]}"; do
+        case "$name" in
+            lockfiles) return 1 ;;
+            ci-coverage|pinned-paths|doc-paths|fmt|wasm-target) ;;
+            *) build=1 ;;
+        esac
+    done
+    [ "$build" -eq 1 ]
+}
+
+if should_sync_lockfiles; then
+    echo "Synchronizing Cargo lockfiles..."
+    lockfiles || exit 1
+    if ! git diff --quiet -- '*Cargo.lock'; then
+        echo "Review and commit these lockfile changes with the manifests:"
+        git diff --stat -- '*Cargo.lock'
+    fi
+fi
 
 NAMES=()
 RESULTS=()
