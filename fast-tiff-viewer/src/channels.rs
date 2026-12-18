@@ -430,8 +430,12 @@ fn build_one(tiff: &TiffStack, c: usize, channels: usize) -> ChannelSettings {
             .map(|range| units.window_from_imagej(range))
             .or(data)
             .unwrap_or_else(|| units.full_range());
+        let bounds = slider_bounds(window, data, frame);
         ChannelSettings {
-            bounds: slider_bounds(window, data, frame),
+            bounds,
+            active_bounds: data
+                .filter(|r| r.lo.is_finite() && r.hi.is_finite() && r.hi > r.lo)
+                .unwrap_or(bounds),
             ..ChannelSettings::new(window, units)
         }
     }

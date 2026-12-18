@@ -530,7 +530,9 @@ impl ViewerApp {
                     );
                 }
 
-                contrast_controls(ui, &mut loaded, ContrastLayout::Inline, None);
+                loaded.set_active_range_only(self.active_range_only);
+                let track = self.active_range_only.then(|| fast_tiff_viewer::histogram::shared_track(&loaded));
+                contrast_controls(ui, &mut loaded, ContrastLayout::Inline, track);
             }
             drawn_info = info_row(ui, status);
             ui.add_space(4.0);

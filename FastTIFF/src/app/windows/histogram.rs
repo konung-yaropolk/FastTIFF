@@ -8,7 +8,7 @@ impl WindowId {
     pub(in crate::app) const HISTOGRAM: WindowId = WindowId("histogram");
 }
 
-/// The window, and its one preference.
+/// The window and its plot preference.
 #[derive(Default)]
 pub(super) struct HistogramWindow {
     /// Plot log(1 + count). A preference, so it outlives both the window being
@@ -27,7 +27,14 @@ impl AppWindow for HistogramWindow {
             window: host.core.resident_window(),
         };
         match host.core.document_mut() {
-            Some(mut loaded) => histogram_window(ctx, open, &mut loaded, resident, &mut self.log),
+            Some(mut loaded) => histogram_window(
+                ctx,
+                open,
+                &mut loaded,
+                resident,
+                &mut self.log,
+                host.active_range_only,
+            ),
             None => *open = false,
         }
     }
@@ -103,7 +110,9 @@ fn histogram_window(
     loaded: &mut DocumentMut<'_>,
     resident: Resident,
     log_scale: &mut bool,
+    active_range_only: &mut bool,
 ) {
+    loaded.set_active_range_only(*active_range_only);
     // Past the texture limit the frame is never decoded whole, and what is
     // binned is the overview kept for zooming out: say so, since its counts
     // are not the frame's.
@@ -146,7 +155,7 @@ fn histogram_window(
     let rows = loaded.display().settings().len().max(1) as f32 * 2.0 + 2.0;
     let spec = dialog::Dialog {
         id: WindowId::HISTOGRAM.0,
-        title: "Histogram",
+        title: "Contrast Settings",
         // An explicit size, rather than auto-sizing to content: the plot claims
         // whatever vertical space is left over, so the window needs a height of
         // its own for it to claim. Dragging the corner then grows the plot
@@ -192,7 +201,14 @@ fn histogram_window(
         let track = contrast_controls(ui, loaded, ContrastLayout::Stacked, Some(axis));
 
         ui.separator();
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
+            if ui.checkbox(active_range_only, "Show active range only")
+                .on_hover_text("Use the minimum and maximum measured at opening for the histogram and both contrast controls. Clear to show the full range.")
+                .changed()
+            {
+                loaded.set_active_range_only(*active_range_only);
+                ctx.request_repaint();
+            }
             ui.checkbox(log_scale, "Log scale").on_hover_text(
                 "Plot log(1 + count). Microscopy frames are mostly background, \
                  and one enormous bin at the dark end flattens everything else \

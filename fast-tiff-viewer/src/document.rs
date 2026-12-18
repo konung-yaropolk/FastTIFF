@@ -46,6 +46,8 @@ pub struct ChannelSettings {
     /// The slider track spans the integer sample type or the measured float
     /// range, widened to include the opening window.
     pub bounds: Window,
+    /// Sample range measured when the channel opened, independent of later edits.
+    pub active_bounds: Window,
     /// The window this channel started with — what the file asked for, or what
     /// was derived for it when no window was declared.
     ///
@@ -78,6 +80,7 @@ impl ChannelSettings {
             window,
             enabled: true,
             bounds: window,
+            active_bounds: window,
             initial: window,
             units,
         }
@@ -597,6 +600,11 @@ impl std::ops::Deref for DocumentMut<'_> {
 }
 
 impl<'a> DocumentMut<'a> {
+    /// Choose the measured channel range or the full slider bounds for binning.
+    pub fn set_active_range_only(&mut self, active: bool) {
+        self.doc.services.histograms.active_range_only = active;
+    }
+
     pub(crate) fn new(doc: &'a mut Document) -> Self {
         DocumentMut { doc }
     }

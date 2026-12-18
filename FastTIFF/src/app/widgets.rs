@@ -86,10 +86,8 @@ pub(super) fn range_slider(
     tint: Option<Color32>,
     enabled: bool,
 ) -> egui::Rect {
-    // Defensive: keep the handles inside the track and ordered, even if the
-    // values were pushed out of range elsewhere (e.g. by the shift-sync).
-    *min = (*min).clamp(lo, hi);
-    *max = (*max).clamp(lo, hi).max(*min);
+    // Only clamp the painted positions. Switching to the measured range
+    // must preserve a wider contrast window until the user edits it.
     let height = 18.0;
     let (rect, _) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
     let span = (hi - lo).max(f32::EPSILON);
@@ -143,7 +141,9 @@ pub(super) fn range_slider(
                 if let Some(p) = resp.interact_pointer_pos() {
                     let v = v_of(p.x);
                     let held = ui.data(|d| d.get_temp::<bool>(drag_id));
-                    if let Some(moving) = dragged_handle(*min, *max, v, held, is_max) {
+                    if let Some(moving) =
+                        dragged_handle((*min).clamp(lo, hi), (*max).clamp(lo, hi), v, held, is_max)
+                    {
                         ui.data_mut(|d| d.insert_temp(drag_id, moving));
                         // The handle being dragged goes exactly where the
                         // pointer is, and shoves the other along ahead of it
@@ -374,8 +374,7 @@ fn contrast_row(
 /// slider spans its own `ChannelSettings::bounds`, which gives the finest drag
 /// resolution per channel. Pass `Some` to put every channel on one common
 /// range instead: the histogram window does, so that a handle's position means
-/// the same thing as a position on the plot above it. Widening a track can only
-/// relax the clamp `range_slider` applies, so an override never alters a value.
+/// the same thing as a position on the plot above it.
 /// Like every window here, it is in the file's own sample units.
 ///
 /// Returns the horizontal span the sliders were drawn across, so a caller can
@@ -531,7 +530,7 @@ pub(super) fn contrast_controls(
 pub(super) fn histogram_button(ui: &mut egui::Ui) -> egui::Response {
     let resp = ui
         .add_sized(egui::vec2(24.0, 18.0), egui::Button::new(""))
-        .on_hover_text("Channel histogram and contrast");
+        .on_hover_text("Contrast Settings — channel histogram and contrast");
     let color = ui.style().interact(&resp).fg_stroke.color;
     let r = resp.rect.shrink2(egui::vec2(6.0, 5.0));
     // Three bars, uneven heights — a histogram at a glance rather than a

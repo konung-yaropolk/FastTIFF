@@ -713,6 +713,13 @@ fn sync_movie<R: ImageRenderer>(
 /// to go back to the worker.
 fn keep_read_ahead_histograms(loaded: &mut Document, ready: &mut PrefetchResult, bin_here: bool) {
     let mut histograms = std::mem::take(&mut ready.histograms);
+    // A range change can land while the worker is binning the next frame.
+    if let Some(first) = histograms.first() {
+        let track = histogram::shared_track(loaded);
+        if (first.lo, first.hi) != (track.lo, track.hi) {
+            histograms.clear();
+        }
+    }
     let channels = &ready.channels;
     if histograms.is_empty() && !bin_here {
         return;

@@ -2,7 +2,7 @@
 //! channel.
 //!
 //! Every channel is binned over **one shared track** — the union of all the
-//! channels' slider bounds (`ChannelSettings::bounds`) — rather than over the
+//! channels' measured or full slider bounds — rather than over the
 //! raw sample type or each channel's own range. Like the bounds, the track is
 //! in the file's own sample units, so a bin edge, a slider handle and a
 //! contrast window all mean the same value.
@@ -122,7 +122,7 @@ pub struct Histogram {
 pub(crate) struct HistogramKey {
     frame: usize,
     layout: u64,
-    bounds: Vec<Window>,
+    track: Window,
 }
 
 impl HistogramKey {
@@ -131,7 +131,7 @@ impl HistogramKey {
         HistogramKey {
             frame: stack.plane_key(stack.frame()),
             layout: stack.display.revision().layout,
-            bounds: stack.display.settings().iter().map(|s| s.bounds).collect(),
+            track: shared_track(stack),
         }
     }
 
@@ -141,10 +141,7 @@ impl HistogramKey {
     pub(crate) fn describes(&self, stack: &Document) -> bool {
         self.frame == stack.plane_key(stack.frame())
             && self.layout == stack.display.revision().layout
-            && self
-                .bounds
-                .iter()
-                .eq(stack.display.settings().iter().map(|s| &s.bounds))
+            && self.track == shared_track(stack)
     }
 }
 
@@ -199,6 +196,7 @@ impl Binning {
 /// and [`source`](Self::source) what it was binned from.
 #[derive(Debug, Default)]
 pub struct FrameHistograms {
+    pub(crate) active_range_only: bool,
     held: Option<Held>,
     /// Moved by every change, so a sync that changed them can ask for the
     /// frame that draws them.
@@ -228,7 +226,12 @@ impl FrameHistograms {
     /// channel numbers would name other channels.
     pub fn shown(&self, stack: &Document) -> &[Histogram] {
         match &self.held {
-            Some(held) if held.key.layout == stack.display.revision().layout => &held.hists,
+            Some(held)
+                if held.key.layout == stack.display.revision().layout
+                    && held.key.track == shared_track(stack) =>
+            {
+                &held.hists
+            }
             _ => &[],
         }
     }
@@ -509,7 +512,7 @@ pub fn frame_histograms(stack: &Document) -> Vec<Histogram> {
 }
 
 /// The axis every channel is binned onto, in file units: the union of their
-/// slider tracks, so no channel's data falls off either end.
+/// measured ranges in active mode, or their full slider tracks otherwise.
 ///
 /// Public because a frontend drawing the plot needs the same number to label an
 /// axis or place a marker, and recomputing it there would be one more place for
@@ -518,7 +521,13 @@ pub fn shared_track(stack: &Document) -> Window {
     let settings = stack.display.settings();
     let track = settings
         .iter()
-        .map(|s| s.bounds)
+        .map(|s| {
+            if stack.histograms().active_range_only {
+                s.active_bounds
+            } else {
+                s.bounds
+            }
+        })
         .reduce(Window::union)
         .unwrap_or(Window::new(f32::INFINITY, f32::NEG_INFINITY));
     // No channels, or bounds that are somehow not finite: a degenerate track
