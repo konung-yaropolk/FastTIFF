@@ -106,6 +106,17 @@ current nightly and update the [Windows 7 build instructions](README.md#deprecat
 
 ## Test and lint
 
+After changing crate versions or dependencies, refresh all tracked lockfiles
+and commit the resulting changes with the manifests. The example plugin,
+benchmark and fuzz harness each resolve local dependencies independently.
+The sync command uses Cargo's offline cache. For new dependencies missing
+from the cache, run `cargo fetch` in the affected project's directory first.
+
+```sh
+bash scripts/ci-local.sh --sync-lockfiles
+bash scripts/ci-local.sh lockfiles  # read-only check used by CI
+```
+
 Everything CI checks, in one go, before a merge (bash; Git Bash on Windows):
 ```sh
 scripts/ci-local.sh           # every CI job, plus clippy

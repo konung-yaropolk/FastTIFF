@@ -50,6 +50,9 @@ jobs:
       - name: Every check the script defines is run by a workflow
         run: bash scripts/ci-local.sh ci-coverage
 
+      - name: Check all Cargo lockfiles before building
+        run: bash scripts/ci-local.sh lockfiles
+
       # A path dependency that also carries `version` is a version requirement
       # against the crate next door, so bumping that crate breaks this one --
       # and the resolver reports it as a missing candidate, which reads like a
