@@ -311,6 +311,8 @@ pub struct Viewer {
     /// across files). Only consulted for such frames; see
     /// [`crate::roi::LargeImageMode`].
     pub large_image_mode: crate::roi::LargeImageMode,
+    /// Ceiling for 2D images and 3D volumes in this viewer, retained across files.
+    pub vram_share: crate::roi::VramShare,
     /// Latched once playback falls behind in `Auto` mode. Reset per document.
     /// See [`decodes_in_parallel`](Self::decodes_in_parallel).
     pub(crate) decode_parallel: bool,
@@ -666,15 +668,26 @@ impl Viewer {
         self.residency.gpu_stride
     }
 
-    /// Whether the frame on screen is past the device's per-axis texture
-    /// limit, and so can only be shown through a window at all, as of the
-    /// last [`sync`](Self::sync) (it depends on the device).
+    /// Whether the full frame exceeds the device's per-axis limit or the
+    /// texture memory budget across all channels, as of the last [`sync`](Self::sync).
     ///
     /// A frontend reads it to decide whether the large-image controls are
     /// worth showing — for every ordinary image they are not, and an option
     /// that does nothing is worse than no option.
     pub fn over_texture_limit(&self) -> bool {
         self.residency.over_texture_limit
+    }
+
+    /// Byte budget shared by all 2D channel textures as of the last sync.
+    /// `None` before the device is queried, zero if even a 1x1 allocation failed.
+    pub fn image_texture_budget(&self) -> Option<usize> {
+        self.residency.image_budget
+    }
+
+    /// Ceiling in bytes for the current volume, including all mip levels.
+    /// `None` before the first volume plan for the current layout.
+    pub fn volume_texture_budget(&self) -> Option<usize> {
+        self.residency.volume.planned.map(|p| p.budget)
     }
 
     /// The window of the frame the 2D textures hold, in the frame's own

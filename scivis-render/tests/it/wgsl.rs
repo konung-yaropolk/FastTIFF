@@ -83,6 +83,56 @@ fn composite_bindings_are_the_ones_the_backend_binds() {
     assert_eq!(found, want);
 }
 
+/// A float channel's texture (R32Float, which every 32- and 64-bit integer,
+/// half-float and float channel is drawn from) is only ever loaded, never
+/// sampled through a sampler: R32Float filters only under
+/// `FLOAT32_FILTERABLE`, which most browsers and many mobile GPUs lack, and
+/// the backend binds it non-filterable on every device. The anti-aliased
+/// downscale blends the texels it loads itself, so it needs no filtering.
+#[test]
+fn float_channel_textures_are_loaded_never_filtered() {
+    let module = validate("composite", &shaders::composite_wgsl());
+    let float_2d = |ty: naga::Handle<naga::Type>| {
+        matches!(
+            module.types[ty].inner,
+            naga::TypeInner::Image {
+                dim: naga::ImageDimension::D2,
+                arrayed: false,
+                class: naga::ImageClass::Sampled {
+                    kind: naga::ScalarKind::Float,
+                    ..
+                },
+            }
+        )
+    };
+    let functions = (module.functions.iter().map(|(_, f)| f))
+        .chain(module.entry_points.iter().map(|e| &e.function));
+    let mut loads = 0;
+    for f in functions {
+        for (_, e) in f.expressions.iter() {
+            let (naga::Expression::ImageSample { image, .. }
+            | naga::Expression::ImageLoad { image, .. }) = e
+            else {
+                continue;
+            };
+            let ty = match f.expressions[*image] {
+                naga::Expression::GlobalVariable(g) => module.global_variables[g].ty,
+                naga::Expression::FunctionArgument(i) => f.arguments[i as usize].ty,
+                _ => continue,
+            };
+            if float_2d(ty) {
+                assert!(
+                    matches!(e, naga::Expression::ImageLoad { .. }),
+                    "composite: `{}` samples a float channel's texture",
+                    f.name.as_deref().unwrap_or("?")
+                );
+                loads += 1;
+            }
+        }
+    }
+    assert!(loads > 0, "composite: no float channel's texture is read");
+}
+
 /// Every uniform array the shaders index by channel is `MAX_CHANNELS` long.
 /// (Their layout against the Rust structs that fill them is checked in
 /// `wgpu_backend_tests.rs`, where those structs are.)
@@ -121,6 +171,9 @@ fn channel_arrays_are_max_channels_long() {
 fn per_channel_code_covers_every_channel() {
     let what = "composite.wgsl";
     let composite = include_str!("../../src/shaders/composite.wgsl");
+    // Channel zero also supplies the common dimensions, once per pixel.
+    let (setup, composite) = composite.split_once("let f = image_filter(").unwrap();
+    assert!(setup.contains("max(textureDimensions(ch0_tex), textureDimensions(ch0_ftex))"));
     assert_every_channel(what, composite, "ch", "_tex");
     assert_every_channel(what, composite, "ch", "_ftex");
     assert_every_channel(what, composite, "params.channels[", "]");

@@ -524,7 +524,7 @@ impl Platform for Desktop {
     }
 
     fn memory_budget() -> u64 {
-        Target::Desktop.memory_budget(crate::process::available_memory)
+        Target::Desktop.memory_budget(fast_tiff_viewer::available_memory)
     }
 }
 

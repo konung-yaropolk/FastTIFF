@@ -481,11 +481,12 @@ fn the_volume_budget_counts_its_float_texels() {
         assert_eq!(plan.format, format);
         // Room for the volume at two bytes a voxel, with its mip chain, and
         // not at four.
-        let bytes = scivis_render::pack::bytes_per_voxel(1, TexelFormat::Float16) * (N * 2) as f64;
+        let bytes = scivis_render::pack::VolumeLayout::new((W, H, 2), 1, TexelFormat::Float16)
+            .total_bytes();
         let reduced = crate::sync::plan_reduction(
             &doc,
             caps(float32),
-            bytes.ceil() as usize,
+            bytes,
             &crate::VolumeSettings::default(),
             &crate::VolumeInputs::default(),
         );
@@ -889,22 +890,23 @@ fn a_frame_read_ahead_is_folded_off_the_interface_thread() {
 
 /// The windows of a frame past the texture limit that the window worker
 /// builds are folded there, while it holds them: the track reaches a bright
-/// pixel the coarse view of the whole frame skipped once the finer window
-/// holding it lands, and the interface thread, which only uploads it, folds
-/// none of it. A window is up to twice the view across, tens of millions of
-/// samples a channel on a large panel.
+/// pixel the coarse view of the whole frame averaged with its neighbours once
+/// the finer window holding it lands, and the interface thread, which only
+/// uploads it, folds none of it. A window is up to twice the view across,
+/// tens of millions of samples a channel on a large panel.
 #[cfg(feature = "threads")]
 #[test]
 fn a_window_the_worker_builds_is_folded_off_the_interface_thread() {
     use crate::channels::FOLDS;
     // Frame 1 is frame 0 but for one pixel at an odd row and column, which a
-    // view of the whole frame at a stride of two passes over, and which the
-    // opening scan, which reads frame 0, does not see.
+    // view of the whole frame at a stride of two shows only as the mean of
+    // its 2 x 2 cell, and which the opening scan, which reads frame 0, does
+    // not see.
     let first: Vec<f64> = (0..N).map(|i| span_value(0, i) as f64).collect();
     let bright_at = 5 * W as usize + 13;
     let mut bright = first.clone();
     bright[bright_at] = 50_000.0;
-    let mut viewer = viewer_of(SampleType::F32, &[first, bright]);
+    let mut viewer = viewer_of(SampleType::F32, &[first, bright.clone()]);
     let mut gpu = Recorder {
         max_2d: W / 2,
         ..Recorder::default()
@@ -927,10 +929,15 @@ fn a_window_the_worker_builds_is_folded_off_the_interface_thread() {
     settle(&mut viewer, &mut gpu, &inputs, &coarse);
     assert!(viewer.over_texture_limit());
     let s = viewer.document().expect("open").display.settings()[0];
+    // What the coarse view holds of the cell, as `roi::Sample` averages it.
+    let cell = [4, 5].map(|y| [12, 13].map(|x| bright[y * W as usize + x] as f32));
+    let [[a, b], [c, d]] = cell;
+    let mean = (a * 0.25 + b * 0.25) + (c * 0.25 + d * 0.25);
+    assert!(1000.0 < mean && mean < 50_000.0, "{mean}");
     assert_eq!(
         s.bounds,
-        Window::new(0.0, 1000.0),
-        "the coarse view skips it"
+        Window::new(0.0, mean),
+        "the coarse view holds its cell's mean"
     );
 
     let folds = FOLDS.with(std::cell::Cell::get);

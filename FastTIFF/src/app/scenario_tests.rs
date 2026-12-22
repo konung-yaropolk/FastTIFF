@@ -9,6 +9,7 @@ use super::platform::Target;
 use super::screen::Egui as _;
 use super::windows::WindowId;
 use egui::{pos2, vec2, Key, Modifiers, PointerButton, Pos2};
+use fast_tiff_viewer::roi::VramShare;
 use fast_tiff_viewer::{PhysicalPx, ViewMode};
 use std::time::Duration;
 
@@ -57,6 +58,54 @@ fn open_panel(h: &mut Headless) {
     h.hover(on_picture(h));
     h.settle();
     assert!(h.app.panel.expanded);
+}
+
+#[test]
+fn the_vram_limit_is_shared_across_3d_and_2d() {
+    let mut h = Headless::new(Target::Desktop)
+        .sized(vec2(960.0, 700.0), 1.0)
+        .maximized(true);
+    h.open_bytes(stack(64, 48, 3), "volume.tif");
+    open_panel(&mut h);
+    h.click_text("3D");
+    // A headless canvas has no GPU to finish loading the volume, so
+    // it keeps requesting repaints while we interact with the panel.
+    h.frames(5);
+    assert_eq!(h.app.core.view_mode, ViewMode::Volume);
+    assert!(h.drew("VRAM limit:"));
+    h.click_text("95%");
+    h.frames(5);
+    assert!(h.shows("2D images and 3D volumes"));
+    h.click_text("50%");
+    h.frames(5);
+    assert_eq!(h.app.core.vram_share, VramShare::Percent50);
+    h.click_text("2D");
+    h.settle();
+    assert_eq!(h.app.core.view_mode, ViewMode::Movie);
+    assert!(h.drew("50%"));
+}
+
+#[test]
+fn the_vram_limit_is_available_even_for_a_small_image() {
+    let mut h = Headless::new(Target::Desktop)
+        .sized(vec2(800.0, 600.0), 1.0)
+        .maximized(true);
+    h.open_bytes(stack(64, 48, 1), "small.tif");
+    open_panel(&mut h);
+    assert!(h.drew("VRAM limit:"));
+    assert!(!h.drew("Large image:"));
+    assert_eq!(h.app.core.vram_share, VramShare::Percent95);
+    h.click_text("95%");
+    h.settle();
+    for label in ["95%", "75%", "50%", "25%"] {
+        assert!(h.drew(label), "{label} missing from {:?}", h.texts());
+    }
+    assert!(h.shows("other apps or FastTIFF windows"));
+    h.click_text("25%");
+    h.settle();
+    assert_eq!(h.app.core.vram_share, VramShare::Percent25);
+    assert!(h.drew("25%"));
+    assert!(!h.drew("95%"));
 }
 
 /// Choose `path` from the menus, a click at a time, each menu opening on

@@ -637,12 +637,17 @@ fn the_detail_cap_follows_the_screen_with_a_floor() {
     assert_eq!(detail_cap(PhysicalPx::new(800.0, 600.0)), 2048);
 }
 
-/// The budget's bounds are ordered on every target: a ceiling that wrapped
-/// (4 GB does not fit a 32-bit `usize`) made `clamp` panic in the browser.
 #[test]
-fn the_budget_bounds_are_ordered() {
-    const { assert!(MIN_VOLUME_BUDGET < DEFAULT_VOLUME_BUDGET) };
-    const { assert!(DEFAULT_VOLUME_BUDGET < MAX_VOLUME_BUDGET) };
+fn thin_volumes_count_every_mip_level_without_rounding_up_the_budget() {
+    let dims = (64, 64, 2);
+    let fmt = TexelFormat::Unorm8;
+    let exact = VolumeLayout::new(dims, 3, fmt).total_bytes();
+    let strides = |budget| choose_strides(dims, 3, fmt, budget, [1.0; 3], 2048, u32::MAX).strides;
+    assert_eq!(strides(exact), (1, 1, 1));
+    assert_ne!(strides(exact - 1), (1, 1, 1));
+    assert_eq!(ram_limit(Some(512 << 20)), 256 << 20);
+    #[cfg(target_pointer_width = "32")]
+    assert_eq!(ram_limit(Some(u64::MAX)), 1 << 30);
 }
 
 // ------------------------------------------------------- the packing, exactly

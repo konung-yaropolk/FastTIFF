@@ -18,7 +18,7 @@
 
 use std::cell::{Cell, RefCell};
 
-use fast_tiff_viewer::roi::LargeImageMode;
+use fast_tiff_viewer::roi::{LargeImageMode, VramShare};
 use fast_tiff_viewer::{DecodeMode, ViewMode};
 
 use super::windows::WindowId;
@@ -63,6 +63,7 @@ pub(super) enum UiCommand {
     SetFps(f64),
     SetDecodeMode(DecodeMode),
     SetLargeImageMode(LargeImageMode),
+    SetVramShare(VramShare),
     /// Open the pop-up window if it is closed, close it if it is open.
     ToggleWindow(WindowId),
     /// Ask the running job to stop.
@@ -244,7 +245,8 @@ impl UiCommand {
             UiCommand::SetFps(_) => (BottomBar, 0),
             UiCommand::SetDecodeMode(_) => (BottomBar, 1),
             UiCommand::SetLargeImageMode(_) => (BottomBar, 2),
-            UiCommand::ToggleWindow(_) => (BottomBar, 3),
+            UiCommand::SetVramShare(_) => (BottomBar, 3),
+            UiCommand::ToggleWindow(_) => (BottomBar, 4),
             UiCommand::StopJob => (Popups, 0),
             UiCommand::TogglePanel => (Popups, 1),
             UiCommand::TogglePlay => (Popups, 2),
@@ -363,6 +365,7 @@ impl super::ViewerApp {
             UiCommand::SetFps(fps) => self.core.playback.set_fps(fps),
             UiCommand::SetDecodeMode(mode) => self.core.decode_mode = mode,
             UiCommand::SetLargeImageMode(mode) => self.core.large_image_mode = mode,
+            UiCommand::SetVramShare(share) => self.core.vram_share = share,
             UiCommand::ToggleWindow(id) => self.windows.toggle(id),
             // The stop button only raises the flag the worker polls: it does
             // not take the job away. The worker still owns the registry and

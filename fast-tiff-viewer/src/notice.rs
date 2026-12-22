@@ -111,9 +111,11 @@ impl fmt::Display for Notice {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum VolumeNote {
     /// The volume did not fit in GPU memory and is being rebuilt at no more
-    /// than half the size: what is shown is a reduced copy. Until the axes
-    /// are reassigned or another document opened, which build another volume
-    /// — a volume uploaded since is the reduced one.
+    /// than half the size: what is shown is a reduced copy. Until the
+    /// smaller volume is planned, which says how small it came to
+    /// ([`Subsampled`](Self::Subsampled), [`ReductionCause::OutOfMemory`]),
+    /// or the axes are reassigned or another document opened, which build
+    /// another volume — a volume uploaded since is the reduced one.
     Reduced,
     /// Not even the smallest volume fits, for the reason given: nothing is
     /// shown. Until a volume is uploaded, or another is to be built.
@@ -146,6 +148,10 @@ impl fmt::Display for VolumeNote {
                 let ((w, h, d), (sx, sy, sz)) = (r.dims, r.strides);
                 let why = match r.cause {
                     ReductionCause::TextureLimit => "to fit the GPU's largest 3D texture",
+                    ReductionCause::HostMemory => "to fit the free RAM it is built in",
+                    ReductionCause::OutOfMemory => {
+                        "after the GPU ran out of memory for a larger one"
+                    }
                     _ => "to fit the GPU memory set aside for it",
                 };
                 write!(
@@ -289,17 +295,22 @@ impl Notices {
     }
 
     /// A volume generation was planned to `reduction`: said if it shows less
-    /// than the screen could ([`VolumeNote::Subsampled`]). Not over a note
-    /// that the last upload ran out of memory, which is what planned this
-    /// one smaller and says so already; and nothing in its place when there
-    /// is nothing to say, for the note of the last volume went when another
-    /// was to be built ([`volume_replaced`](Self::volume_replaced)).
+    /// than the screen could ([`VolumeNote::Subsampled`]), in place of what
+    /// was said of the last plan, or of the out-of-memory note that asked for
+    /// this one ([`VolumeNote::Reduced`]), which this says with the size it
+    /// came to. Nothing in its place when there is nothing to say: a note of
+    /// the last plan goes, one that an upload ran out of memory stays, and a
+    /// note that no volume could be shown is not this one's to clear.
     pub(crate) fn volume_planned(&mut self, reduction: VolumeReduction) {
-        if !reduction.cause.worth_a_notice() {
-            return;
-        }
-        if self.get(NoticeKind::Volume).is_none() {
+        let subsampled = match self.get(NoticeKind::Volume) {
+            None | Some(Notice::Volume(VolumeNote::Reduced)) => false,
+            Some(Notice::Volume(VolumeNote::Subsampled(_))) => true,
+            Some(_) => return,
+        };
+        if reduction.cause.worth_a_notice() {
             self.set(Notice::Volume(VolumeNote::Subsampled(reduction)));
+        } else if subsampled {
+            self.clear(NoticeKind::Volume);
         }
     }
 

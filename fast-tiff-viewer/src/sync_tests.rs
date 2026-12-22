@@ -17,13 +17,14 @@
 use super::*;
 use crate::notice::NoticeKind;
 use crate::recorder::{Call, Recorder};
-use crate::roi::Roi;
+use crate::roi::{Roi, VramShare};
 use crate::units::Window;
 use crate::{FrameInputs, Viewer};
 use fast_tiff_lib::{SampleType, StackMetaWrite, TiffWriter, WriterOptions};
 use scivis_render::pack::{PackedVolume, TexelFormat, VolumeLayout};
 use scivis_render::uniforms::{ChannelParams, CompositeParams};
 use scivis_render::{VolumeCaps, VolumeInterp, VolumeParams, VolumeUploadError};
+use std::task::Poll;
 use std::time::{Duration, Instant};
 
 const W: u32 = 32;
@@ -86,6 +87,231 @@ fn stack_of(ty: SampleType, channels: u32, slices: u32, frames: u32) -> Vec<u8> 
 /// A viewer with a two-channel, three-timepoint 16-bit stack open.
 fn opened() -> Viewer {
     opened_as(SampleType::U16, 2, 1, 3)
+}
+
+/// Exercise the allocation decision with a real display layout but no giant
+/// pixel buffers. Each channel fits the budget alone, even at full resolution.
+#[test]
+fn a_frame_within_the_axis_limit_can_exceed_the_texture_budget() {
+    let mut viewer = opened();
+    let loaded = viewer.document.as_mut().unwrap();
+    let frame = &mut std::sync::Arc::get_mut(&mut loaded.tiff).unwrap().frames[0];
+    (frame.width, frame.height) = (16_384, 12_288);
+    // The renderer allocates this channel's texture even while it is off.
+    assert!(loaded.display.set_enabled(1, false));
+    let current = Current {
+        revision: loaded.display.revision(),
+        masks: loaded.display.masks(),
+        histograms: HistogramDemand {
+            wanted: false,
+            inline: false,
+        },
+    };
+    let image = ImageInputs {
+        viewport: crate::PhysicalPx::new(1920.0, 1080.0),
+        ..Default::default()
+    };
+    for mode in [roi::LargeImageMode::Tiled, roi::LargeImageMode::Preload] {
+        let mut residency = Residency::default();
+        let view = plan_residency(loaded, &mut residency, 32_768, current, &image, mode).unwrap();
+        assert!(
+            residency.over_texture_limit,
+            "{mode:?} planned {:?}",
+            view.show
+        );
+        let (w, h) = view.show.texture_size();
+        assert!(w as usize * h as usize * 4 <= roi::DEFAULT_IMAGE_BUDGET);
+    }
+}
+
+#[test]
+fn image_budget_tracks_the_device_once_per_document() {
+    let mut viewer = opened();
+    viewer.vram_share = VramShare::Percent50;
+    let mut r = Recorder {
+        free: Some(1024),
+        ..Default::default()
+    };
+    let mut inputs = FrameInputs::default();
+    assert_eq!(viewer.image_texture_budget(), None);
+    viewer.sync(&mut r, &inputs);
+    assert_eq!(viewer.image_texture_budget(), Some(512));
+    assert_eq!(
+        viewer.resident_window().unwrap().texture_size(),
+        (W / 2, H / 2)
+    );
+    assert!(viewer.over_texture_limit());
+
+    r.free = Some(4096);
+    inputs.image.uv_scale = [0.5; 2];
+    viewer.sync(&mut r, &inputs);
+    assert_eq!(viewer.image_texture_budget(), Some(512));
+    assert_eq!(r.image_memory_asks.get(), 1);
+
+    viewer
+        .load_bytes(stack_of(SampleType::U16, 2, 1, 3), "next.tif".into())
+        .unwrap();
+    viewer.sync(&mut r, &inputs);
+    assert_eq!(r.image_memory_asks.get(), 2);
+    assert_eq!(viewer.image_texture_budget(), Some(2048));
+    assert!(!viewer.over_texture_limit());
+    assert_eq!(viewer.resident_window().unwrap().texture_size(), (W, H));
+}
+
+#[test]
+fn a_small_image_uses_only_its_own_pixels_at_every_vram_limit() {
+    let mut viewer = opened();
+    let mut r = Recorder {
+        free: Some(1 << 30),
+        ..Default::default()
+    };
+    for (i, share) in VramShare::ALL.into_iter().enumerate() {
+        viewer.vram_share = share;
+        viewer.sync(&mut r, &FrameInputs::default());
+        assert_eq!(
+            viewer.image_texture_budget(),
+            Some(share.image_budget(r.free))
+        );
+        assert_eq!(viewer.resident_window(), Some(Roi::full(W, H)));
+        assert_eq!(
+            r.allocated.as_ref().map(|(w, h, k)| (*w, *h, k.len())),
+            Some((W, H, 2))
+        );
+        assert_eq!(uploads(&r.take()).len(), if i == 0 { 2 } else { 0 });
+    }
+    assert_eq!(r.image_memory_asks.get(), 1);
+}
+
+#[test]
+fn changing_the_limit_replans_the_open_frame_in_both_directions() {
+    for mode in [roi::LargeImageMode::Tiled, roi::LargeImageMode::Preload] {
+        let mut viewer = opened();
+        viewer.large_image_mode = mode;
+        let mut r = Recorder {
+            free: Some(2400),
+            ..Default::default()
+        };
+        let inputs = FrameInputs::default();
+        viewer.sync(&mut r, &inputs);
+        assert_eq!(viewer.image_texture_budget(), Some(2280));
+        assert!(!viewer.over_texture_limit());
+        assert_eq!(viewer.resident_window(), Some(Roi::full(W, H)));
+
+        // The image itself now occupies most of the original headroom.
+        r.free = Some(352);
+        viewer.vram_share = VramShare::Percent25;
+        viewer.sync(&mut r, &inputs);
+        assert_eq!(viewer.image_texture_budget(), Some(600));
+        assert!(viewer.over_texture_limit());
+        assert_eq!(viewer.resident_window().unwrap().texture_bytes(4), 512);
+        viewer.vram_share = VramShare::Percent95;
+        viewer.sync(&mut r, &inputs);
+        assert_eq!(viewer.resident_window(), Some(Roi::full(W, H)));
+        assert!(!viewer.over_texture_limit());
+        assert_eq!(r.image_memory_asks.get(), 1);
+    }
+}
+
+#[test]
+fn a_lower_limit_cannot_reuse_an_oversized_preloaded_overview() {
+    let mut viewer = opened();
+    viewer.large_image_mode = roi::LargeImageMode::Preload;
+    let mut r = Recorder {
+        free: Some(1600),
+        ..Default::default()
+    };
+    let inputs = FrameInputs::default();
+    viewer.sync(&mut r, &inputs);
+    assert_eq!(viewer.residency.overview.as_ref().unwrap().bytes(), 512);
+    viewer.vram_share = VramShare::Percent25;
+    viewer.sync(&mut r, &inputs);
+    assert_eq!(viewer.image_texture_budget(), Some(400));
+    assert_eq!(viewer.resident_window().unwrap().texture_bytes(4), 128);
+    assert_eq!(viewer.residency.overview.as_ref().unwrap().bytes(), 128);
+}
+
+#[test]
+fn a_refused_texture_is_replanned_before_any_upload() {
+    for mode in [roi::LargeImageMode::Tiled, roi::LargeImageMode::Preload] {
+        let mut viewer = opened();
+        viewer.large_image_mode = mode;
+        let mut r = Recorder::default();
+        r.image_results
+            .extend([Poll::Pending, Poll::Ready(Err("out of memory".into()))]);
+        let inputs = FrameInputs::default();
+        assert!(viewer.sync(&mut r, &inputs).needs_repaint);
+        assert_eq!(
+            viewer.image_texture_budget(),
+            Some(roi::DEFAULT_IMAGE_BUDGET)
+        );
+        assert!(uploads(&r.take()).is_empty());
+        assert!(viewer.resident_window().is_none());
+        viewer.sync(&mut r, &inputs);
+        assert_eq!(viewer.image_texture_budget(), Some(1024));
+        assert_eq!(r.image_memory_asks.get(), 1);
+        assert_eq!(
+            viewer.resident_window().unwrap().texture_size(),
+            (W / 2, H / 2)
+        );
+        assert_eq!(uploads(&r.take()).len(), 2);
+        assert!(viewer
+            .notices()
+            .all(|n| !matches!(n, Notice::DecodeFailed(_))));
+    }
+}
+
+#[test]
+fn a_failed_zoom_replans_the_crop_and_drops_oversized_work() {
+    let mut viewer = opened();
+    let mut r = Recorder {
+        max_2d: W / 2,
+        ..Default::default()
+    };
+    let mut inputs = FrameInputs::default();
+    inputs.image.viewport = crate::PhysicalPx::new((W / 2) as f32, H as f32);
+    viewer.sync(&mut r, &inputs);
+    let coarse = viewer.resident_window().unwrap();
+    assert_eq!(coarse.texture_size(), (W / 2, H / 2));
+    r.take();
+
+    // The 16x16 crop uses 1024 bytes. Its refusal should limit the
+    // subsequent plan to 512 bytes, including any retained overview.
+    r.image_results
+        .push_back(Poll::Ready(Err("out of memory".into())));
+    inputs.image.uv_scale = [0.5, 1.0];
+    let calls = sync_until(&mut viewer, &mut r, &inputs, |v, _| {
+        v.image_texture_budget() == Some(512) && v.resident_window().is_some()
+    });
+    assert!(calls
+        .iter()
+        .all(|c| !matches!(c, Call::EnsureSize { width, height, .. } if width * height > 128)));
+    assert!(viewer.residency.pending_window.is_none());
+    assert_eq!(viewer.resident_window().unwrap().stride, 2);
+
+    inputs.image.uv_scale = [0.125, 0.125];
+    sync_until(&mut viewer, &mut r, &inputs, |v, _| v.gpu_stride() == 1);
+    assert_eq!(viewer.image_texture_budget(), Some(512));
+    assert_eq!(r.image_memory_asks.get(), 1);
+}
+
+#[test]
+fn even_the_smallest_failed_image_is_not_retried_forever() {
+    let mut viewer = opened();
+    let mut r = Recorder {
+        free: Some(0),
+        ..Default::default()
+    };
+    r.image_results
+        .push_back(Poll::Ready(Err("out of memory".into())));
+    let inputs = FrameInputs::default();
+    for _ in 0..2 {
+        assert!(!viewer.sync(&mut r, &inputs).needs_repaint);
+        assert_eq!(viewer.image_texture_budget(), Some(0));
+        assert!(r.allocated.is_none());
+        assert!(viewer
+            .notices()
+            .any(|n| matches!(n, Notice::DecodeFailed(_))));
+    }
 }
 
 /// A viewer with a stack of [`stack_of`] open.
@@ -224,11 +450,6 @@ fn uploaded_a_volume(_: &Viewer, calls: &[Call]) -> bool {
     !volume_uploads(calls).is_empty()
 }
 
-/// The budget planned for the volume generation on show.
-fn budget_planned(viewer: &Viewer) -> Option<usize> {
-    viewer.residency.volume.planned.map(|p| p.budget)
-}
-
 /// The first sync of a document gives back whatever volume the renderer
 /// held, sizes the textures to the frame, uploads every LUT and then the
 /// frame's planes, and last gives the shader the windows and the view.
@@ -359,6 +580,20 @@ fn another_frame_is_its_planes_alone() {
     let calls = r.take();
     assert_eq!(kinds(&calls), ["size", "upload", "upload", "params"]);
     assert_eq!(uploads(&calls), [(0, sample(4)), (1, sample(5))]);
+}
+
+#[cfg(feature = "threads")]
+#[test]
+fn playing_a_windowed_stack_does_not_prefetch_whole_frames() {
+    let mut viewer = opened();
+    viewer.playback.play();
+    let mut r = Recorder {
+        max_2d: W / 2,
+        ..Recorder::default()
+    };
+    viewer.sync(&mut r, &FrameInputs::default());
+    assert!(viewer.over_texture_limit());
+    assert!(viewer.document().unwrap().services.prefetch.is_none());
 }
 
 /// A channel switched off is not uploaded, and the shader is told it is
@@ -629,19 +864,15 @@ fn the_caches_of_a_document_share_the_viewers_budget() {
     assert_eq!(viewer.memory_budget().total(), TOTAL);
 }
 
-/// In the 3D view: no planes, the volume built to half the free memory the
-/// renderer reports (the default budget when it cannot say), uploaded once
+/// In the 3D view: no planes, the volume built within the selected ceiling
+/// (the default budget when the renderer cannot say), uploaded once
 /// as the device stores it, and the ray-march set every frame, at the
 /// reduction the frontend asks for. The free memory is asked for once, for
 /// the build: it can cost the driver a system call or two, so not on each of
 /// the frames the build takes, nor after.
 #[test]
-fn the_volume_is_built_to_half_the_free_memory_and_set_every_frame() {
-    for (free, budget) in [
-        (Some(1u64 << 30), 512 * MB),
-        (None, crate::volume::DEFAULT_VOLUME_BUDGET),
-        (Some(10 << 20), crate::volume::MIN_VOLUME_BUDGET),
-    ] {
+fn the_volume_uses_the_selected_share_and_sets_the_shader_every_frame() {
+    for free in [Some(1u64 << 30), None, Some(10 << 20)] {
         let mut viewer = opened();
         viewer.view_mode = ViewMode::Volume;
         let mut r = Recorder {
@@ -651,7 +882,9 @@ fn the_volume_is_built_to_half_the_free_memory_and_set_every_frame() {
         let mut inputs = FrameInputs::default();
         inputs.volume.downscale = 2;
         let calls = sync_until(&mut viewer, &mut r, &inputs, uploaded_a_volume);
-        assert_eq!(budget_planned(&viewer), Some(budget));
+        let budget = viewer.volume_texture_budget().unwrap();
+        assert!(budget <= VramShare::Percent95.budget(free, crate::volume::DEFAULT_VOLUME_BUDGET));
+        assert!(budget >= volume_uploads(&calls)[0].0);
         assert!(uploads(&calls).is_empty(), "no 2D planes in 3D");
         assert_eq!(
             calls
@@ -684,15 +917,15 @@ fn the_volume_is_built_to_half_the_free_memory_and_set_every_frame() {
         assert!(!outcome.needs_repaint);
         assert_eq!(
             kinds(&calls),
-            ["size", "volume interp", "volume target", "volume params"]
+            ["volume interp", "volume target", "volume params"]
         );
         let [vw, vh] = inputs.volume.viewport.whole();
-        assert!(matches!(calls[1], Call::VolumeInterp(VolumeInterp::Linear)));
+        assert!(matches!(calls[0], Call::VolumeInterp(VolumeInterp::Linear)));
         assert!(matches!(
-            calls[2],
+            calls[1],
             Call::VolumeTarget { width, height, downscale: 2 } if (width, height) == (vw, vh)
         ));
-        let Call::VolumeParams(p) = &calls[3] else {
+        let Call::VolumeParams(p) = &calls[2] else {
             unreachable!()
         };
         assert_eq!(p.num_channels, 2);
@@ -708,6 +941,90 @@ fn the_volume_is_built_to_half_the_free_memory_and_set_every_frame() {
         for (got, want) in p.windows[..2].iter().zip([s.window.lo, s.window.hi]) {
             assert!((got - want / 65535.0).abs() < 1e-6, "{got} for {want}");
         }
+    }
+}
+
+#[test]
+fn a_small_volume_stays_uploaded_at_every_ceiling() {
+    let mut viewer = opened();
+    viewer.view_mode = ViewMode::Volume;
+    let mut r = Recorder {
+        free: Some(100_000),
+        ..Default::default()
+    };
+    let inputs = FrameInputs::default();
+    let calls = sync_until(&mut viewer, &mut r, &inputs, uploaded_a_volume);
+    let bytes = VolumeLayout::new((W, H, 3), 2, TexelFormat::Unorm16).total_bytes();
+    assert_eq!(volume_uploads(&calls), [(bytes, TexelFormat::Unorm16)]);
+    assert_eq!(viewer.volume_texture_budget(), Some(95_000));
+    let generation = viewer.residency.volume.generation;
+    for share in VramShare::ALL {
+        viewer.vram_share = share;
+        viewer.sync(&mut r, &inputs);
+        assert_eq!(viewer.volume_texture_budget(), Some(share as usize * 1000));
+        assert_eq!(generation, viewer.residency.volume.generation);
+        assert!(!r
+            .take()
+            .iter()
+            .any(|c| matches!(c, Call::UploadVolume { .. } | Call::ReleaseVolume)));
+    }
+    assert_eq!(r.memory_asks.get(), 1);
+}
+
+#[test]
+fn live_volume_changes_replace_only_the_resolution_that_no_longer_fits() {
+    let mut viewer = opened();
+    viewer.view_mode = ViewMode::Volume;
+    let inputs = FrameInputs::default();
+    let mut r = Recorder {
+        free: Some(8_000),
+        ..Default::default()
+    };
+    let full = VolumeLayout::new((W, H, 3), 2, TexelFormat::Unorm16).total_bytes();
+    assert!(full < 7600 && full > 2000);
+    let mut previous = None;
+    for share in [
+        VramShare::Percent95,
+        VramShare::Percent25,
+        VramShare::Percent95,
+    ] {
+        viewer.vram_share = share;
+        let calls = sync_until(&mut viewer, &mut r, &inputs, uploaded_a_volume);
+        let uploaded = volume_uploads(&calls);
+        assert_eq!(uploaded.len(), 1);
+        let bytes = uploaded[0].0;
+        assert!(bytes <= viewer.volume_texture_budget().unwrap());
+        assert_eq!(bytes == full, share == VramShare::Percent95);
+        assert_ne!(previous, Some(bytes));
+        previous = Some(bytes);
+        // Driver pressure from our own volume must not change the baseline.
+        r.free = Some(0);
+    }
+    assert_eq!(r.memory_asks.get(), 1);
+    viewer.view_mode = ViewMode::Movie;
+    viewer.vram_share = VramShare::Percent25;
+    viewer.sync(&mut r, &inputs);
+    assert!(!viewer.volume_built());
+    assert!(r.take().iter().any(|c| matches!(c, Call::ReleaseVolume)));
+}
+
+#[test]
+fn a_volume_with_no_budget_never_uploads_over_the_limit() {
+    let mut viewer = opened();
+    viewer.view_mode = ViewMode::Volume;
+    let mut r = Recorder {
+        free: Some(0),
+        ..Default::default()
+    };
+    for _ in 0..2 {
+        assert!(!viewer.sync(&mut r, &FrameInputs::default()).needs_repaint);
+        assert_eq!(viewer.volume_texture_budget(), Some(0));
+        assert!(volume_uploads(&r.take()).is_empty());
+        assert!(!viewer.volume_building());
+        assert!(matches!(
+            viewer.notices.get(NoticeKind::Volume),
+            Some(Notice::Volume(VolumeNote::NoRoom(_)))
+        ));
     }
 }
 
@@ -752,10 +1069,7 @@ fn a_volume_refused_late_is_rebuilt_at_half_its_size() {
     sync_until(&mut viewer, &mut r, &inputs, uploaded_a_volume);
     let identity = viewer.volume_identity();
     let generation = viewer.residency.volume.generation;
-    assert_eq!(
-        budget_planned(&viewer),
-        Some(crate::volume::MAX_VOLUME_BUDGET.min(2 << 30))
-    );
+    assert!(viewer.volume_texture_budget().unwrap() <= VramShare::Percent95.image_budget(r.free));
 
     r.late = Some((VolumeUploadError::OutOfMemory("no room".into()), 512 * MB));
     let outcome = viewer.sync(&mut r, &inputs);
@@ -774,7 +1088,7 @@ fn a_volume_refused_late_is_rebuilt_at_half_its_size() {
     );
 
     let calls = sync_until(&mut viewer, &mut r, &inputs, uploaded_a_volume);
-    assert_eq!(budget_planned(&viewer), Some(256 * MB));
+    assert!(viewer.volume_texture_budget().unwrap() <= 256 * MB);
     assert_eq!(r.memory_asks.get(), 2, "asked again for the rebuild, once");
     assert_eq!(volume_uploads(&calls).len(), 1);
     assert!(viewer.volume_built());
@@ -963,26 +1277,33 @@ fn with_no_document_nothing_is_sent() {
     assert!(!outcome.needs_repaint);
 }
 
-/// The budget, worked out from the free memory the renderer reports and
-/// nothing else of it: half of it, within the smallest and largest budgets
-/// there are, the default when the renderer cannot say, and never more than
-/// the cap an upload out of memory left.
 #[test]
-fn the_budget_is_half_the_free_memory_within_bounds_and_the_cap() {
-    use crate::volume::{DEFAULT_VOLUME_BUDGET, MAX_VOLUME_BUDGET, MIN_VOLUME_BUDGET};
-    let gb = 1u64 << 30;
-    assert_eq!(volume_budget(None, None), DEFAULT_VOLUME_BUDGET);
-    assert_eq!(volume_budget(Some(gb), None), 512 * MB);
-    assert_eq!(volume_budget(Some(3 * gb / 2), None), 768 * MB);
-    assert_eq!(volume_budget(Some(10 << 20), None), MIN_VOLUME_BUDGET);
-    assert_eq!(volume_budget(Some(0), None), MIN_VOLUME_BUDGET);
-    assert_eq!(volume_budget(Some(64 * gb), None), MAX_VOLUME_BUDGET);
-    assert_eq!(volume_budget(Some(gb), Some(100 * MB)), 100 * MB);
-    assert_eq!(volume_budget(None, Some(100 * MB)), 100 * MB);
-    // A cap is a ceiling, not a floor, and below the smallest budget too:
-    // the retry says it is giving up before it gets there.
-    assert_eq!(volume_budget(Some(gb), Some(gb as usize)), 512 * MB);
-    assert_eq!(volume_budget(None, Some(MB)), MB);
+fn volume_budget_respects_the_share_host_ram_and_recovery_cap() {
+    use VramShare::*;
+    assert_eq!(volume_budget(Percent95, None, None, None), 768 * MB);
+    assert_eq!(
+        volume_budget(Percent25, None, None, None),
+        (768u64 * MB as u64 * 25 / 95) as usize
+    );
+    for share in VramShare::ALL {
+        let free = Some(1000 << 20);
+        assert_eq!(
+            volume_budget(share, free, None, None),
+            share as usize * 10 * MB
+        );
+        assert_eq!(volume_budget(share, free, Some(400 << 20), None), 200 * MB);
+        assert_eq!(
+            volume_budget(share, free, Some(400 << 20), Some(100 * MB)),
+            100 * MB
+        );
+        assert_eq!(volume_budget(share, Some(0), None, None), 0);
+        assert_eq!(volume_budget(share, free, Some(0), None), 0);
+    }
+    #[cfg(target_pointer_width = "64")]
+    assert_eq!(
+        volume_budget(Percent75, Some(16 << 30), Some(32 << 30), None),
+        12 << 30
+    );
 }
 
 /// The plan takes from the renderer only how it stores a volume and its 3D
@@ -1264,9 +1585,12 @@ fn volume_notes(viewer: &Viewer) -> Vec<VolumeNote> {
 fn a_volume_over_budget_is_said_to_be_subsampled_before_it_lands() {
     let mut viewer = opened();
     viewer.view_mode = ViewMode::Volume;
-    // Two channels of 32 x 16 x 3 at 16 bits: some 7 KB with the mips.
-    viewer.residency.volume.budget_cap = Some(4096);
-    let mut r = Recorder::default();
+    // Two channels of 32 x 16 x 3 at 16 bits: some 7 KB with the mips,
+    // against the VRAM limit's 95% of 4 KB.
+    let mut r = Recorder {
+        free: Some(4096),
+        ..Recorder::default()
+    };
     let inputs = FrameInputs::default();
     assert_eq!(viewer.volume_reduction(), None, "not planned before 3D");
     viewer.sync(&mut r, &inputs);
@@ -1284,6 +1608,108 @@ fn a_volume_over_budget_is_said_to_be_subsampled_before_it_lands() {
     // Said of the 3D view alone.
     viewer.view_mode = ViewMode::Movie;
     assert!(volume_notes(&viewer).is_empty());
+}
+
+/// The VRAM limit is a budget like any other: lowered below what a volume on
+/// show needs, the volume is planned again and said to be subsampled, as a
+/// first plan over budget is, before the smaller one lands; raised again, it
+/// is planned at full size, and the note goes. Planned again in the sync's
+/// own pass over the limit, which used to rebuild the volume and say
+/// nothing: the line told of a full-size volume while a reduced one was up.
+#[test]
+fn a_lower_vram_limit_is_said_to_subsample_the_volume_and_a_higher_one_not() {
+    let mut viewer = opened();
+    viewer.view_mode = ViewMode::Volume;
+    // Some 7 KB with the mips (see above): within 95% of 8 KB, not 50%.
+    let mut r = Recorder {
+        free: Some(8192),
+        ..Recorder::default()
+    };
+    let inputs = FrameInputs::default();
+    let calls = sync_until(&mut viewer, &mut r, &inputs, uploaded_a_volume);
+    assert_eq!(the_volume(&calls).0, (W, H, 3));
+    assert!(volume_notes(&viewer).is_empty());
+
+    viewer.vram_share = VramShare::Percent50;
+    viewer.sync(&mut r, &inputs);
+    let reduction = viewer.volume_reduction().expect("planned again");
+    assert_eq!(reduction.cause, crate::ReductionCause::Budget);
+    assert_eq!(volume_notes(&viewer), [VolumeNote::Subsampled(reduction)]);
+    let calls = sync_until(&mut viewer, &mut r, &inputs, uploaded_a_volume);
+    assert_eq!(the_volume(&calls).0, reduction.dims);
+    assert_ne!(reduction.dims, (W, H, 3));
+    assert_eq!(volume_notes(&viewer), [VolumeNote::Subsampled(reduction)]);
+
+    viewer.vram_share = VramShare::Percent95;
+    viewer.sync(&mut r, &inputs);
+    assert!(
+        volume_notes(&viewer).is_empty(),
+        "{:?}",
+        volume_notes(&viewer)
+    );
+    let calls = sync_until(&mut viewer, &mut r, &inputs, uploaded_a_volume);
+    assert_eq!(the_volume(&calls).0, (W, H, 3));
+    assert_eq!(
+        viewer.volume_reduction().map(|r| r.cause),
+        Some(crate::ReductionCause::None)
+    );
+}
+
+/// A volume planned again after an upload ran out of GPU memory says what it
+/// came to, in place of the note that it did not fit: the size it was cut
+/// to, which is the size of the volume then built and uploaded, and why.
+/// The note that it did not fit used to stay, saying nothing of the size.
+#[test]
+fn a_volume_planned_again_after_running_out_of_memory_says_its_size() {
+    let mut viewer = opened();
+    viewer.view_mode = ViewMode::Volume;
+    let mut r = Recorder {
+        free: Some(1 << 30),
+        ..Recorder::default()
+    };
+    let inputs = FrameInputs::default();
+    sync_until(&mut viewer, &mut r, &inputs, uploaded_a_volume);
+    assert!(volume_notes(&viewer).is_empty());
+    // What an upload that ran out of memory leaves (see `out_of_memory`), at
+    // a cap this small stack is cut by: the real floor is 32 MiB.
+    viewer.residency.volume.budget_cap = Some(4096);
+    viewer.notices.set(Notice::Volume(VolumeNote::Reduced));
+    viewer.residency.volume.rebuild();
+
+    let calls = sync_until(&mut viewer, &mut r, &inputs, uploaded_a_volume);
+    let reduction = viewer.volume_reduction().expect("planned again");
+    assert_eq!(reduction.cause, crate::ReductionCause::OutOfMemory);
+    assert_eq!(the_volume(&calls).0, reduction.dims);
+    assert_ne!(reduction.dims, (W, H, 3));
+    assert_eq!(viewer.volume_texture_budget(), Some(4096));
+    assert_eq!(volume_notes(&viewer), [VolumeNote::Subsampled(reduction)]);
+}
+
+/// Which of the budget's limits a reduction is put down to: the tightest of
+/// the cap an upload that ran out of memory left, the RAM the volume is built
+/// in (half of what is free), and the VRAM limit's share of the GPU. A
+/// volume the RAM limited was said to fit the GPU memory set aside for it.
+#[test]
+fn a_reduction_is_put_down_to_the_tightest_of_the_budgets_limits() {
+    const MIB: u64 = 1 << 20;
+    let share = VramShare::Percent95;
+    let free = Some(1024 * MIB);
+    let cause = |ram: Option<u64>, cap: Option<u64>| {
+        budget_cause(share, free, ram, cap.map(|c| c as usize))
+    };
+    use crate::ReductionCause::{Budget, HostMemory, OutOfMemory};
+    assert_eq!(cause(Some(64 * 1024 * MIB), None), Budget);
+    assert_eq!(cause(None, None), Budget, "the system does not say");
+    assert_eq!(cause(Some(1024 * MIB), None), HostMemory, "512 MiB of RAM");
+    assert_eq!(cause(Some(1024 * MIB), Some(256 * MIB)), OutOfMemory);
+    assert_eq!(cause(Some(1024 * MIB), Some(768 * MIB)), HostMemory);
+    assert_eq!(cause(None, Some(512 * MIB)), OutOfMemory);
+    assert_eq!(cause(None, Some(2048 * MIB)), Budget);
+    // At 25% the VRAM limit is the tighter of the two again.
+    assert_eq!(
+        budget_cause(VramShare::Percent25, free, Some(1024 * MIB), None),
+        Budget
+    );
 }
 
 /// Reduced to what the screen can show, a volume is as it is meant to be,

@@ -65,16 +65,19 @@ pub(crate) const DEFAULT_VOLUME_BUDGET: usize = 768 << 20;
 /// below this there is no volume worth showing.
 pub(crate) const MIN_VOLUME_BUDGET: usize = 32 << 20;
 
-/// The most a budget may be, whatever the GPU has: the volume is built in RAM
-/// before it is uploaded, and a frontend with a large card should not find its
-/// host out of memory instead. 4 GB on a 64-bit host; 1 GB where addresses are
-/// 32 bits (a browser's wasm32), whose whole address space is 4 GB — and where
-/// `4 << 30` would not even fit in a `usize`.
-pub(crate) const MAX_VOLUME_BUDGET: usize = if usize::BITS >= 64 {
-    (4u64 << 30) as usize
-} else {
-    1 << 30
-};
+/// The packed volume is built in RAM before upload. Leave half the available
+/// RAM for parallel slice decoding, staging, and other programs. On 32-bit
+/// hosts the file and the volume must also share a small address space.
+pub(crate) fn ram_limit(available: Option<u64>) -> usize {
+    let address_limit = if usize::BITS == 32 {
+        1 << 30
+    } else {
+        isize::MAX as usize
+    };
+    available.map_or(address_limit, |free| {
+        (free / 2).min(address_limit as u64) as usize
+    })
+}
 
 /// A built volume, packed for upload, and what building it took.
 pub struct BuiltVolume {
@@ -157,15 +160,24 @@ pub enum ReductionCause {
     Screen,
     /// The GPU's 3D textures are smaller than the screen would have used.
     TextureLimit,
-    /// The memory the volume may take on the GPU ran out first.
+    /// The GPU memory the volume may take ran out first: the VRAM limit's
+    /// share ([`VramShare`](crate::roi::VramShare)) of what the driver
+    /// reports free, or of a fixed figure where it cannot say.
     Budget,
+    /// The RAM the volume is built in ran out first: it is packed in memory
+    /// before it is uploaded, in no more than half of what the system
+    /// reports free.
+    HostMemory,
+    /// The GPU ran out of memory for a larger volume, and this one was
+    /// planned again at no more than half the size that failed.
+    OutOfMemory,
 }
 
 impl ReductionCause {
     /// Whether the user is shown less than the screen could have shown, which
     /// is worth saying ([`VolumeNote::Subsampled`](crate::VolumeNote)).
     pub fn worth_a_notice(self) -> bool {
-        matches!(self, ReductionCause::TextureLimit | ReductionCause::Budget)
+        !matches!(self, ReductionCause::None | ReductionCause::Screen)
     }
 }
 
@@ -213,9 +225,11 @@ pub(crate) struct VolumePlan {
 /// larger output winning a tie, and never one already down to a single voxel.
 ///
 /// The cause is the tightest of the three: [`ReductionCause::Budget`] if a
-/// stride had to grow, else [`ReductionCause::TextureLimit`] if the texture
-/// limit asked more of some axis than the detail cap did, else
-/// [`ReductionCause::Screen`] if the detail cap reduced anything at all.
+/// stride had to grow (or not even one voxel fits), else
+/// [`ReductionCause::TextureLimit`] if the texture limit asked more of some
+/// axis than the detail cap did, else [`ReductionCause::Screen`] if the detail
+/// cap reduced anything at all. Which of the budget's limits it was is for
+/// the caller to say, which knows them.
 pub(crate) fn choose_strides(
     dims: (u32, u32, u32),
     channels: usize,
@@ -230,13 +244,33 @@ pub(crate) fn choose_strides(
     let (by_texture, by_screen) = (strides_for(max_dim), strides_for(detail_cap));
     let start: [u32; 3] = std::array::from_fn(|i| by_texture[i].max(by_screen[i]));
     let mut stride = start;
-    let per_voxel = pack::bytes_per_voxel(channels, format);
+    let voxel_bytes = VolumeLayout::new((1, 1, 1), channels, format).total_bytes();
+    let voxel_limit = (budget / voxel_bytes) as u128;
+    if voxel_limit == 0 {
+        // Not even one voxel fits: the sync says so rather than building
+        // (see [`fits_a_voxel`]).
+        return VolumeReduction {
+            dims: (1, 1, 1),
+            strides: (dims[0], dims[1], dims[2]),
+            cause: ReductionCause::Budget,
+        };
+    }
     let scale = scale.map(|s| if s.is_finite() && s > 0.0 { s } else { 1.0 });
     let out = |stride: [u32; 3]| [0, 1, 2].map(|i| dims[i].div_ceil(stride[i]));
     loop {
         let out = out(stride);
-        let bytes = out.iter().map(|&o| o as f64).product::<f64>() * per_voxel;
-        if bytes <= budget as f64 {
+        // A thin volume can reach one voxel on one axis before the other
+        // axes stop shrinking. Count each actual mip level. Use wide math
+        // because even a rejected candidate can exceed the address space.
+        let levels = pack::mip_levels((out[0], out[1], out[2]));
+        let voxels: u128 = (0..levels)
+            .map(|level| {
+                out.iter()
+                    .map(|&d| u128::from((d >> level).max(1)))
+                    .product::<u128>()
+            })
+            .sum();
+        if voxels <= voxel_limit {
             break;
         }
         let pick = (0..3).filter(|&i| out[i] > 1).min_by(|&a, &b| {
@@ -264,6 +298,13 @@ pub(crate) fn choose_strides(
         strides: (stride[0], stride[1], stride[2]),
         cause,
     }
+}
+
+/// Whether `budget` bytes hold the smallest volume there is of `channels`
+/// channels stored as `format`: one voxel, one mip level. Below it
+/// [`choose_strides`] has nothing to give, and nothing is built.
+pub(crate) fn fits_a_voxel(budget: usize, channels: usize, format: TexelFormat) -> bool {
+    budget >= VolumeLayout::new((1, 1, 1), channels, format).total_bytes()
 }
 
 /// Build the 3D volume for `plan`, packed for upload, with what the build

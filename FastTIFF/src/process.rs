@@ -4,6 +4,7 @@
 //! first opens in the current process and each of the rest is launched as its
 //! own independent viewer process, so they all appear side by side.
 
+use fast_tiff_viewer::available_memory;
 use std::path::Path;
 use std::process::Command;
 
@@ -164,44 +165,6 @@ pub fn fits_in_memory(size: usize) -> bool {
         // Nothing was willing to say. Small results still avoid the disk;
         // anything substantial takes the path that does not have to guess.
         None => size <= 512 << 20,
-    }
-}
-
-/// Physical memory that could be allocated right now, in bytes.
-///
-/// `None` where this platform is not asked rather than where the question
-/// failed — see [`fits_in_memory`], which treats not knowing as a reason to be
-/// careful rather than as an error. The caches' memory budget is a share of
-/// it too.
-pub(crate) fn available_memory() -> Option<u64> {
-    #[cfg(windows)]
-    {
-        use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
-        // SAFETY: `GlobalMemoryStatusEx` fills a `MEMORYSTATUSEX` whose
-        // `dwLength` says how big it is, which is the whole of the contract.
-        // The struct is plain data and lives on this stack for the call.
-        unsafe {
-            let mut status: MEMORYSTATUSEX = std::mem::zeroed();
-            status.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
-            if GlobalMemoryStatusEx(&mut status) != 0 {
-                return Some(status.ullAvailPhys);
-            }
-        }
-        None
-    }
-    // `MemAvailable` rather than `MemFree`: the kernel's own estimate of what a
-    // new process could get, which counts reclaimable cache. `MemFree` on a
-    // machine that has been up a while reads as almost nothing.
-    #[cfg(target_os = "linux")]
-    {
-        let meminfo = std::fs::read_to_string("/proc/meminfo").ok()?;
-        let line = meminfo.lines().find(|l| l.starts_with("MemAvailable:"))?;
-        let kib: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
-        Some(kib.saturating_mul(1024))
-    }
-    #[cfg(not(any(windows, target_os = "linux")))]
-    {
-        None
     }
 }
 

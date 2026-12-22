@@ -2,7 +2,8 @@
 //!
 //! A GPU caps a 2D texture at some per-axis size — 16384 and 32768 are the
 //! common ones. Mosaics run past it (Hubble publishes Andromeda at
-//! 40000 x 12788), and such a frame cannot become a texture at all.
+//! 40000 x 12788). Even within those limits the channel textures together
+//! can exhaust video memory. A 31000 x 21000 RGB8 frame alone takes 1.82 GiB.
 //!
 //! Subsampling the whole frame to fit is one answer, and the one this viewer
 //! used first, but it throws away the detail that is the entire reason to open
@@ -16,12 +17,9 @@
 //! it is a few thousand pixels at stride 1, which is the file's own resolution,
 //! however large the file happens to be.
 //!
-//! One resident window rather than a grid of tiles. A grid buys the ability to
-//! keep distant tiles around for a later pan; with the decoded frame already in
-//! memory, re-extracting a window costs a strided copy and no decode, so the
-//! grid would add bookkeeping and an eviction policy to buy back something that
-//! is already cheap. The margin below is what keeps ordinary panning from
-//! touching the GPU at all.
+//! The GPU holds one window. A margin around the visible area keeps small
+//! pans within that window. When a pan needs a new window, the decoder can
+//! reuse recently read bands of rows.
 //!
 //! Everything here is computed in **texels**, not pixels. The rect has to be
 //! aligned to the sampling grid, has to cover the visible region, and has to
@@ -32,14 +30,53 @@
 
 use crate::screen::PhysicalPx;
 
-/// Bytes of texture the resident window may occupy, summed across channels.
-///
-/// A budget rather than an axis count because what matters is VRAM, and a
-/// channel's cost depends on its format: three 8-bit channels and three float
-/// ones differ fourfold for the same picture. Sized to be generous on any GPU
-/// that can open a file this large in the first place while leaving room for
-/// the rest of the app.
-pub(crate) const MAX_ROI_BYTES: usize = 512 << 20;
+/// Used only when the driver cannot report a dedicated memory budget.
+pub(crate) const DEFAULT_IMAGE_BUDGET: usize = 512 << 20;
+
+/// Maximum share of available VRAM for image or volume textures.
+/// The renderer allocates only what the current image or volume needs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum VramShare {
+    #[default]
+    Percent95 = 95,
+    Percent75 = 75,
+    Percent50 = 50,
+    Percent25 = 25,
+}
+
+impl VramShare {
+    pub const ALL: [Self; 4] = [
+        Self::Percent95,
+        Self::Percent75,
+        Self::Percent50,
+        Self::Percent25,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Percent95 => "95%",
+            Self::Percent75 => "75%",
+            Self::Percent50 => "50%",
+            Self::Percent25 => "25%",
+        }
+    }
+
+    pub(crate) fn image_budget(self, available: Option<u64>) -> usize {
+        self.budget(available, DEFAULT_IMAGE_BUDGET)
+    }
+
+    /// Preserve each view's fallback at 95% on machines without a driver
+    /// estimate. Lower settings reduce it proportionally. Zero is real
+    /// memory pressure.
+    pub(crate) fn budget(self, available: Option<u64>, fallback: usize) -> usize {
+        let (bytes, divisor) = match available {
+            Some(bytes) => (u128::from(bytes), 100),
+            None => (fallback as u128, Self::default() as u128),
+        };
+        (bytes * self as u128 / divisor).min(isize::MAX as u128) as usize
+    }
+}
 
 /// How an over-large frame is kept on screen.
 ///
@@ -56,12 +93,11 @@ pub enum LargeImageMode {
     /// rebuilt at every intermediate resolution. Two things follow. Panning and
     /// zooming out never decode at all — the retained level already spans the
     /// frame, so it serves any view. And the coarse level is the *finest* one
-    /// that fits, usually half scale, where point-sampling a regular structure
-    /// aliases far less than the eighth or sixteenth scale a continuous scheme
-    /// picks for the same view.
+    /// that fits. At half scale each texel averages a full 2x2 cell, leaving
+    /// the GPU to filter that overview at smaller display sizes.
     ///
-    /// Paid for in RAM: that level is held for as long as the file is open, up
-    /// to a bound of its own (512 MiB natively, 96 MiB in a browser).
+    /// The viewer also retains that level in RAM up to the image budget,
+    /// with an additional 96 MiB limit in a browser.
     Preload,
     /// Resolution follows the zoom continuously: every view gets a window at
     /// whatever sampling the display can actually resolve, and no more.
@@ -83,10 +119,6 @@ pub enum LargeImageMode {
 }
 
 /// What the device can hold, and how the user wants it spent.
-///
-/// The three travel together because no one of them decides anything alone:
-/// the texture limit and the per-texel cost jointly bound a window, and the
-/// mode decides which windows are allowed to be considered in the first place.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Budget {
     /// The device's per-axis 2D texture limit.
@@ -95,6 +127,7 @@ pub(crate) struct Budget {
     /// cost depends on its format, so three 8-bit channels and three float ones
     /// differ fourfold for the same picture.
     pub bytes_per_texel: usize,
+    pub max_bytes: usize,
     pub mode: LargeImageMode,
 }
 
@@ -103,9 +136,30 @@ impl Budget {
         Budget {
             max_axis,
             bytes_per_texel,
+            max_bytes: DEFAULT_IMAGE_BUDGET,
             mode,
         }
     }
+
+    pub(crate) fn with_bytes(mut self, bytes: usize) -> Self {
+        // Even the coarsest possible representation needs one texel.
+        self.max_bytes = bytes.max(self.bytes_per_texel.max(1));
+        self
+    }
+
+    /// Check the full frame against the same limits as a resident window
+    /// before committing to a full decode and upload.
+    pub(crate) fn needs_window(self, width: u32, height: u32) -> bool {
+        width > self.max_axis
+            || height > self.max_axis
+            || !fits_bytes(width, height, self.bytes_per_texel, self.max_bytes)
+    }
+}
+
+/// Two u32 dimensions fit in u64. Multiplying by the channel cost as well
+/// could overflow, especially on a 32-bit host.
+fn fits_bytes(width: u32, height: u32, bytes_per_texel: usize, limit: usize) -> bool {
+    u64::from(width) * u64::from(height) <= (limit / bytes_per_texel.max(1)) as u64
 }
 
 /// Bytes the preloaded coarse level may occupy, in RAM and again in VRAM.
@@ -116,32 +170,26 @@ impl Budget {
 /// It also has to agree with what [`overview_stride`] plans: a level the
 /// planner chooses but the retainer then refuses would be rebuilt on every
 /// frame, which is worse than either mode.
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) const MAX_PRELOAD_BYTES: usize = 512 << 20;
-/// Smaller in a browser, where the whole file is already resident in a 32-bit
-/// address space and a half-gigabyte plane on top of it would abort the module.
-#[cfg(target_arch = "wasm32")]
-pub(crate) const MAX_PRELOAD_BYTES: usize = 96 << 20;
+pub(crate) fn preload_budget(bytes: usize) -> usize {
+    // A browser also holds the whole file in a 32-bit address space.
+    if cfg!(target_arch = "wasm32") {
+        bytes.min(96 << 20)
+    } else {
+        bytes
+    }
+}
 
 /// The sampling of the preloaded coarse level: the *finest* power-of-two
 /// sampling at which the whole frame fits both the device's texture limit and
-/// [`MAX_PRELOAD_BYTES`].
+/// [`preload_budget`].
 ///
-/// Finest rather than coarsest because aliasing is the thing being avoided.
-/// Point-sampling every second pixel of a regular structure — a sensor grid, a
-/// stitched mosaic's seams — is visibly moiré-free next to sampling every
-/// sixteenth, and a level twice as fine costs four times the memory, which is
-/// what the budget is for.
+/// A finer level preserves more detail for the GPU filter. A level twice as
+/// fine costs four times the memory.
 ///
 /// Powers of two only, so the level is a clean 1/2, 1/4, 1/8 of the original.
-pub(crate) fn overview_stride(
-    width: u32,
-    height: u32,
-    max_axis: u32,
-    bytes_per_texel: usize,
-) -> u32 {
-    let max_axis = max_axis.max(2);
-    let bytes_per_texel = bytes_per_texel.max(1);
+pub(crate) fn overview_stride(width: u32, height: u32, budget: Budget) -> u32 {
+    let max_axis = budget.max_axis.max(2);
+    let max_bytes = preload_budget(budget.max_bytes);
     let mut stride = 2;
     loop {
         let (tw, th) = (
@@ -150,13 +198,11 @@ pub(crate) fn overview_stride(
         );
         let fits = tw <= max_axis
             && th <= max_axis
-            && (tw as usize) * (th as usize) * bytes_per_texel <= MAX_PRELOAD_BYTES;
-        // The guard is for a frame so large that no sampling fits; there is
-        // nothing coarser left to try, and doubling for ever would hang.
-        if fits || stride >= 1 << 16 {
+            && fits_bytes(tw, th, budget.bytes_per_texel, max_bytes);
+        if fits || (tw == 1 && th == 1) {
             return stride;
         }
-        stride *= 2;
+        stride = stride.saturating_mul(2);
     }
 }
 
@@ -168,18 +214,6 @@ pub(crate) fn overview_stride(
 /// the window is twice the visible extent on each axis, so panning stays inside
 /// it for most of a screen's movement in any direction.
 const MARGIN: u32 = 2;
-
-/// Whether a frame needs any of this at all.
-///
-/// The answer is no for very nearly every image, and that is the point. A frame
-/// the device can hold takes the path it always did — decoded whole, uploaded
-/// whole, no planning, no cropping, not one extra copy — so the machinery for
-/// gigapixel mosaics costs nothing on the images that do not need it. Only a
-/// frame past the per-axis texture limit, which cannot become a texture at all,
-/// is worth paying for a window.
-pub(crate) fn needs_window(width: u32, height: u32, max_axis: u32) -> bool {
-    width > max_axis || height > max_axis
-}
 
 /// A window of source pixels resident on the GPU: the rect `(x, y, w, h)` in
 /// image pixels, sampled every `stride`.
@@ -308,6 +342,14 @@ pub(crate) fn serve(current: Option<Roi>, overview: Option<Roi>, plan: &Plan) ->
 }
 
 impl Roi {
+    /// Total across all channel textures, including disabled channels.
+    pub(crate) fn texture_bytes(self, bytes_per_texel: usize) -> usize {
+        let (w, h) = self.texture_size();
+        (w as usize)
+            .saturating_mul(h as usize)
+            .saturating_mul(bytes_per_texel)
+    }
+
     /// The whole frame at full resolution — what every frame small enough to
     /// upload outright uses.
     pub(crate) fn full(width: u32, height: u32) -> Self {
@@ -334,7 +376,10 @@ impl Roi {
     /// has to divide by, or the picture drifts by up to one texel.
     pub(crate) fn covered_span(&self) -> (u32, u32) {
         let (tw, th) = self.texture_size();
-        (tw * self.stride, th * self.stride)
+        (
+            tw.saturating_mul(self.stride),
+            th.saturating_mul(self.stride),
+        )
     }
 
     /// Whether this window is the entire `width` x `height` frame at full
@@ -433,24 +478,17 @@ pub(crate) fn plan(
     let Budget {
         max_axis,
         bytes_per_texel,
+        max_bytes,
         mode,
     } = budget;
     let (width, height) = (width.max(1), height.max(1));
     // A device that cannot hold a 2x2 texture cannot run this renderer at all;
     // the floor keeps the arithmetic below from having to model that case.
     let max_axis = max_axis.max(2);
-    let bytes_per_texel = bytes_per_texel.max(1);
     let (vx, vy, vw, vh) = visible_rect(width, height, uv_offset, uv_scale);
 
     if mode == LargeImageMode::Preload {
-        return plan_preloaded(
-            width,
-            height,
-            (vx, vy, vw, vh),
-            viewport,
-            max_axis,
-            bytes_per_texel,
-        );
+        return plan_preloaded(width, height, (vx, vy, vw, vh), viewport, budget);
     }
 
     // Resolution follows what is on screen, not the size of the file: a view of
@@ -469,9 +507,10 @@ pub(crate) fn plan(
     // stride in the thousands, and the bounds are exact only to within a texel
     // or two — grid alignment can push the requirement past what pure division
     // suggests, which is why this still has to check.
+    let axis_cap = (max_bytes / bytes_per_texel.max(1)).clamp(1, max_axis as usize) as u32;
     let mut stride = display_stride(vw, vh, viewport)
-        .max(vw.div_ceil(max_axis))
-        .max(vh.div_ceil(max_axis))
+        .max(vw.div_ceil(axis_cap))
+        .max(vh.div_ceil(axis_cap))
         .max(1);
     loop {
         let fits_device =
@@ -479,10 +518,7 @@ pub(crate) fn plan(
         if fits_device {
             let rx = axis_window(vx, vw, width, stride, max_axis, MARGIN);
             let ry = axis_window(vy, vh, height, stride, max_axis, MARGIN);
-            let bytes = (rx.1 as usize) * (ry.1 as usize) * bytes_per_texel;
-            // The escape is for a frame so large that even one texel per axis is
-            // over budget; there is nothing coarser to fall back to.
-            if bytes <= MAX_ROI_BYTES || (rx.1 <= 1 && ry.1 <= 1) {
+            if fits_bytes(rx.1, ry.1, bytes_per_texel, max_bytes) {
                 return Plan {
                     resident: roi(rx, ry, stride, width, height),
                     required: roi(
@@ -517,12 +553,12 @@ fn plan_preloaded(
     height: u32,
     visible: (u32, u32, u32, u32),
     viewport: PhysicalPx,
-    max_axis: u32,
-    bytes_per_texel: usize,
+    budget: Budget,
 ) -> Plan {
+    let max_axis = budget.max_axis.max(2);
     let (vx, vy, vw, vh) = visible;
     let coarse = {
-        let stride = overview_stride(width, height, max_axis, bytes_per_texel);
+        let stride = overview_stride(width, height, budget);
         // Deliberately the whole frame, not a window of it: a level that spans
         // everything serves every view, so panning and zooming out never
         // re-cut it and it is decoded exactly once.
@@ -557,7 +593,7 @@ fn plan_preloaded(
         for margin in [MARGIN, 1] {
             let rx = axis_window(vx, vw, width, 1, max_axis, margin);
             let ry = axis_window(vy, vh, height, 1, max_axis, margin);
-            if (rx.1 as usize) * (ry.1 as usize) * bytes_per_texel <= MAX_ROI_BYTES {
+            if fits_bytes(rx.1, ry.1, budget.bytes_per_texel, budget.max_bytes) {
                 return Plan {
                     resident: roi(rx, ry, 1, width, height),
                     required,
@@ -618,8 +654,14 @@ fn roi(x: (u32, u32), y: (u32, u32), stride: u32, width: u32, height: u32) -> Ro
     Roi {
         x: px,
         y: py,
-        w: (x.1 * stride).min(width.saturating_sub(px)).max(1),
-        h: (y.1 * stride).min(height.saturating_sub(py)).max(1),
+        w: x.1
+            .saturating_mul(stride)
+            .min(width.saturating_sub(px))
+            .max(1),
+        h: y.1
+            .saturating_mul(stride)
+            .min(height.saturating_sub(py))
+            .max(1),
         stride,
     }
 }
@@ -684,95 +726,98 @@ fn axis_window(v: u32, len: u32, n: u32, stride: u32, max_texels: u32, margin: u
     (start, want)
 }
 
-/// Cut a window out of a decoded plane, taking every `stride`-th sample.
-///
-/// The output is always exactly the texture size, padded with `T::default()` if
-/// the plane is shorter than its declared frame. Handing the GPU a buffer that
-/// does not match the texture is a validation failure, and validation failures
-/// here are fatal — the very thing this module exists to prevent.
-pub(crate) fn extract<T: Copy + Default>(src: &[T], width: u32, height: u32, roi: &Roi) -> Vec<T> {
-    let (tw, th) = roi.texture_size();
-    extract_sampled(
-        src,
-        width,
-        height,
-        &Sampling {
-            x: roi.x,
-            y: roi.y,
-            cols: tw,
-            rows: th,
-            x_step: roi.stride,
-            y_step: roi.stride,
-        },
-    )
+/// Raw samples during reduction into a texture-sized window. Round integers
+/// once, in a wider type. Keep floating point values in their original units.
+pub(crate) trait Sample: Copy + Default {
+    fn mean(a: Self, b: Self, c: Self, d: Self) -> Self;
 }
 
-/// A rectangle of a buffer whose two axes are sampled at **different** rates.
-///
-/// [`Roi`] cannot express this: its one `stride` is both the column spacing and
-/// the row spacing, which is right for an ordinary frame buffer and wrong for
-/// one whose rows came from a *stepped* decode. There, whole strips between the
-/// rows that were kept were never decompressed, so the surviving rows sit one
-/// strip-height apart in the buffer — while their columns were not sampled at
-/// all and are still every pixel.
-///
-/// Naming the two separately is the point. Conflating them is not a crash or an
-/// error but a picture built from the right pixels in the wrong columns, which
-/// reads as plausible image data with banding, and that is exactly the bug this
-/// type exists to make impossible to write.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Sampling {
-    /// First column of `src` to read.
-    pub x: u32,
-    /// First row of `src` to read.
-    pub y: u32,
-    /// Columns to produce.
-    pub cols: u32,
-    /// Rows to produce.
-    pub rows: u32,
-    /// Source columns between one output column and the next.
-    pub x_step: u32,
-    /// Source rows between one output row and the next.
-    pub y_step: u32,
-}
-
-/// Read `cols` x `rows` samples out of `src`, advancing `x_step` per column and
-/// `y_step` per row.
-///
-/// Anything the source runs short of comes back as `T::default()`, so the result
-/// is always exactly `cols * rows` and every row starts at the same column — a
-/// short source leaves a black edge rather than a sheared picture.
-pub(crate) fn extract_sampled<T: Copy + Default>(
-    src: &[T],
-    width: u32,
-    height: u32,
-    s: &Sampling,
-) -> Vec<T> {
-    let (cols, rows) = (s.cols as usize, s.rows as usize);
-    let want = cols * rows;
-    let (w, h) = (width as usize, height as usize);
-    let (xs, ys) = (s.x_step.max(1) as usize, s.y_step.max(1) as usize);
-    let mut out: Vec<T> = Vec::with_capacity(want);
-
-    for ty in 0..rows {
-        let sy = s.y as usize + ty * ys;
-        if sy >= h {
-            break;
-        }
-        let start = sy * w + s.x as usize;
-        // The last sample this row contributes, so the slice covers exactly the
-        // texels wanted and `step_by` does the rest.
-        let end = (start + cols.saturating_sub(1) * xs + 1).min(src.len());
-        let Some(row) = src.get(start..end) else {
-            break;
-        };
-        let before = out.len();
-        out.extend(row.iter().step_by(xs).copied());
-        // A row that ran short leaves a ragged edge; square it off so every row
-        // starts at the same column.
-        out.resize(before + cols, T::default());
+impl Sample for u8 {
+    fn mean(a: Self, b: Self, c: Self, d: Self) -> Self {
+        ((a as u16 + b as u16 + c as u16 + d as u16 + 2) >> 2) as u8
     }
-    out.resize(want, T::default());
+}
+
+impl Sample for u16 {
+    fn mean(a: Self, b: Self, c: Self, d: Self) -> Self {
+        ((a as u32 + b as u32 + c as u32 + d as u32 + 2) >> 2) as u16
+    }
+}
+
+impl Sample for f32 {
+    fn mean(a: Self, b: Self, c: Self, d: Self) -> Self {
+        (a * 0.25 + b * 0.25) + (c * 0.25 + d * 0.25)
+    }
+}
+
+/// Two symmetric samples near the quarter points. On a power-of-two
+/// footprint these always have opposite parity. At 1/2 they cover every
+/// pixel. A partial cell at an image edge uses just its own pixels.
+pub(crate) fn pair(size: u32) -> [u32; 2] {
+    let inset = size / 4;
+    [inset, size - 1 - inset]
+}
+
+/// Cut a window out of a contiguous plane.
+pub(crate) fn extract<T: Sample>(src: &[T], width: u32, height: u32, roi: &Roi) -> Vec<T> {
+    extract_rows(roi, |y| {
+        if y >= height {
+            return &[];
+        }
+        let start = y as usize * width as usize;
+        src.get(start..)
+            .map_or(&[], |row| &row[..row.len().min(width as usize)])
+    })
+}
+
+/// Filter during the mandatory cut, before dropping samples the GPU will
+/// never see. The row lookup takes source coordinates even when the decoder
+/// has skipped strips. A short plane is padded to the exact upload size.
+pub(crate) fn extract_rows<'a, T: Sample + 'a>(roi: &Roi, row: impl Fn(u32) -> &'a [T]) -> Vec<T> {
+    let (tw, th) = roi.texture_size();
+    if roi.w == 0 || roi.h == 0 {
+        return vec![T::default(); tw as usize * th as usize];
+    }
+    let stride = roi.stride.max(1);
+    let mut out = Vec::with_capacity(tw as usize * th as usize);
+    let line = |y| {
+        let data = row(y);
+        let start = (roi.x as usize).min(data.len());
+        &data[start..(start + roi.w as usize).min(data.len())]
+    };
+    for ty in 0..th {
+        let y = ty * stride;
+        if stride == 1 {
+            out.extend_from_slice(line(roi.y + y));
+        } else {
+            let [top, bottom] = pair(stride.min(roi.h - y));
+            let a = line(roi.y + y + top);
+            let b = line(roi.y + y + bottom);
+            // Keep the common 2x2 case contiguous and easy to vectorize.
+            if stride == 2 {
+                out.extend(
+                    a.as_chunks::<2>()
+                        .0
+                        .iter()
+                        .zip(b.as_chunks::<2>().0)
+                        .map(|(&[a, b], &[c, d])| T::mean(a, b, c, d)),
+                );
+            } else {
+                let [left, right] = pair(stride).map(|x| x as usize);
+                out.extend(
+                    a.chunks_exact(stride as usize)
+                        .zip(b.chunks_exact(stride as usize))
+                        .map(|(a, b)| T::mean(a[left], a[right], b[left], b[right])),
+                );
+            }
+            let rem = roi.w % stride;
+            if rem != 0 && a.len() == roi.w as usize && b.len() == a.len() {
+                let [left, right] = pair(rem).map(|x| (roi.w - rem + x) as usize);
+                out.push(T::mean(a[left], a[right], b[left], b[right]));
+            }
+        }
+        out.resize((ty + 1) as usize * tw as usize, T::default());
+    }
     out
 }
 

@@ -3,7 +3,7 @@
 //! Everything else about windowing is about *cost* — which strips to touch, what
 //! to keep, what to build off-thread. This is about correctness, and it is the
 //! one property none of that is worth anything without: the texture handed to
-//! the GPU must hold the same samples the frame does, at the sampling asked for.
+//! the GPU must hold the right filtered samples at the sampling asked for.
 //!
 //! The hazard is the coarse path. At a stride that is a whole number of strips,
 //! `assemble` stops decoding the strips it does not need and asks the library
@@ -66,9 +66,8 @@ fn u16s(d: &Decoded) -> &[u16] {
     }
 }
 
-/// What the window *should* hold: the whole frame, sampled every `stride` from
-/// the window's own origin. Written the slow, obvious way on purpose — it is the
-/// oracle, so it must not share any arithmetic with the code under test.
+/// Reference the whole decoded frame. Average the two symmetric quarter
+/// points on each axis, including clipped cells on the right and bottom.
 fn expected(full: &[u16], roi: &Roi) -> Vec<u16> {
     let (tw, th) = roi.texture_size();
     let mut out = Vec::with_capacity((tw * th) as usize);
@@ -76,11 +75,18 @@ fn expected(full: &[u16], roi: &Roi) -> Vec<u16> {
         for tx in 0..tw {
             let sx = roi.x + tx * roi.stride;
             let sy = roi.y + ty * roi.stride;
-            out.push(if sx < W && sy < H {
-                full[(sy * W + sx) as usize]
-            } else {
-                0
-            });
+            let taps = |start: u32, end: u32| {
+                let end = (start + roi.stride).min(end);
+                let inset = (end - start) / 4;
+                [start + inset, end - inset - 1]
+            };
+            let mut total = 0.0;
+            for y in taps(sy, roi.y + roi.h) {
+                for x in taps(sx, roi.x + roi.w) {
+                    total += f64::from(full[(y * W + x) as usize]);
+                }
+            }
+            out.push((total / 4.0).round() as u16);
         }
     }
     out
@@ -204,7 +210,29 @@ fn a_window_sampled_within_its_strips_holds_the_right_rows() {
 /// frame too large for a texture actually takes.
 #[test]
 fn a_window_sampled_across_whole_strips_holds_the_right_rows() {
-    // rows_per_strip 2, strides 4/8/16 -> step 2/4/8.
+    for stride in [2, 4, 8, 16] {
+        check(
+            1,
+            Roi {
+                x: 0,
+                y: 0,
+                w: W,
+                h: H,
+                stride,
+            },
+        );
+        check(
+            1,
+            Roi {
+                x: 0,
+                y: 0,
+                w: W,
+                h: H - 1,
+                stride,
+            },
+        );
+    }
+    // Two strips per stride can be decoded contiguously. Larger strides skip.
     for stride in [4, 8, 16] {
         check(
             2,
@@ -239,7 +267,7 @@ fn a_window_sampled_across_whole_strips_holds_the_right_rows() {
             y: 6,
             w: 48,
             h: 80,
-            stride: 4,
+            stride: 8,
         },
     );
     check(
@@ -249,7 +277,7 @@ fn a_window_sampled_across_whole_strips_holds_the_right_rows() {
             y: 10,
             w: 48,
             h: 80,
-            stride: 8,
+            stride: 16,
         },
     );
 }

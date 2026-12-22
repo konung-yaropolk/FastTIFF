@@ -105,9 +105,8 @@ fn a_window_short_of_the_frame_is_not_retained() {
     }
 }
 
-/// The overview is held for the life of the file, so it needs a ceiling of its
-/// own: the planner's own bound is `MAX_ROI_BYTES`, half a gigabyte, which is
-/// fine for a texture that comes and goes and far too much to keep.
+/// Tiled mode limits the RAM held for the life of the file even when the
+/// device has space for a much larger texture.
 #[test]
 fn an_overview_over_the_cap_is_not_retained() {
     let whole = roi(0, 0, W, H, 16);

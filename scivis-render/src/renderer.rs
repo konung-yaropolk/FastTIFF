@@ -55,6 +55,27 @@ pub trait ImageRenderer {
     /// instead, as FastTIFF's viewer does (`fast-tiff-viewer/src/roi.rs`).
     fn max_2d_texture_size(&self) -> u32;
 
+    /// Bytes of dedicated GPU memory currently available for image textures.
+    /// The existing image and volume may still be in use. Do not count either
+    /// as free. Query once per document, since this can call the driver.
+    /// `None` means the device has shared memory or cannot report its budget.
+    fn image_memory_available(&self) -> Option<u64> {
+        None
+    }
+
+    /// Like [`ensure_size`](Self::ensure_size), with a chance to retry a
+    /// smaller size if the device runs out of memory. WebGPU may need another
+    /// frame to answer. Until ready, leave the pixels alone and call again.
+    fn try_ensure_size(
+        &mut self,
+        width: u32,
+        height: u32,
+        kinds: &[ChannelKind],
+    ) -> std::task::Poll<Result<(), String>> {
+        self.ensure_size(width, height, kinds);
+        std::task::Poll::Ready(Ok(()))
+    }
+
     /// Allocate textures for a `width` x `height` image with one
     /// [`ChannelKind`] per display channel. An `Int8` or `Int16` channel gets
     /// a full-size R8Uint or R16Uint texture and a `Float` one a full-size

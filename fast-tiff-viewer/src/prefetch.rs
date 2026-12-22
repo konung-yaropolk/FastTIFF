@@ -490,6 +490,53 @@ where
     Ok(())
 }
 
+/// Read a window band. When every source is one raw strip, cut the rows
+/// before decoding. An ordinary crop snaps to the entire strip, which would
+/// deinterleave a gigapixel RGB frame once for each band of the overview.
+pub(crate) fn decode_band<'a>(
+    tiff: &'a TiffStack,
+    jobs: &[ChannelJob],
+    cols: std::ops::Range<u32>,
+    rows: std::ops::Range<u32>,
+    bufs: &mut ChannelBufs,
+    scratch: &mut ReadScratch,
+) -> anyhow::Result<Planes<'a>> {
+    let mut frames = Vec::new();
+    for job in jobs {
+        if frames.iter().any(|(idx, _)| *idx == job.ifd_idx) {
+            continue;
+        }
+        let frame = tiff.frame(job.ifd_idx)?;
+        let Some(band) = frame.uncompressed_rows(rows.clone()) else {
+            return decode_jobs(
+                tiff,
+                jobs,
+                Some(&Crop::Region { cols, rows }),
+                bufs,
+                scratch,
+            );
+        };
+        frames.push((job.ifd_idx, band));
+    }
+    let (_, first) = frames
+        .first()
+        .ok_or_else(|| anyhow::anyhow!("nothing to decode"))?;
+    let width = first.info().width;
+    anyhow::ensure!(
+        frames.iter().all(|(_, f)| f.info().width == width),
+        "frames disagree on width"
+    );
+    let coverage = Coverage {
+        cols: 0..width,
+        first_row: rows.start,
+        rows_per_piece: rows.end - rows.start,
+        pieces: 1,
+        step: 1,
+        rows,
+    };
+    decode_frames(&frames, jobs, Some(coverage), bufs, scratch)
+}
+
 /// Decode `jobs`, one display channel each, of the whole frame or of `crop`:
 /// each channel borrowed from `tiff` where the file already holds its
 /// samples as its texture wants them, and otherwise decoded into its buffer
@@ -549,6 +596,16 @@ pub(crate) fn decode_jobs<'a>(
         };
         frames.push((job.ifd_idx, frame));
     }
+    decode_frames(&frames, jobs, coverage, bufs, scratch)
+}
+
+fn decode_frames<'a>(
+    frames: &[(usize, Frame<'a>)],
+    jobs: &[ChannelJob],
+    coverage: Option<Coverage>,
+    bufs: &mut ChannelBufs,
+    scratch: &mut ReadScratch,
+) -> anyhow::Result<Planes<'a>> {
     let frame_of = |job: &ChannelJob| {
         &frames
             .iter()

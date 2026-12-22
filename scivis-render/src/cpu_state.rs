@@ -42,6 +42,7 @@ impl ChannelTextures {
 }
 
 /// The image size and channel kinds the 2D textures are allocated for.
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ChannelAllocation {
     size: (u32, u32),
     /// `None` for a channel that is not there, whose textures are dummies.
@@ -81,6 +82,19 @@ impl ChannelAllocation {
         self.size = (width, height);
         self.kinds = want;
         true
+    }
+
+    /// Bytes of the allocated image planes, including disabled channels.
+    /// The texture budget excludes unused slots and placeholder textures.
+    pub(crate) fn resident_bytes(&self) -> u64 {
+        let bytes_per_texel: u64 = self
+            .kinds
+            .iter()
+            .flatten()
+            .map(|kind| kind.bytes_per_sample() as u64)
+            .sum();
+        let (width, height) = self.size;
+        (u64::from(width) * u64::from(height)).saturating_mul(bytes_per_texel)
     }
 
     /// What each channel's textures are to be, for what is recorded.

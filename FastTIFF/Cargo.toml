@@ -183,14 +183,6 @@ web-sys = { workspace = true, features = [
     "BlobPropertyBag",
 ] }
 
-# Asking Windows how much physical memory is free, which decides whether a
-# plugin result is handed to its new window in memory or through a temporary
-# file (`process::fits_in_memory`). Already in the tree via winit and rustix, so
-# this compiles no new crate — only one more of its feature modules. Linux
-# answers the same question from /proc/meminfo, which needs nothing.
-[target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_System_SystemInformation"] }
-
 # Only needed on Windows, where build.rs embeds the icon + version metadata
 # as a Win32 resource. Gated so non-Windows builds don't pull winres in.
 [target.'cfg(windows)'.build-dependencies]

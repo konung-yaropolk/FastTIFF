@@ -23,7 +23,6 @@ dependencies = [
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",
- "windows-sys 0.61.2",
  "winres",
 ]
 
@@ -894,7 +893,7 @@ version = "0.28.2"
 
 [[package]]
 name = "fast-tiff-lib"
-version = "0.29.0"
+version = "0.29.1"
 dependencies = [
  "bytemuck",
  "fast-tiff-c-api-support",
@@ -2813,7 +2812,7 @@ dependencies = [
 
 [[package]]
 name = "scivis-render"
-version = "0.28.2"
+version = "0.29.1"
 dependencies = [
  "ash",
  "bytemuck",

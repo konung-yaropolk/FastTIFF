@@ -8,7 +8,7 @@
 //! what is on screen.
 
 use crate::roi::LargeImageMode::{Preload, Tiled};
-use crate::roi::{overview_stride, plan, Budget, Plan, MAX_PRELOAD_BYTES};
+use crate::roi::{plan, preload_budget, Budget, Plan, DEFAULT_IMAGE_BUDGET};
 use crate::PhysicalPx;
 
 /// The file this feature exists for, and a common device limit.
@@ -19,6 +19,31 @@ const RGB8: usize = 3;
 /// An ordinary panel, so the display bound is the one that bites.
 const PANEL: PhysicalPx = PhysicalPx::new(1920.0, 1080.0);
 const WHOLE: ([f32; 2], [f32; 2]) = ([0.0, 0.0], [1.0, 1.0]);
+
+fn overview_stride(w: u32, h: u32, axis: u32, bpt: usize) -> u32 {
+    crate::roi::overview_stride(w, h, Budget::new(axis, bpt, Preload))
+}
+
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn preload_plans_and_retains_the_finest_level_within_the_image_budget() {
+    let budget = Budget::new(32_768, RGB8, Preload);
+    for (bytes, stride) in [(128 << 20, 16), (512 << 20, 8), (768 << 20, 4)] {
+        let view = plan(
+            55_320,
+            57_844,
+            WHOLE.0,
+            WHOLE.1,
+            PANEL,
+            budget.with_bytes(bytes),
+        );
+        assert_eq!(view.resident.stride, stride);
+        let (w, h) = view.resident.texture_size();
+        let size = w as usize * h as usize * RGB8;
+        assert!(size <= crate::window::overview_budget(Preload, bytes));
+        assert!(size <= bytes);
+    }
+}
 
 fn preload(w: u32, h: u32, off: [f32; 2], scale: [f32; 2], panel: PhysicalPx) -> Plan {
     plan(
@@ -40,9 +65,7 @@ fn view_of(w: u32, h: u32, px: f32) -> ([f32; 2], [f32; 2]) {
 
 #[test]
 fn the_coarse_level_is_the_finest_sampling_that_fits() {
-    // Half scale wherever half scale is possible: point-sampling every second
-    // pixel aliases far less than every eighth, and that is the entire reason
-    // this mode exists.
+    // Half scale uses every source pixel in the 2x2 filter.
     assert_eq!(overview_stride(20_000, 20_000, MAX_AXIS, RGB8), 2);
     // Andromeda is 40000 wide, so half scale still overruns a 16384 axis.
     assert_eq!(overview_stride(ANDROMEDA.0, ANDROMEDA.1, MAX_AXIS, RGB8), 4);
@@ -66,7 +89,7 @@ fn the_coarse_level_respects_both_budgets() {
                 "{w}x{h} bpt {bpt}: {tw}x{th} axis"
             );
             assert!(
-                (tw as usize) * (th as usize) * bpt <= MAX_PRELOAD_BYTES,
+                (tw as usize) * (th as usize) * bpt <= preload_budget(DEFAULT_IMAGE_BUDGET),
                 "{w}x{h} bpt {bpt}: over the RAM budget"
             );
         }

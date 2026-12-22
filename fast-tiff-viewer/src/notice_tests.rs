@@ -119,11 +119,15 @@ fn reduced_by(cause: ReductionCause) -> VolumeReduction {
 /// A volume planned smaller than the screen could show is said as soon as it
 /// is planned, and stays said once it is up: what reached the GPU is the
 /// subsampled one. One reduced to what the screen shows is by design, and
-/// not said; nor is one planned smaller because the last ran out of memory,
-/// which that note says already.
+/// not said.
 #[test]
 fn a_volume_planned_smaller_than_the_screen_could_show_is_said_until_replaced() {
-    for cause in [ReductionCause::Budget, ReductionCause::TextureLimit] {
+    for cause in [
+        ReductionCause::Budget,
+        ReductionCause::TextureLimit,
+        ReductionCause::HostMemory,
+        ReductionCause::OutOfMemory,
+    ] {
         let mut n = Notices::default();
         n.volume_planned(reduced_by(cause));
         let said = Some(Notice::Volume(VolumeNote::Subsampled(reduced_by(cause))));
@@ -138,13 +142,51 @@ fn a_volume_planned_smaller_than_the_screen_could_show_is_said_until_replaced() 
         n.volume_planned(reduced_by(cause));
         assert_eq!(n.get(NoticeKind::Volume), None, "{cause:?}");
     }
+}
+
+/// A plan made again — the VRAM limit changed, or an upload ran out of
+/// memory — says what it came to in place of what was said before: the
+/// out-of-memory note becomes the size the volume was cut to, a lower limit
+/// says a volume that fitted is now subsampled, and a higher one that it no
+/// longer is. Only the out-of-memory note stays when the new plan has
+/// nothing to say, and a note that no volume could be shown is not the
+/// plan's to touch.
+#[test]
+fn a_volume_planned_again_says_what_it_came_to() {
+    let oom = reduced_by(ReductionCause::OutOfMemory);
     let mut n = Notices::default();
     n.set(Notice::Volume(VolumeNote::Reduced));
+    n.volume_planned(oom);
+    assert_eq!(
+        n.get(NoticeKind::Volume),
+        Some(&Notice::Volume(VolumeNote::Subsampled(oom)))
+    );
     n.volume_planned(reduced_by(ReductionCause::Budget));
+    assert_eq!(
+        n.get(NoticeKind::Volume),
+        Some(&Notice::Volume(VolumeNote::Subsampled(reduced_by(
+            ReductionCause::Budget
+        ))))
+    );
+    n.volume_planned(reduced_by(ReductionCause::None));
+    assert_eq!(n.get(NoticeKind::Volume), None, "no longer subsampled");
+
+    let mut n = Notices::default();
+    n.set(Notice::Volume(VolumeNote::Reduced));
+    n.volume_planned(reduced_by(ReductionCause::Screen));
     assert_eq!(
         n.get(NoticeKind::Volume),
         Some(&Notice::Volume(VolumeNote::Reduced))
     );
+    for note in [
+        VolumeNote::NoRoom("oom".into()),
+        VolumeNote::Failed("lost".into()),
+    ] {
+        let mut n = Notices::default();
+        n.set(Notice::Volume(note.clone()));
+        n.volume_planned(oom);
+        assert_eq!(n.get(NoticeKind::Volume), Some(&Notice::Volume(note)));
+    }
 }
 
 /// The frozen-Z note stands down in 3D, which shows every slice; a note about
@@ -218,6 +260,16 @@ fn each_notice_reads_as_it_did() {
         said(ReductionCause::TextureLimit),
         "3D: showing the stack at 1024 × 1024 × 69 voxels, each the average of 4 × 4 × 1, \
          to fit the GPU's largest 3D texture"
+    );
+    assert_eq!(
+        said(ReductionCause::HostMemory),
+        "3D: showing the stack at 1024 × 1024 × 69 voxels, each the average of 4 × 4 × 1, \
+         to fit the free RAM it is built in"
+    );
+    assert_eq!(
+        said(ReductionCause::OutOfMemory),
+        "3D: showing the stack at 1024 × 1024 × 69 voxels, each the average of 4 × 4 × 1, \
+         after the GPU ran out of memory for a larger one"
     );
     assert_eq!(
         Notice::Shape(ShapeNote::TooManyChannels(9)).to_string(),

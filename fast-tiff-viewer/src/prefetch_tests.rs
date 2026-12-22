@@ -36,6 +36,37 @@ fn job() -> ChannelJob {
     }
 }
 
+#[test]
+fn an_interleaved_raw_strip_only_decodes_the_requested_band() {
+    let opts = WriterOptions::new(W, H, SampleType::U8).samples_per_pixel(3);
+    let mut writer = TiffWriter::new(std::io::Cursor::new(Vec::new()), opts).unwrap();
+    let pixels: Vec<u8> = (0..W * H * 3).map(|i| i as u8).collect();
+    writer.write_frame_u8(&pixels).unwrap();
+    let tiff = TiffStack::from_bytes(writer.finish().unwrap().into_inner()).unwrap();
+    let jobs = [2, 0].map(|plane| ChannelJob {
+        channel: plane,
+        plane,
+        kind: ChannelKind::Int8,
+        rgb: true,
+        ..job()
+    });
+    let mut bufs = ChannelBufs::default();
+    let mut scratch = ReadScratch::default();
+    for rows in [1..3, 3..H] {
+        let planes =
+            decode_band(&tiff, &jobs, 1..4, rows.clone(), &mut bufs, &mut scratch).unwrap();
+        let coverage = planes.coverage.as_ref().unwrap();
+        assert_eq!(coverage.rows, rows);
+        assert_eq!(coverage.cols, 0..W);
+        for (job, samples) in jobs.iter().zip(planes.views(&bufs)) {
+            let want: Vec<u8> = (rows.start * W..rows.end * W)
+                .map(|i| pixels[i as usize * 3 + job.plane])
+                .collect();
+            assert!(matches!(samples, Samples::U8(got) if got == want));
+        }
+    }
+}
+
 /// An uncompressed plane comes back as a borrow of the file, so the upload is
 /// the only copy; a compressed one is decoded into the channel's buffer. Both
 /// hold the same samples, and the owned decode agrees with them.
