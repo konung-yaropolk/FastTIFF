@@ -297,6 +297,63 @@ fn the_backends_composite_an_image_alike() {
     }
 }
 
+/// A regular grid of four taps per axis sees only one phase of these
+/// patterns at 8:1 and 16:1. Compare to the known mean, since both
+/// backends can make the same mistake.
+#[test]
+fn minification_balances_fine_patterns_and_native_pixels_stay_sharp() {
+    let _gpu = headless::exclusive();
+    let Some((gpu, gl)) = both() else { return };
+    let xy = (0..scene::H).flat_map(|y| (0..scene::W).map(move |x| (x, y)));
+    let channels = [
+        Channel {
+            samples: scene::Samples::F32(xy.clone().map(|(x, _)| (x % 2) as f32).collect()),
+            lut: scene::lut(|t| [t, 0.0, 0.0]),
+            min: 0.0,
+            max: 1.0,
+        },
+        Channel {
+            samples: scene::Samples::U16(xy.clone().map(|(_, y)| (y % 2) as u16 * 65535).collect()),
+            lut: scene::lut(|t| [0.0, t, 0.0]),
+            min: 0.0,
+            max: 65535.0,
+        },
+        Channel {
+            samples: scene::Samples::U8(xy.map(|(x, y)| ((x ^ y) % 2) as u8 * 255).collect()),
+            lut: scene::lut(|t| [0.0, 0.0, t]),
+            min: 0.0,
+            max: 255.0,
+        },
+    ];
+    for stride in [1, 2, 4, 8, 16] {
+        let view = View {
+            name: "fine stripes and checkerboard",
+            size: (48 / stride, 32 / stride),
+            uv_offset: [0.0; 2],
+            uv_scale: [48.0 / scene::W as f32, 32.0 / scene::H as f32],
+            off: MAX_CHANNELS,
+        };
+        for image in [
+            wgpu_image(gpu, &channels, &view),
+            glow_image(&gl, &channels, &view),
+        ] {
+            for (i, pixel) in image.rgba.as_chunks::<4>().0.iter().enumerate() {
+                let x = i as u32 % image.width;
+                let y = i as u32 / image.width;
+                let want = if stride == 1 {
+                    [x, y, x ^ y].map(|v| (v % 2) as u8 * 255)
+                } else {
+                    [128; 3]
+                };
+                assert!(
+                    pixel.iter().zip(want).all(|(&a, b)| a.abs_diff(b) <= 1),
+                    "1/{stride} at ({x}, {y}): {pixel:?}, expected {want:?}"
+                );
+            }
+        }
+    }
+}
+
 // --- 3D volume -----------------------------------------------------------
 
 /// Where the camera is, and the size of the picture it takes.

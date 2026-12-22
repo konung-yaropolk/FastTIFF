@@ -65,9 +65,7 @@ fn view_of(w: u32, h: u32, px: f32) -> ([f32; 2], [f32; 2]) {
 
 #[test]
 fn the_coarse_level_is_the_finest_sampling_that_fits() {
-    // Half scale wherever half scale is possible: point-sampling every second
-    // pixel aliases far less than every eighth, and that is the entire reason
-    // this mode exists.
+    // Half scale uses every source pixel in the 2x2 filter.
     assert_eq!(overview_stride(20_000, 20_000, MAX_AXIS, RGB8), 2);
     // Andromeda is 40000 wide, so half scale still overruns a 16384 axis.
     assert_eq!(overview_stride(ANDROMEDA.0, ANDROMEDA.1, MAX_AXIS, RGB8), 4);

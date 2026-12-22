@@ -473,9 +473,8 @@ beside a file. Details are in [`oir-reader/README.md`](oir-reader/README.md).
     — the finest that fits, usually 1/2 or 1/4 — is decoded once and kept, and
     full resolution is cut for whatever is on screen. There are only ever those
     two levels, so a zoom crosses one boundary instead of a dozen, panning and
-    zooming out decode nothing at all, and the reduced view aliases far less:
-    point-sampling every second pixel of a stitched mosaic moirés where every
-    sixteenth does. The reduced copy can occupy as much system RAM as the
+    zooming out decode nothing at all, and the GPU has more detail to work
+    with when filtering the view. The reduced copy can occupy as much system RAM as the
     texture budget for the life of the file. The browser limits that copy
     to 96 MiB.
 
@@ -495,10 +494,17 @@ beside a file. Details are in [`oir-reader/README.md`](oir-reader/README.md).
   on every zoom step. The sampling levels are powers of two, so a zoom from fit
   to 1:1 crosses five of them rather than changing continuously.
 
-  A coarse view skips whole **strips**: at 1/8 sampling only every eighth row
-  is kept, so seven strips in eight are never decompressed at all
-  (`Crop::Sampled`). Decompressing them and throwing the rows away
-  is what made the zoomed-out view the slowest one to build, which is backwards.
+  **Anti-aliasing** starts when a large frame must be reduced before upload.
+  The window builder averages each 2×2 cell at half size. At smaller scales
+  it averages four samples spread across each cell. For TIFFs with one row
+  per strip, a 1/8 view can therefore skip six of every eight strips
+  (`Crop::Sampled`). Overview histograms use these filtered values.
+
+  The GPU filters any further reduction in the same pass as contrast and
+  color mapping. It reads four adjacent samples per channel at half size
+  and up to sixteen for smaller views. Mirrored pairs cover both even and
+  odd texels, avoiding the moiré a regular grid can produce. The filter
+  needs no extra textures. Native size and magnification use a single read.
 
   Bands come off a grid fixed to the frame rather than to the window, and the
   last few are kept (capped, a few hundred MB), so moving the view re-uses what

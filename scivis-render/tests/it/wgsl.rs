@@ -121,6 +121,9 @@ fn channel_arrays_are_max_channels_long() {
 fn per_channel_code_covers_every_channel() {
     let what = "composite.wgsl";
     let composite = include_str!("../../src/shaders/composite.wgsl");
+    // Channel zero also supplies the common dimensions, once per pixel.
+    let (setup, composite) = composite.split_once("let f = image_filter(").unwrap();
+    assert!(setup.contains("max(textureDimensions(ch0_tex), textureDimensions(ch0_ftex))"));
     assert_every_channel(what, composite, "ch", "_tex");
     assert_every_channel(what, composite, "ch", "_ftex");
     assert_every_channel(what, composite, "params.channels[", "]");

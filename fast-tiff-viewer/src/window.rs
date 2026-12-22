@@ -17,18 +17,15 @@ use crate::prefetch::{
 };
 use crate::roi::{self, Roi};
 use crate::worker::{CancelToken, Cancelled, LatestWorker, Unclaimed};
-use fast_tiff_lib::{Crop, FrameInfo, TiffStack};
+use fast_tiff_lib::{Coverage, Crop, FrameInfo, TiffStack};
 use scivis_render::ChannelKind;
 use std::sync::Arc;
 
 /// How many strips to step over when sampling at `stride`, or `None` when
 /// stepping does not apply and the band must be read contiguously.
 ///
-/// Only when the stride is a whole number of strips *and* more than one: the
-/// sampled rows then land at a fixed offset in every `step`-th strip, so the
-/// decoded rows come out evenly spaced and the ordinary cut still works. A
-/// stride that does not divide the strip height would sample a different offset
-/// in each strip, which a uniform cut cannot express.
+/// Each output row needs two source rows. Skipping strips only saves work
+/// when the stride spans more than two strips and repeats at a fixed offset.
 ///
 /// Never for a tiled frame: a tile row is several consecutive table entries, so
 /// stepping would skip columns as well as rows. Tiled frames narrow by cropping,
@@ -38,7 +35,7 @@ fn step_for(frame: &FrameInfo, stride: u32) -> Option<u32> {
         return None;
     }
     let per = frame.rows_per_strip.max(1);
-    if stride <= per || !stride.is_multiple_of(per) {
+    if stride / per <= 2 || !stride.is_multiple_of(per) {
         return None;
     }
     Some(stride / per)
@@ -53,13 +50,40 @@ pub(crate) fn cut(data: Samples<'_>, width: u32, height: u32, roi: &Roi) -> Deco
     }
 }
 
-/// [`cut`], for a buffer whose rows are spaced differently from its columns.
-/// See [`roi::Sampling`] for why that happens.
-fn cut_sampled(data: Samples<'_>, width: u32, height: u32, s: &roi::Sampling) -> Decoded {
-    match data {
-        Samples::U8(v) => Decoded::U8(roi::extract_sampled(v, width, height, s)),
-        Samples::U16(v) => Decoded::U16(roi::extract_sampled(v, width, height, s)),
-        Samples::F32(v) => Decoded::F32(roi::extract_sampled(v, width, height, s)),
+/// The two sampled sets of strips use different source row origins. Let
+/// each crop translate its own rows. Columns still use the full source stride.
+fn cut_sampled(
+    top: Samples<'_>,
+    bottom: Samples<'_>,
+    upper: &Coverage,
+    lower: &Coverage,
+    width: u32,
+    roi: &Roi,
+) -> Decoded {
+    let width = width as usize;
+    let locate = |y| {
+        upper
+            .decoded_row_of(y)
+            .map(|i| (true, i))
+            .or_else(|| lower.decoded_row_of(y).map(|i| (false, i)))
+    };
+    macro_rules! cut_pair {
+        ($kind:ident, $a:expr, $b:expr) => {
+            Decoded::$kind(roi::extract_rows(roi, |y| {
+                let Some((above, i)) = locate(y) else {
+                    return &[];
+                };
+                let src = if above { $a } else { $b };
+                let at = i as usize * width;
+                src.get(at..at + width).unwrap_or_default()
+            }))
+        };
+    }
+    match (top, bottom) {
+        (Samples::U8(a), Samples::U8(b)) => cut_pair!(U8, a, b),
+        (Samples::U16(a), Samples::U16(b)) => cut_pair!(U16, a, b),
+        (Samples::F32(a), Samples::F32(b)) => cut_pair!(F32, a, b),
+        _ => unreachable!("both crops come from the same channel"),
     }
 }
 
@@ -119,7 +143,7 @@ fn trim_to(
         .collect()
 }
 
-/// Cut texel rows `t0..t1` of the window out of one contiguously decoded band.
+/// Cut the window's texel rows starting at `t0` out of one contiguous band.
 #[expect(
     clippy::too_many_arguments,
     reason = "all of it is one geometric mapping"
@@ -132,7 +156,6 @@ fn blit_band(
     col0: u32,
     rows: &std::ops::Range<u32>,
     t0: u32,
-    t1: u32,
     tw: u32,
     stride: u32,
 ) {
@@ -142,7 +165,7 @@ fn blit_band(
         x: roi.x.saturating_sub(col0),
         y: first - rows.start,
         w: roi.w,
-        h: (t1 - t0 - 1) * stride + 1,
+        h: rows.end.min(roi.y + roi.h) - first,
         stride,
     };
     let band_h = rows.end - rows.start;
@@ -217,7 +240,8 @@ pub(crate) fn assemble(
     let probe = tiff.frame(jobs.first().map_or(0, |j| j.ifd_idx)).ok();
     // The sampled path's planes go no further than the texture, so they are
     // decoded into the same buffers band after band.
-    let mut sampled_bufs = ChannelBufs::default();
+    let mut top_bufs = ChannelBufs::default();
+    let mut bottom_bufs = ChannelBufs::default();
 
     for band in grid {
         // The step a superseded window still costs: one band's decode.
@@ -248,50 +272,47 @@ pub(crate) fn assemble(
         let cols = (covered.cols.start, covered.cols.end);
         let cut_w = region.info().width;
 
-        // At a coarse stride most strips in the band hold nothing that will be
-        // drawn. When the stride is a whole number of strips, take only the ones
-        // that are: the same picture for a fraction of the decompression.
-        //
-        // Nothing is cached on this path, and nothing needs to be. A stride that
-        // coarse only arises when the view is zoomed far enough out that the
-        // window covers the whole frame — at which point it stops moving, so
-        // there is never a second read to serve.
-        let first_sampled = roi.y + t0 * stride;
-        if let Some(step) = step_for(region.info(), stride) {
-            let crop = Crop::Sampled {
-                rows: first_sampled..rows.end,
+        // Each of the two rows in a filter footprint repeats every stride.
+        // A partial last cell can need a different pair. Decode that band
+        // contiguously so the image edge never reads a skipped strip.
+        let first = roi.y + t0 * stride;
+        let height = rows.end.min(roi.y + roi.h) - first;
+        if let Some(step) =
+            step_for(region.info(), stride).filter(|_| height.is_multiple_of(stride))
+        {
+            let [top, bottom] = roi::pair(stride);
+            let crop = |dy| Crop::Sampled {
+                rows: first + dy..first + height,
                 step,
             };
-            let band_planes = decode_jobs(tiff, jobs, Some(&crop), &mut sampled_bufs, scratch)?;
-            let sampled = band_planes.coverage.clone().expect("a crop's coverage");
-            // The two axes are now sampled at different rates, and this is the
-            // only place in the viewer where that is true. Skipping strips
-            // removed rows from the buffer, so what survives sits
-            // `rows_per_piece` apart rather than `stride` apart — but nothing
-            // touched the columns, which are still every pixel and must be
-            // sampled at `stride` on the way into the texture.
-            //
-            // Using one spacing for both is not an error anyone would see as
-            // one: it builds a picture out of the right pixels taken from the
-            // wrong columns, which looks like the image with horizontal
-            // banding. Hence [`roi::Sampling`], which will not let the two be
-            // written as the same number by accident.
-            let per = sampled.rows_per_piece.max(1);
-            let off = first_sampled.saturating_sub(sampled.first_row);
-            let sub = roi::Sampling {
+            let a = decode_jobs(tiff, jobs, Some(&crop(top)), &mut top_bufs, scratch)?;
+            let b = decode_jobs(tiff, jobs, Some(&crop(bottom)), &mut bottom_bufs, scratch)?;
+            let upper = a.coverage.as_ref().expect("a crop's coverage");
+            let lower = b.coverage.as_ref().expect("a crop's coverage");
+            let last = first + height - stride;
+            debug_assert!(upper
+                .decoded_row_of(last + top)
+                .is_some_and(|y| y < a.height));
+            debug_assert!(lower
+                .decoded_row_of(last + bottom)
+                .is_some_and(|y| y < b.height));
+            let sub = Roi {
                 x: roi.x.saturating_sub(covered.cols.start),
-                y: off,
-                cols: tw,
-                rows: t1 - t0,
-                x_step: stride,
-                y_step: per,
+                y: first,
+                w: roi.w,
+                h: height,
+                stride,
             };
-            for (plane, data) in planes.iter_mut().zip(band_planes.views(&sampled_bufs)) {
-                blit(
-                    plane,
-                    &cut_sampled(data, cut_w, band_planes.height, &sub),
-                    (t0 * tw) as usize,
+            for (i, plane) in planes.iter_mut().enumerate() {
+                let cut = cut_sampled(
+                    a.view(i, &top_bufs),
+                    b.view(i, &bottom_bufs),
+                    upper,
+                    lower,
+                    cut_w,
+                    &sub,
                 );
+                blit(plane, &cut, (t0 * tw) as usize);
             }
             continue;
         }
@@ -332,7 +353,6 @@ pub(crate) fn assemble(
                     cols.0,
                     &rows,
                     t0,
-                    t1,
                     tw,
                     stride,
                 );
@@ -350,7 +370,6 @@ pub(crate) fn assemble(
             cols.0,
             &rows,
             t0,
-            t1,
             tw,
             stride,
         );

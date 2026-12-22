@@ -494,7 +494,7 @@ fn extract_takes_the_window_from_the_right_place() {
 }
 
 #[test]
-fn extract_takes_every_nth_sample_when_strided() {
+fn extract_averages_each_two_by_two_cell_at_half_size() {
     let src: Vec<u16> = (0..16).collect();
     let roi = Roi {
         x: 0,
@@ -503,13 +503,13 @@ fn extract_takes_every_nth_sample_when_strided() {
         h: 4,
         stride: 2,
     };
-    assert_eq!(extract(&src, 4, 4, &roi), vec![0, 2, 8, 10]);
+    assert_eq!(extract(&src, 4, 4, &roi), vec![3, 5, 11, 13]);
 }
 
 /// Stride and offset together, on a rect the stride does not divide.
 #[test]
 fn extract_handles_an_offset_window_that_the_stride_does_not_divide() {
-    // 5 wide; take x from 1, 3 columns at stride 2 -> columns 1 and 3.
+    // Only x=1..=3 is in the window. The partial cell must exclude x=4.
     let src: Vec<u8> = (0..15).collect();
     let roi = Roi {
         x: 1,
@@ -519,7 +519,33 @@ fn extract_handles_an_offset_window_that_the_stride_does_not_divide() {
         stride: 2,
     };
     assert_eq!(roi.texture_size(), (2, 2));
-    assert_eq!(extract(&src, 5, 3, &roi), vec![1, 3, 11, 13]);
+    assert_eq!(extract(&src, 5, 3, &roi), vec![4, 6, 12, 13]);
+}
+
+#[test]
+fn fine_stripes_and_checkerboards_have_their_mean_at_every_reduction() {
+    for stride in [2, 4, 8, 16, 32] {
+        let roi = Roi {
+            stride,
+            ..Roi::full(64, 64)
+        };
+        let n = (64 / stride).pow(2) as usize;
+        let coords = (0..64).flat_map(|y| (0..64).map(move |x| (x, y)));
+        let bytes: Vec<_> = coords
+            .clone()
+            .map(|(x, y)| ((x ^ y) % 2) as u8 * 255)
+            .collect();
+        let words: Vec<_> = coords
+            .clone()
+            .map(|(x, _)| (x % 2) as u16 * 65535)
+            .collect();
+        let floats: Vec<_> = coords
+            .map(|(_, y)| if y % 2 == 0 { -3.0f32 } else { 1.0 })
+            .collect();
+        assert_eq!(extract(&bytes, 64, 64, &roi), vec![128; n]);
+        assert_eq!(extract(&words, 64, 64, &roi), vec![32768; n]);
+        assert_eq!(extract(&floats, 64, 64, &roi), vec![-1.0; n]);
+    }
 }
 
 /// The output is always exactly the texture size. A short buffer is a GPU

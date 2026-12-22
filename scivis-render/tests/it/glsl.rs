@@ -346,6 +346,9 @@ fn sources_are_ascii() {
 fn per_channel_code_covers_every_channel() {
     let what = "composite.frag.glsl";
     let composite = include_str!("../../src/shaders/composite.frag.glsl");
+    // Channel zero also supplies the common dimensions, once per pixel.
+    let (setup, composite) = composite.split_once("Filter f = image_filter(").unwrap();
+    assert!(setup.contains("max(textureSize(ch_tex[0], 0), textureSize(ch_ftex[0], 0))"));
     for array in ["ch_tex[", "ch_ftex[", "ch_params["] {
         assert_every_channel(what, composite, array, "]");
     }

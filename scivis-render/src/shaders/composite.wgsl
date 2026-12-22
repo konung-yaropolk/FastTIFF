@@ -69,59 +69,89 @@ fn vs_main(@builtin(vertex_index) vertex_index: u32) -> VertexOut {
     return out;
 }
 
-fn load_texel(tex: texture_2d<u32>, uv: vec2<f32>, dims: vec2<f32>) -> f32 {
-    let coord = clamp(vec2<i32>(uv * dims), vec2<i32>(0, 0), vec2<i32>(dims) - vec2<i32>(1, 1));
-    return f32(textureLoad(tex, coord, 0).r);
+// One set of coordinates for all channels. The common half-size path is
+// four adjacent loads. At greater reductions take two mirrored pairs per
+// axis. Reflecting *integer* indices around a texel boundary pairs opposite
+// parities even at 8:1, 16:1, ... where a regular grid repeats one phase.
+struct Filter {
+    x: vec4<i32>,
+    y: vec4<i32>,
+    weight: vec2<f32>,
+    taps: i32,
+};
+
+fn image_filter(uv: vec2<f32>, footprint: vec2<f32>, dims: vec2<f32>) -> Filter {
+    let p = uv * dims;
+    let span = footprint * dims;
+    let size = max(span.x, span.y);
+    let last = vec2<i32>(dims) - 1;
+    // Avoid an extra row/column of taps from derivative roundoff.
+    if (size <= 1.001) {
+        let c = clamp(vec2<i32>(p), vec2<i32>(0), last);
+        return Filter(vec4<i32>(c.x), vec4<i32>(c.y), vec2<f32>(0.0), 1);
+    }
+    let mid = vec2<i32>(floor(p + 0.5001));
+    if (size <= 2.001) {
+        let a = clamp(mid - 1, vec2<i32>(0), last);
+        let b = clamp(mid, vec2<i32>(0), last);
+        // Blend from bilinear near native size to an exact 2x2 box at half size.
+        let weight = 0.5 + (p - vec2<f32>(mid)) * clamp(2.0 - span, vec2<f32>(0.0), vec2<f32>(1.0));
+        return Filter(vec4<i32>(a.x, b.x, 0, 0), vec4<i32>(a.y, b.y, 0, 0), weight, 2);
+    }
+    let radius = max(span, vec2<f32>(MAX_MINIFY_TAPS)) / (2.0 * MAX_MINIFY_TAPS);
+    let inner = vec2<i32>(radius + 0.001);
+    let outer = vec2<i32>(3.0 * radius + 0.001);
+    let a = clamp(mid - inner - 1, vec2<i32>(0), last);
+    let b = clamp(mid + inner, vec2<i32>(0), last);
+    let c = clamp(mid - outer - 1, vec2<i32>(0), last);
+    let d = clamp(mid + outer, vec2<i32>(0), last);
+    // Fractional zoom between 2:1 and 4:1 ramps in the outer pair.
+    let weight = clamp(1.0 - 2.0 / span, vec2<f32>(0.0), vec2<f32>(0.5));
+    return Filter(vec4<i32>(a.x, b.x, c.x, d.x), vec4<i32>(a.y, b.y, c.y, d.y), weight, 4);
 }
 
-// Returns the (averaged) sample value at `uv`. `footprint` is the UV-space size
-// of one output pixel (from screen-space derivatives). When magnifying or at
-// 1:1 the footprint is ≤ 1 texel, so it's a single crisp nearest read. When
-// minifying (zoomed out), it box-filters an NxN grid spread across the texel
-// footprint to anti-alias — the shimmer that plain nearest sampling produces on
-// shrunk images. N is capped so the per-pixel cost stays bounded.
-fn sample_channel(tex: texture_2d<u32>, uv: vec2<f32>, footprint: vec2<f32>) -> f32 {
-    let dims = vec2<f32>(textureDimensions(tex));
-    let texels = footprint * dims; // source texels covered by this output pixel
-    let n = i32(clamp(ceil(max(texels.x, texels.y)), 1.0, MAX_MINIFY_TAPS));
-    if (n <= 1) {
-        return load_texel(tex, uv, dims);
-    }
-    let fn_ = f32(n);
-    var sum = 0.0;
-    for (var i = 0; i < n; i = i + 1) {
-        for (var j = 0; j < n; j = j + 1) {
-            // Stratified offsets in [-0.5, 0.5] across the footprint.
-            let o = (vec2<f32>(f32(i), f32(j)) + 0.5) / fn_ - 0.5;
-            sum = sum + load_texel(tex, uv + o * footprint, dims);
+fn row(tex: texture_2d<u32>, f: Filter, y: i32) -> f32 {
+    let inner = f32(textureLoad(tex, vec2<i32>(f.x.x, y), 0).r) + f32(textureLoad(tex, vec2<i32>(f.x.y, y), 0).r);
+    let outer = f32(textureLoad(tex, vec2<i32>(f.x.z, y), 0).r) + f32(textureLoad(tex, vec2<i32>(f.x.w, y), 0).r);
+    return mix(inner, outer, f.weight.x);
+}
+
+fn sample_channel(tex: texture_2d<u32>, f: Filter) -> f32 {
+    if (f.taps <= 2) {
+        let a = f32(textureLoad(tex, vec2<i32>(f.x.x, f.y.x), 0).r);
+        if (f.taps == 1) {
+            return a;
         }
+        let b = f32(textureLoad(tex, vec2<i32>(f.x.y, f.y.x), 0).r);
+        let c = f32(textureLoad(tex, vec2<i32>(f.x.x, f.y.y), 0).r);
+        let d = f32(textureLoad(tex, vec2<i32>(f.x.y, f.y.y), 0).r);
+        return mix(mix(a, b, f.weight.x), mix(c, d, f.weight.x), f.weight.y);
     }
-    return sum / (fn_ * fn_);
+    let inner = row(tex, f, f.y.x) + row(tex, f, f.y.y);
+    let outer = row(tex, f, f.y.z) + row(tex, f, f.y.w);
+    return 0.25 * mix(inner, outer, f.weight.y);
 }
 
-// Float (R32F) twins of the two functions above — same box filter, but the
-// sampled value is already a float in the data's own units (no u32 cast).
-fn load_texel_f(tex: texture_2d<f32>, uv: vec2<f32>, dims: vec2<f32>) -> f32 {
-    let coord = clamp(vec2<i32>(uv * dims), vec2<i32>(0, 0), vec2<i32>(dims) - vec2<i32>(1, 1));
-    return textureLoad(tex, coord, 0).r;
+fn row_f(tex: texture_2d<f32>, f: Filter, y: i32) -> f32 {
+    let inner = textureLoad(tex, vec2<i32>(f.x.x, y), 0).r + textureLoad(tex, vec2<i32>(f.x.y, y), 0).r;
+    let outer = textureLoad(tex, vec2<i32>(f.x.z, y), 0).r + textureLoad(tex, vec2<i32>(f.x.w, y), 0).r;
+    return mix(inner, outer, f.weight.x);
 }
 
-fn sample_channel_f(tex: texture_2d<f32>, uv: vec2<f32>, footprint: vec2<f32>) -> f32 {
-    let dims = vec2<f32>(textureDimensions(tex));
-    let texels = footprint * dims;
-    let n = i32(clamp(ceil(max(texels.x, texels.y)), 1.0, MAX_MINIFY_TAPS));
-    if (n <= 1) {
-        return load_texel_f(tex, uv, dims);
-    }
-    let fn_ = f32(n);
-    var sum = 0.0;
-    for (var i = 0; i < n; i = i + 1) {
-        for (var j = 0; j < n; j = j + 1) {
-            let o = (vec2<f32>(f32(i), f32(j)) + 0.5) / fn_ - 0.5;
-            sum = sum + load_texel_f(tex, uv + o * footprint, dims);
+fn sample_channel_f(tex: texture_2d<f32>, f: Filter) -> f32 {
+    if (f.taps <= 2) {
+        let a = textureLoad(tex, vec2<i32>(f.x.x, f.y.x), 0).r;
+        if (f.taps == 1) {
+            return a;
         }
+        let b = textureLoad(tex, vec2<i32>(f.x.y, f.y.x), 0).r;
+        let c = textureLoad(tex, vec2<i32>(f.x.x, f.y.y), 0).r;
+        let d = textureLoad(tex, vec2<i32>(f.x.y, f.y.y), 0).r;
+        return mix(mix(a, b, f.weight.x), mix(c, d, f.weight.x), f.weight.y);
     }
-    return sum / (fn_ * fn_);
+    let inner = row_f(tex, f, f.y.x) + row_f(tex, f, f.y.y);
+    let outer = row_f(tex, f, f.y.z) + row_f(tex, f, f.y.w);
+    return 0.25 * mix(inner, outer, f.weight.y);
 }
 
 // A channel's value at `uv`, read from the one of its two textures that holds
@@ -137,11 +167,11 @@ fn sample_channel_f(tex: texture_2d<f32>, uv: vec2<f32>, footprint: vec2<f32>) -
 // accepts the branch whatever it can prove of `is_float`; the LUT read that
 // does need it, `textureSample` in `apply_channel`, comes after the call has
 // returned.
-fn channel_value(itex: texture_2d<u32>, ftex: texture_2d<f32>, is_float: bool, uv: vec2<f32>, footprint: vec2<f32>) -> f32 {
+fn channel_value(itex: texture_2d<u32>, ftex: texture_2d<f32>, is_float: bool, f: Filter) -> f32 {
     if (is_float) {
-        return sample_channel_f(ftex, uv, footprint);
+        return sample_channel_f(ftex, f);
     }
-    return sample_channel(itex, uv, footprint);
+    return sample_channel(itex, f);
 }
 
 fn apply_channel(value: f32, channel_index: i32, cp: ChannelParams) -> vec3<f32> {
@@ -159,7 +189,10 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     let uv = params.uv_offset + in.uv * params.uv_scale;
     // UV-space size of one output pixel — drives the minification box filter.
     // Computed in uniform control flow (derivatives must not be in a branch).
-    let footprint = fwidth(uv);
+    let footprint = fwidth(in.uv) * abs(params.uv_scale);
+    // All planes share one size. The unused texture of each pair is 1x1.
+    let dims = max(textureDimensions(ch0_tex), textureDimensions(ch0_ftex));
+    let f = image_filter(uv, footprint, vec2<f32>(dims));
 
     // Per channel, its value from the texture its kind uses (`channel_value`),
     // through its window and LUT row. Every `if` here is on a uniform, so each
@@ -167,21 +200,21 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     // as WGSL requires. Keep it so: naga does not check that in a fragment
     // shader, so neither does `tests/it/wgsl.rs`, but a browser's Tint does,
     // and refuses the module.
-    color += apply_channel(channel_value(ch0_tex, ch0_ftex, params.channels[0].is_float > 0.5, uv, footprint), 0, params.channels[0]);
+    color += apply_channel(channel_value(ch0_tex, ch0_ftex, params.channels[0].is_float > 0.5, f), 0, params.channels[0]);
     if (params.num_channels > 1u) {
-        color += apply_channel(channel_value(ch1_tex, ch1_ftex, params.channels[1].is_float > 0.5, uv, footprint), 1, params.channels[1]);
+        color += apply_channel(channel_value(ch1_tex, ch1_ftex, params.channels[1].is_float > 0.5, f), 1, params.channels[1]);
     }
     if (params.num_channels > 2u) {
-        color += apply_channel(channel_value(ch2_tex, ch2_ftex, params.channels[2].is_float > 0.5, uv, footprint), 2, params.channels[2]);
+        color += apply_channel(channel_value(ch2_tex, ch2_ftex, params.channels[2].is_float > 0.5, f), 2, params.channels[2]);
     }
     if (params.num_channels > 3u) {
-        color += apply_channel(channel_value(ch3_tex, ch3_ftex, params.channels[3].is_float > 0.5, uv, footprint), 3, params.channels[3]);
+        color += apply_channel(channel_value(ch3_tex, ch3_ftex, params.channels[3].is_float > 0.5, f), 3, params.channels[3]);
     }
     if (params.num_channels > 4u) {
-        color += apply_channel(channel_value(ch4_tex, ch4_ftex, params.channels[4].is_float > 0.5, uv, footprint), 4, params.channels[4]);
+        color += apply_channel(channel_value(ch4_tex, ch4_ftex, params.channels[4].is_float > 0.5, f), 4, params.channels[4]);
     }
     if (params.num_channels > 5u) {
-        color += apply_channel(channel_value(ch5_tex, ch5_ftex, params.channels[5].is_float > 0.5, uv, footprint), 5, params.channels[5]);
+        color += apply_channel(channel_value(ch5_tex, ch5_ftex, params.channels[5].is_float > 0.5, f), 5, params.channels[5]);
     }
 
     return vec4<f32>(clamp(color, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);

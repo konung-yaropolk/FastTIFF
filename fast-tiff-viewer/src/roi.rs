@@ -93,9 +93,8 @@ pub enum LargeImageMode {
     /// rebuilt at every intermediate resolution. Two things follow. Panning and
     /// zooming out never decode at all — the retained level already spans the
     /// frame, so it serves any view. And the coarse level is the *finest* one
-    /// that fits, usually half scale, where point-sampling a regular structure
-    /// aliases far less than the eighth or sixteenth scale a continuous scheme
-    /// picks for the same view.
+    /// that fits. At half scale each texel averages a full 2x2 cell, leaving
+    /// the GPU to filter that overview at smaller display sizes.
     ///
     /// The viewer also retains that level in RAM up to the image budget,
     /// with an additional 96 MiB limit in a browser.
@@ -184,11 +183,8 @@ pub(crate) fn preload_budget(bytes: usize) -> usize {
 /// sampling at which the whole frame fits both the device's texture limit and
 /// [`preload_budget`].
 ///
-/// Finest rather than coarsest because aliasing is the thing being avoided.
-/// Point-sampling every second pixel of a regular structure — a sensor grid, a
-/// stitched mosaic's seams — is visibly moiré-free next to sampling every
-/// sixteenth, and a level twice as fine costs four times the memory, which is
-/// what the budget is for.
+/// A finer level preserves more detail for the GPU filter. A level twice as
+/// fine costs four times the memory.
 ///
 /// Powers of two only, so the level is a clean 1/2, 1/4, 1/8 of the original.
 pub(crate) fn overview_stride(width: u32, height: u32, budget: Budget) -> u32 {
@@ -730,95 +726,98 @@ fn axis_window(v: u32, len: u32, n: u32, stride: u32, max_texels: u32, margin: u
     (start, want)
 }
 
-/// Cut a window out of a decoded plane, taking every `stride`-th sample.
-///
-/// The output is always exactly the texture size, padded with `T::default()` if
-/// the plane is shorter than its declared frame. Handing the GPU a buffer that
-/// does not match the texture is a validation failure, and validation failures
-/// here are fatal — the very thing this module exists to prevent.
-pub(crate) fn extract<T: Copy + Default>(src: &[T], width: u32, height: u32, roi: &Roi) -> Vec<T> {
-    let (tw, th) = roi.texture_size();
-    extract_sampled(
-        src,
-        width,
-        height,
-        &Sampling {
-            x: roi.x,
-            y: roi.y,
-            cols: tw,
-            rows: th,
-            x_step: roi.stride,
-            y_step: roi.stride,
-        },
-    )
+/// Raw samples during reduction into a texture-sized window. Round integers
+/// once, in a wider type. Keep floating point values in their original units.
+pub(crate) trait Sample: Copy + Default {
+    fn mean(a: Self, b: Self, c: Self, d: Self) -> Self;
 }
 
-/// A rectangle of a buffer whose two axes are sampled at **different** rates.
-///
-/// [`Roi`] cannot express this: its one `stride` is both the column spacing and
-/// the row spacing, which is right for an ordinary frame buffer and wrong for
-/// one whose rows came from a *stepped* decode. There, whole strips between the
-/// rows that were kept were never decompressed, so the surviving rows sit one
-/// strip-height apart in the buffer — while their columns were not sampled at
-/// all and are still every pixel.
-///
-/// Naming the two separately is the point. Conflating them is not a crash or an
-/// error but a picture built from the right pixels in the wrong columns, which
-/// reads as plausible image data with banding, and that is exactly the bug this
-/// type exists to make impossible to write.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Sampling {
-    /// First column of `src` to read.
-    pub x: u32,
-    /// First row of `src` to read.
-    pub y: u32,
-    /// Columns to produce.
-    pub cols: u32,
-    /// Rows to produce.
-    pub rows: u32,
-    /// Source columns between one output column and the next.
-    pub x_step: u32,
-    /// Source rows between one output row and the next.
-    pub y_step: u32,
-}
-
-/// Read `cols` x `rows` samples out of `src`, advancing `x_step` per column and
-/// `y_step` per row.
-///
-/// Anything the source runs short of comes back as `T::default()`, so the result
-/// is always exactly `cols * rows` and every row starts at the same column — a
-/// short source leaves a black edge rather than a sheared picture.
-pub(crate) fn extract_sampled<T: Copy + Default>(
-    src: &[T],
-    width: u32,
-    height: u32,
-    s: &Sampling,
-) -> Vec<T> {
-    let (cols, rows) = (s.cols as usize, s.rows as usize);
-    let want = cols * rows;
-    let (w, h) = (width as usize, height as usize);
-    let (xs, ys) = (s.x_step.max(1) as usize, s.y_step.max(1) as usize);
-    let mut out: Vec<T> = Vec::with_capacity(want);
-
-    for ty in 0..rows {
-        let sy = s.y as usize + ty * ys;
-        if sy >= h {
-            break;
-        }
-        let start = sy * w + s.x as usize;
-        // The last sample this row contributes, so the slice covers exactly the
-        // texels wanted and `step_by` does the rest.
-        let end = (start + cols.saturating_sub(1) * xs + 1).min(src.len());
-        let Some(row) = src.get(start..end) else {
-            break;
-        };
-        let before = out.len();
-        out.extend(row.iter().step_by(xs).copied());
-        // A row that ran short leaves a ragged edge; square it off so every row
-        // starts at the same column.
-        out.resize(before + cols, T::default());
+impl Sample for u8 {
+    fn mean(a: Self, b: Self, c: Self, d: Self) -> Self {
+        ((a as u16 + b as u16 + c as u16 + d as u16 + 2) >> 2) as u8
     }
-    out.resize(want, T::default());
+}
+
+impl Sample for u16 {
+    fn mean(a: Self, b: Self, c: Self, d: Self) -> Self {
+        ((a as u32 + b as u32 + c as u32 + d as u32 + 2) >> 2) as u16
+    }
+}
+
+impl Sample for f32 {
+    fn mean(a: Self, b: Self, c: Self, d: Self) -> Self {
+        (a * 0.25 + b * 0.25) + (c * 0.25 + d * 0.25)
+    }
+}
+
+/// Two symmetric samples near the quarter points. On a power-of-two
+/// footprint these always have opposite parity. At 1/2 they cover every
+/// pixel. A partial cell at an image edge uses just its own pixels.
+pub(crate) fn pair(size: u32) -> [u32; 2] {
+    let inset = size / 4;
+    [inset, size - 1 - inset]
+}
+
+/// Cut a window out of a contiguous plane.
+pub(crate) fn extract<T: Sample>(src: &[T], width: u32, height: u32, roi: &Roi) -> Vec<T> {
+    extract_rows(roi, |y| {
+        if y >= height {
+            return &[];
+        }
+        let start = y as usize * width as usize;
+        src.get(start..)
+            .map_or(&[], |row| &row[..row.len().min(width as usize)])
+    })
+}
+
+/// Filter during the mandatory cut, before dropping samples the GPU will
+/// never see. The row lookup takes source coordinates even when the decoder
+/// has skipped strips. A short plane is padded to the exact upload size.
+pub(crate) fn extract_rows<'a, T: Sample + 'a>(roi: &Roi, row: impl Fn(u32) -> &'a [T]) -> Vec<T> {
+    let (tw, th) = roi.texture_size();
+    if roi.w == 0 || roi.h == 0 {
+        return vec![T::default(); tw as usize * th as usize];
+    }
+    let stride = roi.stride.max(1);
+    let mut out = Vec::with_capacity(tw as usize * th as usize);
+    let line = |y| {
+        let data = row(y);
+        let start = (roi.x as usize).min(data.len());
+        &data[start..(start + roi.w as usize).min(data.len())]
+    };
+    for ty in 0..th {
+        let y = ty * stride;
+        if stride == 1 {
+            out.extend_from_slice(line(roi.y + y));
+        } else {
+            let [top, bottom] = pair(stride.min(roi.h - y));
+            let a = line(roi.y + y + top);
+            let b = line(roi.y + y + bottom);
+            // Keep the common 2x2 case contiguous and easy to vectorize.
+            if stride == 2 {
+                out.extend(
+                    a.as_chunks::<2>()
+                        .0
+                        .iter()
+                        .zip(b.as_chunks::<2>().0)
+                        .map(|(&[a, b], &[c, d])| T::mean(a, b, c, d)),
+                );
+            } else {
+                let [left, right] = pair(stride).map(|x| x as usize);
+                out.extend(
+                    a.chunks_exact(stride as usize)
+                        .zip(b.chunks_exact(stride as usize))
+                        .map(|(a, b)| T::mean(a[left], a[right], b[left], b[right])),
+                );
+            }
+            let rem = roi.w % stride;
+            if rem != 0 && a.len() == roi.w as usize && b.len() == a.len() {
+                let [left, right] = pair(rem).map(|x| (roi.w - rem + x) as usize);
+                out.push(T::mean(a[left], a[right], b[left], b[right]));
+            }
+        }
+        out.resize((ty + 1) as usize * tw as usize, T::default());
+    }
     out
 }
 
