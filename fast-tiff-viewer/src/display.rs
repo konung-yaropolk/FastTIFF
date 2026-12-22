@@ -429,9 +429,10 @@ impl Display {
         }
     }
 
-    /// Widen channel `c`'s slider track to hold `seen`, finite values of it
+    /// Widen channel `c`'s slider track, and the data range measured of it
+    /// (`ChannelSettings::active_bounds`), to hold `seen`, finite values of it
     /// shown: the range of a plane a view uploaded, or of a volume. Returns
-    /// whether the track moved.
+    /// whether either moved.
     ///
     /// The track of a float channel of integers or half floats starts as what
     /// of its data the opening scan read, which says nothing of a later frame:
@@ -444,17 +445,27 @@ impl Display {
     /// or 16-bit channel's spans its type already, and one of 32- or 64-bit
     /// floats keeps the opening scan's, as it always has.
     ///
+    /// The measured range grows with it, since what is shown is data
+    /// measured: with "Show active range only", where the histogram and the
+    /// sliders span the measured range, they reach such a frame too. It lies
+    /// inside the track, which a window set past the data widens as well
+    /// ([`set_window`](Self::set_window)), so a frame can widen the measured
+    /// range alone, and that is what is checked.
+    ///
     /// No revision moves: nothing decoded depends on the track. The
-    /// histograms do, which are binned over it, and their key holds it
-    /// ([`crate::histogram`]), so they are binned again over the new one.
+    /// histograms do, which are binned over it or over the measured range,
+    /// and their key holds the one binned over ([`crate::histogram`]), so they
+    /// are binned again over the new one.
     pub(crate) fn widen_bounds(&mut self, c: usize, seen: Window) -> bool {
         match self.settings.get_mut(c) {
             Some(s)
                 if s.units.track_grows()
                     && seen.lo.is_finite()
                     && seen.hi.is_finite()
-                    && !(s.bounds.contains(seen.lo) && s.bounds.contains(seen.hi)) =>
+                    && !(s.active_bounds.contains(seen.lo)
+                        && s.active_bounds.contains(seen.hi)) =>
             {
+                s.active_bounds = s.active_bounds.union(seen);
                 s.bounds = s.bounds.union(seen);
                 true
             }

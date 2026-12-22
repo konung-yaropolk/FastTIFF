@@ -145,9 +145,9 @@ fn a_window_end_just_below_zero_reads_zero() {
     assert_eq!(format_calibrated(None, -0.3, false), "-0.30");
 }
 
-/// A window past the track is drawn where it is, the track widened to hold
-/// it, and not moved into the track: a slider that is not dragged changes no
-/// window, wherever the viewer put it.
+/// A window past the track is drawn at the track's end and not moved into the
+/// track: a slider that is not dragged changes no window, wherever the viewer
+/// put it, as with the active range a window wider than the track it shows.
 #[test]
 fn a_window_past_the_track_is_left_where_it_is() {
     let ctx = egui::Context::default();

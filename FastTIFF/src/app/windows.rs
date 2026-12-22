@@ -30,6 +30,7 @@ pub(super) struct WindowId(&'static str);
 
 /// What a pop-up may read and edit while it is drawn.
 pub(super) struct Host<'a> {
+    pub(super) active_range_only: &'a mut bool,
     /// Everything that isn't GUI: the document, its display, the 3D view and
     /// the user's preferences for it.
     pub(super) core: &'a mut Viewer,

@@ -52,6 +52,7 @@ fn probes(drawn: &Rc<RefCell<Vec<&'static str>>>) -> Windows {
 fn show(windows: &mut Windows) {
     let mut core = Viewer::new();
     let mut host = Host {
+        active_range_only: &mut true,
         core: &mut core,
         generation: 0,
     };

@@ -393,8 +393,10 @@ struct MovieSync {
     /// The textures were filled with the frame on screen: a decode failure
     /// said of an earlier one no longer applies.
     shown: bool,
-    /// A float channel's slider track grew to hold what was shown: the
-    /// frontend draws it, and its histograms are binned again over it.
+    /// A float channel's slider track, or its measured range, grew to hold
+    /// what was shown: the frontend draws it, and the histograms are binned
+    /// again over the shared track it moved (the union of the measured
+    /// ranges with "Show active range only" on, of the tracks with it off).
     widened: bool,
 }
 
@@ -783,10 +785,15 @@ fn sync_movie<R: ImageRenderer>(
 /// to go back to the worker.
 fn keep_read_ahead_histograms(loaded: &mut Document, ready: &mut PrefetchResult, bin_here: bool) {
     let mut histograms = std::mem::take(&mut ready.histograms);
-    // Binned over the track as it was asked for: one a frame shown since has
-    // widened would be held as if it were binned over the new one.
-    let track = histogram::shared_track(loaded);
-    histograms.retain(|h| (h.lo, h.hi) == (track.lo, track.hi));
+    // A range change can land while the worker is binning the next frame:
+    // the active range switched on or off, or a track a frame shown since has
+    // widened.
+    if let Some(first) = histograms.first() {
+        let track = histogram::shared_track(loaded);
+        if (first.lo, first.hi) != (track.lo, track.hi) {
+            histograms.clear();
+        }
+    }
     let channels = &ready.channels;
     if histograms.is_empty() && !bin_here {
         return;

@@ -1090,6 +1090,8 @@ pub struct ViewerApp {
     /// The pop-up windows — metadata, histogram, render settings — and which
     /// are open.
     windows: Windows,
+    /// Shared by Contrast Settings and the main scrub bar across files.
+    active_range_only: bool,
     /// What the frames between need to remember about the 3D view.
     volume_ui: VolumeUi,
     /// A plugin's animation of the 3D view, playing or being recorded. See
@@ -1228,6 +1230,7 @@ impl ViewerApp {
             notices_aside: None,
             sync_inputs: FrameInputs::default(),
             windows: Windows::new(),
+            active_range_only: true,
             volume_ui: VolumeUi::default(),
             animation: Default::default(),
         }
@@ -2575,6 +2578,7 @@ impl ViewerApp {
     fn popups(&mut self, ctx: &egui::Context) {
         let mut host = windows::Host {
             generation: self.document_generation(),
+            active_range_only: &mut self.active_range_only,
             core: &mut self.core,
         };
         self.windows.show(ctx, &mut host);

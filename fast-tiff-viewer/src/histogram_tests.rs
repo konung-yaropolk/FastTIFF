@@ -97,6 +97,33 @@ fn an_empty_display_histograms_to_nothing_rather_than_panicking() {
 }
 
 #[test]
+fn active_range_rebins_on_a_stable_shared_axis() {
+    let mut stack = movie(2, 1);
+    let full = Window::new(0.0, 65535.0);
+    assert_eq!(shared_track(&stack), full);
+    show(&mut stack);
+    crate::DocumentMut::new(&mut stack).set_active_range_only(true);
+    assert!(stack.histograms().shown(&stack).is_empty());
+    let high = (0..W * H).map(|i| i * 37 % 5000).max().unwrap();
+    let active = Window::new(0.0, (7000 + high) as f32);
+    assert_eq!(shared_track(&stack), active);
+    assert_eq!(complete(&mut stack, true), 2);
+    let hists = stack.histograms().shown(&stack);
+    assert_eq!(hists[0].bins[0], 3);
+    assert!(hists[1].bins[BINS - 1] > 0);
+    assert!(hists.iter().all(|h| (h.lo, h.hi) == active.into()));
+
+    let edited = Window::new(50.0, 60000.0);
+    stack.display.set_window(0, edited);
+    assert_eq!(complete(&mut stack, true), 0);
+    assert_eq!(shared_track(&stack), active);
+    crate::DocumentMut::new(&mut stack).set_active_range_only(false);
+    assert_eq!(shared_track(&stack), full);
+    assert_eq!(stack.display.settings()[0].window, edited);
+    assert_eq!(complete(&mut stack, true), 2);
+}
+
+#[test]
 fn the_held_histograms_equal_a_whole_frame_decode() {
     for mut stack in [movie(3, 2), rgb(2)] {
         stack.display.set_enabled(1, false);

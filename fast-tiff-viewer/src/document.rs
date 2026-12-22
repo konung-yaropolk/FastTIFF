@@ -45,13 +45,24 @@ pub struct ChannelSettings {
     /// Whether the channel is composited. A disabled channel is not decoded
     /// for the frame on screen.
     pub enabled: bool,
-    /// The slider track, and what the histograms are binned over: an 8- or
-    /// 16-bit integer channel's spans its sample type; a float channel's the
-    /// opening scan's range of its data, which for a channel of 32- or 64-bit
-    /// integers or of half floats is widened by every plane and volume shown
-    /// since ([`SampleUnits::track_grows`]). Every track holds the window,
-    /// wherever it is set ([`DisplayMut::set_window`]).
+    /// The full slider track: an 8- or 16-bit integer channel's spans its
+    /// sample type; a float channel's the opening scan's range of its data,
+    /// which for a channel of 32- or 64-bit integers or of half floats is
+    /// widened by every plane and volume shown since
+    /// ([`SampleUnits::track_grows`]). Every track holds the window, wherever
+    /// it is set ([`DisplayMut::set_window`]). What the sliders span, and the
+    /// histograms are binned over, with "Show active range only" off; with it
+    /// on (the app's default), they span the union of the channels'
+    /// [`active_bounds`](Self::active_bounds) instead
+    /// ([`histogram::shared_track`](crate::histogram::shared_track)).
     pub bounds: Window,
+    /// Sample range measured when the channel opened, independent of later edits.
+    /// A channel whose track grows ([`SampleUnits::track_grows`]) adds every
+    /// plane and volume shown since, as its track does; a window set past the
+    /// data widens only the track. The union of the channels' is what the
+    /// sliders span, and the histograms are binned over, with "Show active
+    /// range only" on.
+    pub active_bounds: Window,
     /// The window this channel started with — what the file asked for, or what
     /// was derived for it when no window was declared.
     ///
@@ -85,6 +96,7 @@ impl ChannelSettings {
             window,
             enabled: true,
             bounds: window,
+            active_bounds: window,
             initial: window,
             units,
         }
@@ -628,6 +640,11 @@ impl std::ops::Deref for DocumentMut<'_> {
 }
 
 impl<'a> DocumentMut<'a> {
+    /// Choose the measured channel range or the full slider bounds for binning.
+    pub fn set_active_range_only(&mut self, active: bool) {
+        self.doc.services.histograms.active_range_only = active;
+    }
+
     pub(crate) fn new(doc: &'a mut Document) -> Self {
         DocumentMut { doc }
     }

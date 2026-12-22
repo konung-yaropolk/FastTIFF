@@ -86,9 +86,10 @@ const DISABLED_HANDLE_OPACITY: f32 = 1.0;
 const HANDLE_RADIUS: f32 = 6.0;
 
 /// A two-handle horizontal range slider editing `(min, max)` along the
-/// inclusive track `[lo, hi]`, widened to hold them where they lie past it
-/// (all in the file's own sample units, as the viewer holds every window — see
-/// `fast_tiff_viewer::SampleUnits`). The handles can't cross. `salt`
+/// inclusive track `[lo, hi]` (all in the file's own sample units, as the
+/// viewer holds every window — see `fast_tiff_viewer::SampleUnits`). A value
+/// past the track is drawn at its end and kept until a handle is dragged: a
+/// slider changes a window only by being dragged. The handles can't cross. `salt`
 /// disambiguates the interaction ids when several sliders share a parent
 /// (e.g. one per channel). `tint`, when set, colors the selected span
 /// with the channel's display color (composite/RGB or pseudocolor); otherwise
@@ -119,14 +120,8 @@ pub(super) fn range_slider(
     tint: Option<Color32>,
     enabled: bool,
 ) -> egui::Rect {
-    // A window past the track widens the track drawn rather than being moved
-    // into it: a slider changes a window only by being dragged, and the
-    // viewer's tracks hold their windows anyway. Ordered, defensively.
-    let (lo, hi) = (
-        if min.is_finite() { lo.min(*min) } else { lo },
-        if max.is_finite() { hi.max(*max) } else { hi },
-    );
-    *max = (*max).max(*min);
+    // Only clamp the painted positions. Switching to the measured range
+    // must preserve a wider contrast window until the user edits it.
     let height = 18.0;
     let (rect, _) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
     let span = (hi - lo).max(f32::EPSILON);
@@ -180,7 +175,9 @@ pub(super) fn range_slider(
                 if let Some(p) = resp.interact_pointer_pos() {
                     let v = v_of(p.x);
                     let held = ui.data(|d| d.get_temp::<bool>(drag_id));
-                    if let Some(moving) = dragged_handle(*min, *max, v, held, is_max) {
+                    if let Some(moving) =
+                        dragged_handle((*min).clamp(lo, hi), (*max).clamp(lo, hi), v, held, is_max)
+                    {
                         ui.data_mut(|d| d.insert_temp(drag_id, moving));
                         // The handle being dragged goes exactly where the
                         // pointer is, and shoves the other along ahead of it
@@ -422,10 +419,12 @@ fn contrast_row(
 /// `track` overrides the range each slider spans. By default a channel's
 /// slider spans its own `ChannelSettings::bounds`, which gives the finest drag
 /// resolution per channel. Pass `Some` to put every channel on one common
-/// range instead: the histogram window does, so that a handle's position means
-/// the same thing as a position on the plot above it. A track only places the
-/// handles, so an override never alters a value. Like every window here, it is
-/// in the file's own sample units.
+/// range instead: the histogram window always passes the shared track
+/// (`histogram::shared_track`), so that a handle's position means the same
+/// thing as a position on the plot above it, and the scrub bar passes it too
+/// with "Show active range only" on, when it is the union of the channels'
+/// measured ranges (`ChannelSettings::active_bounds`).
+/// Like every window here, it is in the file's own sample units.
 ///
 /// Returns the horizontal span the sliders were drawn across, so a caller can
 /// align a plot with the track underneath it. `None` when no slider was drawn:
@@ -582,7 +581,7 @@ pub(super) fn contrast_controls(
 pub(super) fn histogram_button(ui: &mut egui::Ui) -> egui::Response {
     let resp = ui
         .add_sized(egui::vec2(24.0, 18.0), egui::Button::new(""))
-        .on_hover_text("Channel histogram and contrast");
+        .on_hover_text("Contrast Settings — channel histogram and contrast");
     let color = ui.style().interact(&resp).fg_stroke.color;
     let r = resp.rect.shrink2(egui::vec2(6.0, 5.0));
     // Three bars, uneven heights — a histogram at a glance rather than a

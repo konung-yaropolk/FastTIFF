@@ -561,6 +561,44 @@ fn a_lone_bright_pixel_widens_the_track() {
     }
 }
 
+/// With "Show active range only" on, the histogram and the sliders span the
+/// data measured, and for a channel whose track grows that grows with what is
+/// shown as the track does: frame 1, a hundred times brighter than the frame
+/// the channel opened on, is binned over a measured range that reaches it,
+/// and Auto shows it. A window set past the data widens the track only, so
+/// the measured range stays the data's, and clearing the option shows the
+/// track with the window in it.
+#[test]
+fn the_active_range_of_a_growing_track_grows_with_what_is_shown() {
+    use crate::histogram::shared_track;
+    let mut viewer = two_spans_viewer(ViewMode::Movie);
+    let mut doc = viewer.document_mut().expect("open");
+    doc.set_active_range_only(true);
+    doc.display_mut().set_window(0, Window::new(-500.0, 2000.0));
+    let s = doc.display().settings()[0];
+    assert_eq!(s.active_bounds, Window::new(0.0, 1000.0), "the data");
+    assert_eq!(s.bounds, Window::new(-500.0, 2000.0), "holds the window");
+    assert_eq!(shared_track(&doc), s.active_bounds);
+
+    let mut gpu = Recorder::default();
+    show(&mut viewer, &mut gpu, 0);
+    show(&mut viewer, &mut gpu, 1);
+    let mut doc = viewer.document_mut().expect("open");
+    let s = doc.display().settings()[0];
+    assert_eq!(s.active_bounds, Window::new(0.0, 100_000.0));
+    assert_eq!(s.bounds, Window::new(-500.0, 100_000.0));
+    let hists = doc.histograms().shown(&doc).to_vec();
+    assert_eq!(hists.len(), 1, "binned again over the measured range");
+    assert_eq!((hists[0].lo, hists[0].hi), (0.0, 100_000.0));
+    assert_eq!(hists[0].bins, binned(&doc, 1), "the texture's histogram");
+    doc.display_mut().auto_contrast(&hists);
+    let w = doc.display().settings()[0].window;
+    assert!(w.lo < 1000.0 && w.hi > 95_000.0, "auto: {w:?}");
+
+    doc.set_active_range_only(false);
+    assert_eq!(shared_track(&doc), Window::new(-500.0, 100_000.0));
+}
+
 /// The fold a growing track is widened by is the finite range of every value,
 /// whatever the length, wherever an infinity or a NaN lies.
 #[test]

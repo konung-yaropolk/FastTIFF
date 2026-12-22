@@ -701,8 +701,12 @@ fn build_one(tiff: &TiffStack, c: usize, channels: usize) -> ChannelSettings {
             .map(|range| units.window_from_imagej(range))
             .or(data)
             .unwrap_or_else(|| units.full_range());
+        let bounds = slider_bounds(window, data, frame);
         ChannelSettings {
-            bounds: slider_bounds(window, data, frame),
+            bounds,
+            active_bounds: data
+                .filter(|r| r.lo.is_finite() && r.hi.is_finite() && r.hi > r.lo)
+                .unwrap_or(bounds),
             ..ChannelSettings::new(window, units)
         }
     }
@@ -723,12 +727,13 @@ impl Display {
             let Some(fitted) = auto_window(h) else {
                 continue;
             };
-            // The histogram spans the union of every channel track, so a
-            // window fitted on it can reach a bin past an integer channel's
-            // type, which its track spans: clamped back into it. A float
-            // channel's track is only what of its data has been seen, and the
-            // fit is to the frame on screen, so it stands, and the track
-            // widens to hold it (`set_window`).
+            // The histogram spans the shared track, the union of every
+            // channel's track (or, with the active range on, of every
+            // channel's measured range), so a window fitted on it can reach a
+            // bin past an integer channel's type, which its track spans:
+            // clamped back into it. A float channel's track is only what of
+            // its data has been seen, and the fit is to the frame on screen,
+            // so it stands, and the track widens to hold it (`set_window`).
             let mut window = match float {
                 true => fitted,
                 false => fitted.clamp_to(bounds),
