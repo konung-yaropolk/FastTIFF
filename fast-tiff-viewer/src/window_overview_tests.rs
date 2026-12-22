@@ -52,6 +52,7 @@ fn built(r: Roi, bytes: usize) -> Built {
         roi: r,
         channels: vec![0],
         planes: vec![Decoded::U8(vec![0; bytes])],
+        ranges: Vec::new(),
     }
 }
 
@@ -131,6 +132,7 @@ fn the_cap_counts_bytes_rather_than_samples() {
         roi: whole,
         channels: vec![0],
         planes: vec![Decoded::F32(vec![0.0; samples])],
+        ranges: Vec::new(),
     };
     assert!(
         Overview::capture(float, W, H, REV, OVERVIEW_MAX_BYTES).is_none(),

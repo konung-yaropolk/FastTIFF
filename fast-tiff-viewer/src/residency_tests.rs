@@ -62,6 +62,7 @@ fn overview_of(stack: &Document) -> Overview {
         planes: (0..2)
             .map(|_| Decoded::U16(vec![7; (tw * th) as usize]))
             .collect(),
+        ranges: Vec::new(),
     };
     Overview::capture(built, W, H, stack.display.revision(), usize::MAX).expect("spans the frame")
 }

@@ -14,9 +14,10 @@ use crate::bandcache::{self, BandCache};
 use crate::display::Revision;
 use crate::prefetch::{decode_jobs, ChannelBufs, ChannelJob, Decoded, ReadScratch, Samples};
 use crate::roi::{self, Roi};
+use crate::units::Window;
 use crate::worker::{CancelToken, Cancelled, LatestWorker, Unclaimed};
 use fast_tiff_lib::{Crop, FrameInfo, TiffStack};
-use scivis_render::ChannelKind;
+use scivis_render::{ChannelKind, MAX_CHANNELS};
 use std::sync::Arc;
 
 /// How many strips to step over when sampling at `stride`, or `None` when
@@ -370,6 +371,20 @@ pub(crate) struct Built {
     /// revision's question (see [`WindowWorker::take_matching`]).
     pub channels: Vec<usize>,
     pub planes: Vec<Decoded>,
+    /// The finite range of each plane, by plane, when the window worker
+    /// folded it while it held the planes ([`WindowWorker::request`]'s
+    /// `fold`): `Some(None)` when no value of it is finite. `None`, or no
+    /// entry, for a plane not folded: of a channel whose track does not grow,
+    /// or of a window built on the interface thread, which folds what it
+    /// uploads.
+    pub ranges: Vec<Option<Option<Window>>>,
+}
+
+impl Built {
+    /// What [`ranges`](Self::ranges) holds of plane `i`.
+    pub(crate) fn range(&self, i: usize) -> Option<Option<Window>> {
+        self.ranges.get(i).copied().flatten()
+    }
 }
 
 /// The most RAM a retained overview may occupy.
@@ -493,6 +508,9 @@ struct Job {
     /// Whether the requester decodes in parallel: the worker decodes the
     /// window the way the view would have.
     parallel: bool,
+    /// The display channels whose planes' finite range to fold once built
+    /// ([`Built::ranges`]).
+    fold: [bool; MAX_CHANNELS],
 }
 
 /// Builds windows on a thread of its own, so the interface keeps drawing while
@@ -542,12 +560,31 @@ impl WindowWorker {
                     cancel,
                     &mut scratch,
                 ) {
-                    Ok(planes) => Some(Built {
-                        frame_index: *frame_index,
-                        roi: *roi,
-                        channels: job.jobs.iter().map(|j| j.channel).collect(),
-                        planes,
-                    }),
+                    Ok(planes) => {
+                        // Folded here, while the planes are in hand, rather
+                        // than by the interface thread as it uploads them: a
+                        // window is up to twice the view across each axis,
+                        // some 33 million samples a channel at full
+                        // resolution on a 4K panel, about 12 ms of folding.
+                        let ranges = job
+                            .jobs
+                            .iter()
+                            .zip(&planes)
+                            .map(|(j, plane)| match plane {
+                                Decoded::F32(values) if job.fold.get(j.channel) == Some(&true) => {
+                                    Some(crate::channels::shown_range(values))
+                                }
+                                _ => None,
+                            })
+                            .collect();
+                        Some(Built {
+                            frame_index: *frame_index,
+                            roi: *roi,
+                            channels: job.jobs.iter().map(|j| j.channel).collect(),
+                            planes,
+                            ranges,
+                        })
+                    }
                     Err(e) if e.is::<Cancelled>() => None,
                     Err(e) => {
                         log::warn!("window worker: {e:#}");
@@ -558,22 +595,27 @@ impl WindowWorker {
         LatestWorker::spawn("fasttiff-window", Unclaimed::Keep, build).map(WindowWorker)
     }
 
-    /// Ask for a window of `jobs`, built under display `revision`. Fire and
-    /// forget: a request for a different window (or under another revision)
-    /// cancels the one in progress, and the same one again is ignored while it
-    /// is still pending.
+    /// Ask for a window of `jobs`, built under display `revision`, and the
+    /// finite range of each plane of the display channels `fold` selects
+    /// folded with it ([`Built::ranges`]): those whose slider track grows, so
+    /// that the interface thread, which widens the track, does not pass over
+    /// every value of the window. Fire and forget: a request for a different
+    /// window (or under another revision) cancels the one in progress, and the
+    /// same one again is ignored while it is still pending, `fold` included.
     pub(crate) fn request(
         &self,
         frame_index: usize,
         roi: Roi,
         revision: Revision,
         jobs: Vec<ChannelJob>,
+        fold: [bool; MAX_CHANNELS],
     ) {
         self.0.request(
             (frame_index, roi, revision),
             Job {
                 jobs,
                 parallel: fast_tiff_lib::parallel_decode_enabled(),
+                fold,
             },
         );
     }

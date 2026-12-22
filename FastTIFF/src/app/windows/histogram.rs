@@ -203,7 +203,7 @@ fn histogram_window(
         ui.separator();
         ui.horizontal_wrapped(|ui| {
             if ui.checkbox(active_range_only, "Show active range only")
-                .on_hover_text("Use the minimum and maximum measured at opening (and, for 32- and 64-bit integers and half floats, in every frame and 3D volume shown since) for the histogram and both contrast controls. Clear to show the full range.")
+                .on_hover_text("Use the minimum and maximum measured at opening (and, for float data and 32- or 64-bit integers, in every frame and 3D volume shown since) for the histogram and both contrast controls. Clear to show the full range.")
                 .changed()
             {
                 loaded.set_active_range_only(*active_range_only);

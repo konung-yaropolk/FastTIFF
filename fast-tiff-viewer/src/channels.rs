@@ -122,9 +122,21 @@ pub(crate) fn finite_range(values: &[f32]) -> Option<(f32, f32)> {
 /// bright pixel included. Folded in sixteen lanes without a branch, which the
 /// compiler turns into vector min and max: 0.09 ms for a 512 x 512 plane and
 /// 1.5 ms for 2048 x 2048, from memory, against 0.45 and 7 ms folded one
-/// value at a time. The read-ahead folds the frames it decodes on its own
-/// thread (`prefetch::Request::ranges`).
+/// value at a time. Folded on the thread that holds the plane: during
+/// playback the read-ahead's worker folds the frames it reads ahead, decoded
+/// or read in place (`prefetch::Request::ranges`), and the window worker the
+/// windows of a frame past the texture limit it builds (`window::Built::ranges`);
+/// the interface thread folds only what it decodes or assembles itself (a
+/// scrub, playback that has fallen behind into parallel decode, the first
+/// window of a frame past the texture limit, a build without threads).
+///
+/// The web build has no threads, so there every frame shown is folded on the
+/// one thread, and it is compiled without `simd128`, so the lanes are
+/// scalar: 5.8 ms for 2048 x 2048 in a browser, against 1.5 ms built with
+/// `simd128`. Accepted: it is what makes a frame's values reachable there.
 pub(crate) fn shown_range(values: &[f32]) -> Option<Window> {
+    #[cfg(test)]
+    FOLDS.with(|f| f.set(f.get() + 1));
     const LANES: usize = 16;
     let mut lo = [f32::INFINITY; LANES];
     let mut hi = [f32::NEG_INFINITY; LANES];
@@ -210,6 +222,8 @@ fn scan_for_contrast<T: Copy>(
 ) -> Option<((f32, f32), T)> {
     let mut first = None;
     for idx in probes(tiff.frames.len(), channel, step) {
+        #[cfg(test)]
+        MEASURED.with(|m| m.borrow_mut().push(idx));
         let Some(((lo, hi), with)) = measure(idx) else {
             continue;
         };
@@ -219,6 +233,18 @@ fn scan_for_contrast<T: Copy>(
         first = first.or(Some(((lo, hi), with)));
     }
     first.map(|((lo, hi), with)| ((lo, if hi > lo { hi } else { above(lo) }), with))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Every IFD [`scan_for_contrast`] has measured on this thread, in order:
+    /// what a test reads to see that an open looks at each probe once.
+    pub(crate) static MEASURED: std::cell::RefCell<Vec<usize>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    /// How many planes [`shown_range`] has folded on this thread: what a test
+    /// reads to see that the interface thread took the range a worker folded
+    /// rather than folding the plane again.
+    pub(crate) static FOLDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// The IFDs [`PROBES`] names for channel `channel` of a file of `total`, whose
@@ -495,8 +521,8 @@ pub fn shift_sync(settings: &mut [ChannelSettings], before: &[Window]) {
 
 /// Sliders of 8- and 16-bit integers span the stored sample type. Float
 /// sliders, and those of the 32- and 64-bit integers shown as floats, span
-/// the measured data, and those of integers and half floats grow as more of
-/// it is shown ([`Display::widen_bounds`]): a track of a 32-bit type's four
+/// the measured data, and grow as more of it is shown
+/// ([`Display::widen_bounds`]): a track of a 32-bit type's four
 /// billion values would put data counting to a few hundred in the width of
 /// one pixel, and the histogram auto contrast fits its window to, binned over
 /// the track, in its first bin. Include the opening window so its handles are

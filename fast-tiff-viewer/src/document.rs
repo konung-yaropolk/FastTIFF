@@ -46,14 +46,13 @@ pub struct ChannelSettings {
     /// for the frame on screen.
     pub enabled: bool,
     /// The full slider track: an 8- or 16-bit integer channel's spans its
-    /// sample type; a float channel's the opening scan's range of its data,
-    /// which for a channel of 32- or 64-bit integers or of half floats is
-    /// widened by every plane and volume shown since
-    /// ([`SampleUnits::track_grows`]). Every track holds the window, wherever
-    /// it is set ([`DisplayMut::set_window`]). What the sliders span, and the
-    /// histograms are binned over, with "Show active range only" off; with it
-    /// on (the app's default), they span the union of the channels'
-    /// [`active_bounds`](Self::active_bounds) instead
+    /// sample type; a float channel's, of floats or of 32- or 64-bit
+    /// integers, the opening scan's range of its data, widened by every plane
+    /// and volume shown since ([`SampleUnits::track_grows`]). Every track
+    /// holds the window, wherever it is set ([`DisplayMut::set_window`]).
+    /// What the sliders span, and the histograms are binned over, with "Show
+    /// active range only" off; with it on (the app's default), they span the
+    /// union of the channels' [`active_bounds`](Self::active_bounds) instead
     /// ([`histogram::shared_track`](crate::histogram::shared_track)).
     pub bounds: Window,
     /// Sample range measured when the channel opened, independent of later edits.

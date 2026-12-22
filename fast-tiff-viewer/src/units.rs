@@ -77,8 +77,8 @@ pub(crate) const UNORM16_MAX: f32 = u16::MAX as f32;
 /// spans, but its voxels and the mips over them stay finite.
 const INTEGER_VOLUME_SPAN: f32 = 4_294_967_296.0 / 65_504.0;
 
-/// The largest finite half float: what a value of a channel of 64-bit
-/// integers past it is stored as in a half-float volume.
+/// The largest finite half float: what a finite value past it is stored as
+/// in a half-float volume ([`SampleUnits::volume_limit`]).
 const LARGEST_HALF: f32 = 65_504.0;
 
 /// A contrast window, in the file's own sample units: `lo` is shown black and
@@ -295,17 +295,12 @@ impl SampleUnits {
     }
 
     /// Whether the channel's slider track grows to hold the planes shown
-    /// ([`Display::widen_bounds`](crate::display::Display::widen_bounds)): a
-    /// float channel's of integers or of half floats, whose track starts as
-    /// the opening scan's range of one plane. Not an 8- or 16-bit channel's,
-    /// whose track is its type; nor one of 32- or 64-bit floats, whose track
-    /// stays the opening scan's, as it always has, so that showing a frame
-    /// of them costs what it did.
+    /// ([`Display::widen_bounds`](crate::display::Display::widen_bounds)):
+    /// every float channel's, of floats of any depth or of 32- or 64-bit
+    /// integers, whose track starts as the opening scan's range of one plane.
+    /// Not an 8- or 16-bit channel's, whose track is its type.
     pub fn track_grows(self) -> bool {
-        matches!(
-            self.texture,
-            Texture::Float { values, .. } if values != FloatValues::Floats
-        )
+        matches!(self.texture, Texture::Float { .. })
     }
 
     /// How the channel's 3D volume is stored, of the kinds a renderer
@@ -325,20 +320,24 @@ impl SampleUnits {
 
     /// The largest magnitude the channel's normalized values are stored at in
     /// a volume of `format` ([`volume_affine`](Self::volume_affine)), past
-    /// which they saturate: the largest half float, for a channel of 64-bit
-    /// integers in a half-float volume, which would otherwise hold a value
-    /// past it as infinite, and every mip over it with it. `None` where
-    /// nothing needs it: every 32-bit integer fits its span, and a float that
-    /// is infinite in the file is infinite in the volume.
+    /// which they saturate: the largest half float, in a half-float volume,
+    /// for a channel of 64-bit integers, of floats or of half floats. Each is
+    /// normalized over a span its values can run more than 65504 times past
+    /// (a float's over its opening plane's, which may be narrow), and a half
+    /// float would hold such a value as infinite, every mip over it with it,
+    /// and the brick maximum the slider track is widened to in 3D would be
+    /// passed over. Saturated, it shows as the brightest the volume holds, and
+    /// the track reaches that. Only finite values saturate: a value infinite
+    /// (or NaN) in the file stays so. `None` where nothing needs it: every
+    /// 32-bit integer fits its span ([`INTEGER_VOLUME_SPAN`]), and a
+    /// full-float volume holds every value an `f32` texture does.
     pub(crate) fn volume_limit(self, format: TexelFormat) -> Option<f32> {
         match (self.texture, format) {
-            (
-                Texture::Float {
-                    values: FloatValues::Int64,
-                    ..
-                },
-                TexelFormat::Float16,
-            ) => Some(LARGEST_HALF),
+            (Texture::Float { values, .. }, TexelFormat::Float16)
+                if values != FloatValues::Int32 =>
+            {
+                Some(LARGEST_HALF)
+            }
             _ => None,
         }
     }

@@ -33,7 +33,10 @@
 //!   memory-mapped page still soft-faults, which costs real time on Windows.
 //!   The worker touches the next frame's pages ([`Frame::touch`]), absorbing
 //!   those faults off the UI thread; the UI thread then borrows the frame
-//!   inline, fault-free.
+//!   inline, fault-free. A plane whose range is to be folded
+//!   ([`Request::ranges`]) is read in place instead, every value of it, which
+//!   touches its pages as well, and only the ranges are published
+//!   ([`PrefetchResult::folded`]).
 //!
 //! Which it is follows the file, not the compression tag: an uncompressed
 //! big-endian frame has to be byte-swapped, so it is decoded ahead, and an
@@ -704,9 +707,11 @@ pub(crate) struct DecodedChannel {
     pub kind: ChannelKind,
     pub data: Decoded,
     /// The finite range of `data`, folded by the worker while it held the
-    /// plane, when the request asked for it ([`Request::ranges`]) and the
-    /// plane has a finite value; `None` otherwise.
-    pub range: Option<Window>,
+    /// plane, when the request asked for it ([`Request::ranges`]): `Some`
+    /// once folded, `Some(None)` when no value of the plane is finite, so
+    /// that the interface thread folds nothing the worker did; `None` when
+    /// not asked.
+    pub range: Option<Option<Window>>,
 }
 
 /// A fully-decoded frame produced by the worker, tagged with what it was asked
@@ -720,7 +725,16 @@ pub(crate) struct PrefetchResult {
     pub revision: Revision,
     #[cfg_attr(not(all(test, feature = "threads")), allow(dead_code))]
     pub frame_index: usize,
+    /// The frame's channels, decoded ahead; none for a frame read straight
+    /// from the file (page-touch mode), whose planes the interface thread
+    /// borrows as it shows them.
     pub channels: Vec<DecodedChannel>,
+    /// Of a frame read straight from the file, the finite range of each plane
+    /// the request asked to fold ([`Request::ranges`]), by display channel:
+    /// `None` when no value of it is finite. What the interface thread takes
+    /// rather than folding the planes it borrows. Empty for a frame decoded
+    /// ahead, whose ranges are its channels' ([`DecodedChannel::range`]).
+    pub folded: Vec<(usize, Option<Window>)>,
     /// The decoded channels' histograms, binned by the worker while it held
     /// them, when the request asked for them; empty when it did not. Binned
     /// exactly as the interface thread would have binned the same planes
@@ -740,11 +754,12 @@ struct Request {
     parallel: bool,
     /// How to bin the frame once decoded, when its histograms are wanted.
     binning: Option<Binning>,
-    /// The display channels whose planes' finite range to fold once decoded
-    /// ([`DecodedChannel::range`]): those whose slider track grows with what
-    /// is shown (`SampleUnits::track_grows`), so that the interface thread,
-    /// which widens the track, does not pass over every value of a frame
-    /// read ahead.
+    /// The display channels whose planes' finite range to fold: those whose
+    /// slider track grows with what is shown (`SampleUnits::track_grows`), so
+    /// that the interface thread, which widens the track, does not pass over
+    /// every value of a frame read ahead. Into [`DecodedChannel::range`] for
+    /// a frame decoded ahead, and into [`PrefetchResult::folded`] for one
+    /// read in place (page-touch mode).
     ranges: [bool; MAX_CHANNELS],
 }
 
@@ -805,8 +820,9 @@ impl Prefetcher {
     /// cancels it; the same one again is ignored while it is still pending,
     /// `binning` and `ranges` included.
     ///
-    /// Page-touch mode decodes nothing ahead, so it bins and folds nothing
-    /// either: the interface thread does, with what it reads inline.
+    /// Page-touch mode decodes nothing ahead, so it bins nothing either: the
+    /// interface thread does, with what it reads inline. It folds what it is
+    /// asked to, reading those planes in place ([`PrefetchResult::folded`]).
     pub(crate) fn request(
         &self,
         revision: Revision,
@@ -847,8 +863,11 @@ impl Prefetcher {
     /// once its planes have been uploaded and binned, or found not to match,
     /// so the worker decodes a later frame into the same buffers rather than
     /// into fresh ones. Kept for at most [`FREE_FRAMES`] frames; any more are
-    /// let go.
+    /// let go, as is a frame read in place, which holds none.
     pub(crate) fn recycle(&self, result: PrefetchResult) {
+        if result.channels.is_empty() {
+            return;
+        }
         let mut bufs = ChannelBufs::default();
         for ch in result.channels {
             bufs.put(ch.channel, ch.data);
@@ -870,21 +889,37 @@ fn read_ahead(
     scratch: &mut ReadScratch,
     free: &FreeList,
 ) -> Option<PrefetchResult> {
-    // Page-touch mode: absorb the next frame's soft page faults here and
-    // publish nothing — the UI thread's inline read is then fault-free (and
-    // stays zero-copy, which decoding ahead would have forfeited). A frame's
-    // channels are planes of their own, so a newer request stops it between
-    // them.
+    // Page-touch mode: absorb the next frame's soft page faults here — the UI
+    // thread's inline read is then fault-free (and stays zero-copy, which
+    // decoding ahead would have forfeited) — and publish only the ranges of
+    // the planes to fold, which are read in place for them: reading every
+    // value touches every page. A frame's channels are planes of their own,
+    // so a newer request stops it between them.
     if touch_suffices(stack, &req.jobs) {
+        let mut folded = Vec::new();
         for job in &req.jobs {
             if cancel.is_cancelled() {
-                break;
+                return None;
             }
-            if let Ok(frame) = stack.frame(job.ifd_idx) {
+            if req.ranges.get(job.channel) == Some(&true) {
+                let mut bufs = ChannelBufs::default();
+                let one = std::slice::from_ref(job);
+                if let Ok(planes) = decode_jobs(stack, one, None, &mut bufs, scratch) {
+                    if let Some(Samples::F32(values)) = planes.views(&bufs).next() {
+                        folded.push((job.channel, crate::channels::shown_range(values)));
+                    }
+                }
+            } else if let Ok(frame) = stack.frame(job.ifd_idx) {
                 frame.touch();
             }
         }
-        return None;
+        return (!folded.is_empty()).then(|| PrefetchResult {
+            revision,
+            frame_index,
+            channels: Vec::new(),
+            folded,
+            histograms: Vec::new(),
+        });
     }
     // Into the buffers of a frame already shown, when one has come back: the
     // same allocations, frame after frame.
@@ -910,45 +945,56 @@ fn read_ahead(
         give_back(free, bufs);
         return None;
     }
-    // Binned here, while the planes are in hand, rather than by the interface
-    // thread after it takes them. Not free: about 4 ms a channel of a million
-    // samples or more, which this frame is then published later by, so it is
-    // asked for once a throttle interval rather than every frame (see
-    // `histogram::PLAYBACK_INTERVAL`).
+    // Folded here, while the planes are in hand, rather than by the interface
+    // thread after it takes them, and on every frame: 1.5 ms a plane of
+    // 2048 x 2048 that the interface thread would otherwise spend.
+    let ranges: Vec<Option<Option<Window>>> = req
+        .jobs
+        .iter()
+        .map(|job| match bufs.view(job.channel) {
+            Samples::F32(values) if req.ranges.get(job.channel) == Some(&true) => {
+                Some(crate::channels::shown_range(values))
+            }
+            _ => None,
+        })
+        .collect();
+    // Binned here for the same reason. Not free: about 4 ms a channel of a
+    // million samples or more, which this frame is then published later by,
+    // so it is asked for once a throttle interval rather than every frame
+    // (see `histogram::PLAYBACK_INTERVAL`). Over the track as the interface
+    // thread will have widened it by these ranges, so that the histograms of
+    // a frame brighter than any before are kept rather than binned again.
     let histograms = match &req.binning {
-        Some(binning) => req
-            .jobs
-            .iter()
-            .filter_map(|job| binning.bin(job.channel, bufs.view(job.channel)))
-            .collect(),
+        Some(binning) => {
+            let mut binning = binning.clone();
+            for &range in ranges.iter().flatten().flatten() {
+                binning.widen(range);
+            }
+            req.jobs
+                .iter()
+                .filter_map(|job| binning.bin(job.channel, bufs.view(job.channel)))
+                .collect()
+        }
         None => Vec::new(),
     };
-    // Folded here for the same reason, and on every frame: 1.5 ms a plane of
-    // 2048 x 2048 that the interface thread would otherwise spend.
     let channels = req
         .jobs
         .iter()
-        .map(|job| {
-            let range = match bufs.view(job.channel) {
-                Samples::F32(values) if req.ranges.get(job.channel) == Some(&true) => {
-                    crate::channels::shown_range(values)
-                }
-                _ => None,
-            };
-            DecodedChannel {
-                channel: job.channel,
-                width: job.width,
-                height: job.height,
-                kind: job.kind,
-                data: bufs.take(job.channel),
-                range,
-            }
+        .zip(ranges)
+        .map(|(job, range)| DecodedChannel {
+            channel: job.channel,
+            width: job.width,
+            height: job.height,
+            kind: job.kind,
+            data: bufs.take(job.channel),
+            range,
         })
         .collect();
     Some(PrefetchResult {
         revision,
         frame_index,
         channels,
+        folded: Vec::new(),
         histograms,
     })
 }

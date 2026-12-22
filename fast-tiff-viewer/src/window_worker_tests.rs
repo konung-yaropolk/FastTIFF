@@ -351,6 +351,9 @@ mod worker {
         enabled: 1,
     };
 
+    /// No channel's range folded with the window: these build 16-bit ones.
+    const NO_FOLD: [bool; scivis_render::MAX_CHANNELS] = [false; scivis_render::MAX_CHANNELS];
+
     fn fixture(name: &str) -> Option<PathBuf> {
         let p = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .parent()?
@@ -427,7 +430,7 @@ mod worker {
             BandCache::default(),
         )
         .expect("worker should start");
-        worker.request(0, want, REV, jobs.clone());
+        worker.request(0, want, REV, jobs.clone(), NO_FOLD);
         let built = wait_for(&worker, 0, &want, REV).expect("worker produced nothing");
 
         assert_eq!(built.roi, want);
@@ -462,7 +465,7 @@ mod worker {
             BandCache::default(),
         )
         .expect("worker should start");
-        worker.request(0, want, REV, jobs);
+        worker.request(0, want, REV, jobs, NO_FOLD);
 
         for _ in 0..600 {
             assert!(worker.take_matching(1, &want, REV).is_none(), "wrong frame");
@@ -521,7 +524,7 @@ mod worker {
             BandCache::default(),
         )
         .expect("worker should start");
-        worker.request(0, built_for, REV, jobs);
+        worker.request(0, built_for, REV, jobs, NO_FOLD);
 
         // The view has moved on to something smaller and inside it — which is
         // what a zoom does between the request and its answer.
@@ -554,7 +557,7 @@ mod worker {
             BandCache::default(),
         )
         .expect("worker should start");
-        worker.request(0, built_for, REV, jobs);
+        worker.request(0, built_for, REV, jobs, NO_FOLD);
 
         for _ in 0..600 {
             // Off to one side: not covered.
@@ -597,9 +600,9 @@ mod worker {
         .expect("worker should start");
         let last = roi(0, 0, 100, 70, 1);
         for stride in [8u32, 4, 2] {
-            worker.request(0, roi(0, 0, 100, 70, stride), REV, jobs.clone());
+            worker.request(0, roi(0, 0, 100, 70, stride), REV, jobs.clone(), NO_FOLD);
         }
-        worker.request(0, last, REV, jobs.clone());
+        worker.request(0, last, REV, jobs.clone(), NO_FOLD);
 
         let built = wait_for(&worker, 0, &last, REV).expect("the newest request was never served");
         assert_eq!(built.roi, last);
@@ -646,7 +649,13 @@ mod worker {
             .expect("worker should start");
         let whole = Roi::full(64, 64);
         let before = stack.display.revision();
-        worker.request(1, whole, before, build_jobs(&stack, 1, &[true, true]));
+        worker.request(
+            1,
+            whole,
+            before,
+            build_jobs(&stack, 1, &[true, true]),
+            NO_FOLD,
+        );
 
         crate::dimensions::apply_dimension_override(&mut stack, 3, 1, 2);
         let after = stack.display.revision();
@@ -671,7 +680,7 @@ mod worker {
         // mapping would be a hit if they were still held.
         let jobs = build_jobs(&stack, 1, &[true, true, false]);
         assert_eq!(jobs.iter().map(|j| j.channel).collect::<Vec<_>>(), [0, 1]);
-        worker.request(1, whole, after, jobs);
+        worker.request(1, whole, after, jobs, NO_FOLD);
         let new = wait_for(&worker, 1, &whole, after).expect("the new window was never built");
         assert_eq!(
             first_sample(&new.planes[0]),

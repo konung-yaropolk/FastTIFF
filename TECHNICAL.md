@@ -353,11 +353,10 @@ beside a file. Details are in [`oir-reader/README.md`](oir-reader/README.md).
   the window applied on the GPU: one scale for the whole stack, so a value has
   the same brightness in every frame, slice and tile row, in 2D and 3D, and a
   frame far brighter than the first is not cut off once the window is widened
-  to it. For integers and half floats the contrast slider's track, and the
-  histogram's, grow to hold every value of each frame shown and the brightest
-  of the 3D volume, so the slider and Auto reach a frame far brighter than
-  the first; for 32- and 64-bit floats they span the first frame with
-  contrast, as they always have.
+  to it. The contrast slider's track, and the histogram's, grow to hold every
+  value of each frame shown and the brightest of the 3D volume, so the slider
+  and Auto reach a frame far brighter than the first; so does the measured
+  range that Contrast Settings' "Show active range only" shows them over.
 - CMYK (Separated) TIFFs, 8- and 16-bit: the four ink plates are converted to
   RGB for display, since ink subtracts from white where the compositing shader
   adds. The status bar says `CMYK->RGB` so it is clear the three channels shown

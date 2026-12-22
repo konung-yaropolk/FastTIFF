@@ -434,16 +434,16 @@ impl Display {
     /// shown: the range of a plane a view uploaded, or of a volume. Returns
     /// whether either moved.
     ///
-    /// The track of a float channel of integers or half floats starts as what
-    /// of its data the opening scan read, which says nothing of a later frame:
-    /// a stack of counts or sums can run a thousand times past its first
-    /// plane. Held there, the slider could not reach such a frame's values and
-    /// its histogram, binned over the track, would pile them in the last bin,
-    /// so neither a drag nor an auto contrast could show it. Grown with what
-    /// is shown, it can. Only such a channel's track grows
+    /// The track of a float channel, of floats or of 32- or 64-bit integers,
+    /// starts as what of its data the opening scan read, which says nothing
+    /// of a later frame: a stack of counts, sums or ratios can run a thousand
+    /// times past its first plane. Held there, the slider could not reach
+    /// such a frame's values and its histogram, binned over the track, would
+    /// pile them in the last bin, so neither a drag nor an auto contrast
+    /// could show it. Grown with what is shown, it can. Only a float
+    /// channel's track grows
     /// ([`SampleUnits::track_grows`](crate::SampleUnits::track_grows)): an 8-
-    /// or 16-bit channel's spans its type already, and one of 32- or 64-bit
-    /// floats keeps the opening scan's, as it always has.
+    /// or 16-bit channel's spans its type already.
     ///
     /// The measured range grows with it, since what is shown is data
     /// measured: with "Show active range only", where the histogram and the
@@ -455,7 +455,9 @@ impl Display {
     /// No revision moves: nothing decoded depends on the track. The
     /// histograms do, which are binned over it or over the measured range,
     /// and their key holds the one binned over ([`crate::histogram`]), so they
-    /// are binned again over the new one.
+    /// are binned again over the new one: during playback at the throttle's
+    /// pace, those held being laid out over it meanwhile
+    /// ([`FrameHistograms::follow`](crate::histogram::FrameHistograms::follow)).
     pub(crate) fn widen_bounds(&mut self, c: usize, seen: Window) -> bool {
         match self.settings.get_mut(c) {
             Some(s)

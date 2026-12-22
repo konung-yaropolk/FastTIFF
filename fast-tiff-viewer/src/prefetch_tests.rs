@@ -247,6 +247,68 @@ fn the_read_ahead_decodes_ahead_only_what_the_file_does_not_hold() {
     }
 }
 
+/// A frame read straight from the file whose range is asked for is read in
+/// place, every value of it, and only the range is published: no plane, so
+/// the interface thread's read of the frame stays a borrow, and no buffers
+/// handed back taken. A plane with no finite value is published as folded,
+/// with no range, so that the interface thread does not fold it again; not
+/// asked, the frame is only touched, as before.
+#[test]
+fn a_frame_read_in_place_publishes_only_the_ranges_asked_for() {
+    let (w, h) = (16u32, 12u32);
+    let floats = |nan: bool| {
+        let opts = WriterOptions::new(w, h, SampleType::F32).rows_per_strip(4);
+        let mut wr = TiffWriter::new(std::io::Cursor::new(Vec::new()), opts).unwrap();
+        let bytes: Vec<u8> = (0..w * h)
+            .map(|i| match (nan, i) {
+                (true, _) => f32::NAN,
+                (false, 5) => f32::INFINITY,
+                (false, i) => i as f32 - 20.0,
+            })
+            .flat_map(f32::to_ne_bytes)
+            .collect();
+        wr.write_frame_bytes(&bytes).unwrap();
+        TiffStack::from_bytes(wr.finish().unwrap().into_inner()).unwrap()
+    };
+    let float_job = ChannelJob {
+        kind: ChannelKind::Float,
+        width: w,
+        height: h,
+        ..job()
+    };
+    let free = FreeList::default();
+    give_back(&free, ChannelBufs::default());
+    let mut scratch = ReadScratch::default();
+    let mut ask = |tiff: &TiffStack, fold: bool| {
+        let mut ranges = NO_RANGES;
+        ranges[0] = fold;
+        let req = Request {
+            jobs: vec![float_job.clone()],
+            parallel: false,
+            binning: None,
+            ranges,
+        };
+        read_ahead(
+            tiff,
+            (REV, 0),
+            &req,
+            &CancelToken::never(),
+            &mut scratch,
+            &free,
+        )
+    };
+    let tiff = floats(false);
+    assert!(touch_suffices(&tiff, std::slice::from_ref(&float_job)));
+    assert!(ask(&tiff, false).is_none(), "not asked: only touched");
+    let got = ask(&tiff, true).expect("the range is published");
+    assert!(got.channels.is_empty(), "a plane was published");
+    let top = (w * h - 1) as f32 - 20.0;
+    assert_eq!(got.folded, [(0, Some(Window::new(-20.0, top)))]);
+    assert_eq!(free.lock().unwrap().len(), 1, "took a frame's buffers");
+    let got = ask(&floats(true), true).expect("folded, with nothing finite");
+    assert_eq!(got.folded, [(0, None)]);
+}
+
 /// Through the worker's thread, the answer that matters: an uncompressed
 /// frame in the other byte order is published decoded, where the mode chosen
 /// once from the compression tag only touched it and left the byte swap to

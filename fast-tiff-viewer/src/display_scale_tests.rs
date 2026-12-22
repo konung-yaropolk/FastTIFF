@@ -222,7 +222,9 @@ fn a_later_brighter_frame_is_not_cut_off_once_the_window_is_widened() {
 
 /// The read-ahead decodes what the view would, and folds the range of a
 /// channel whose track grows when asked to, every value of it, so the
-/// interface thread need not.
+/// interface thread need not. What it bins of a frame that widens the track
+/// is binned over the track as the frame leaves it, which the interface
+/// thread then keeps.
 #[cfg(feature = "threads")]
 #[test]
 fn the_read_ahead_is_on_the_channels_scale() {
@@ -230,10 +232,16 @@ fn the_read_ahead_is_on_the_channels_scale() {
     let worker = crate::prefetch::Prefetcher::new(std::sync::Arc::clone(&doc.tiff))
         .expect("the thread should spawn");
     let rev = doc.display.revision();
-    let read_ahead = |frame: usize, fold: bool| {
+    let read_ahead_binned = |frame: usize, fold: bool, binning: Option<Binning>| {
         let mut ranges = [false; scivis_render::MAX_CHANNELS];
         ranges[0] = fold;
-        worker.request(rev, frame, build_jobs(&doc, frame, &[true]), None, ranges);
+        worker.request(
+            rev,
+            frame,
+            build_jobs(&doc, frame, &[true]),
+            binning,
+            ranges,
+        );
         let start = std::time::Instant::now();
         loop {
             if let Some(ahead) = worker.take_matching(rev, frame) {
@@ -246,12 +254,39 @@ fn the_read_ahead_is_on_the_channels_scale() {
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
     };
+    let read_ahead = |frame: usize, fold: bool| read_ahead_binned(frame, fold, None);
     let ahead = read_ahead(1, true);
     let want: Vec<f32> = (0..N).map(|i| span_value(1, i) as f32).collect();
     assert_eq!(texels(&ahead.channels[0].data), want);
-    assert_eq!(ahead.channels[0].range, Some(Window::new(0.0, 100_000.0)));
+    assert_eq!(
+        ahead.channels[0].range,
+        Some(Some(Window::new(0.0, 100_000.0)))
+    );
     // Not asked, not folded.
     assert_eq!(read_ahead(0, false).channels[0].range, None);
+
+    // Binned over the track frame 1 leaves, 0..100,000, though asked for
+    // under the first frame's, 0..1000: what the interface thread will have
+    // once it has widened the track to the range folded with it.
+    assert_eq!(
+        crate::histogram::shared_track(&doc),
+        Window::new(0.0, 1000.0)
+    );
+    let ahead = read_ahead_binned(1, true, Some(Binning::of(&doc)));
+    let hist = &ahead.histograms[0];
+    assert_eq!((hist.lo, hist.hi), (0.0, 100_000.0));
+    let mut want = vec![0u32; BINS];
+    for i in 0..N {
+        let t = span_value(1, i) as f32 / 100_000.0 * BINS as f32;
+        want[(t as usize).min(BINS - 1)] += 1;
+    }
+    assert_eq!(hist.bins, want);
+    // Not folded, not widened.
+    let ahead = read_ahead_binned(1, false, Some(Binning::of(&doc)));
+    assert_eq!(
+        (ahead.histograms[0].lo, ahead.histograms[0].hi),
+        (0.0, 1000.0)
+    );
 }
 
 /// A frame too large for one texture is drawn from bands, and the bands join:
@@ -543,21 +578,25 @@ fn auto_contrast_and_the_slider_reach_a_later_brighter_frame() {
 /// that pixel, wherever it lies, so the slider and Auto can reach it.
 #[test]
 fn a_lone_bright_pixel_widens_the_track() {
-    for at in [0, 1, AT, N / 2 + 3, N - 1] {
-        let frame0 = i32s((0..N).map(|i| span_value(0, i)));
-        let frame1 = i32s((0..N).map(|i| if i == at { 5_000_000 } else { 0 }));
-        let opts = WriterOptions::new(W, H, SampleType::I32)
-            .rows_per_strip(4)
-            .metadata(StackMetaWrite::new(1, 1));
-        let mut viewer = Viewer::new();
-        viewer
-            .load_bytes(file(opts, &[frame0, frame1]), "lone.tif".into())
-            .expect("open");
-        let mut gpu = Recorder::default();
-        show(&mut viewer, &mut gpu, 0);
-        show(&mut viewer, &mut gpu, 1);
-        let s = viewer.document().expect("open").display.settings()[0];
-        assert_eq!(s.bounds, Window::new(0.0, 5_000_000.0), "pixel {at}");
+    for st in [SampleType::I32, SampleType::F32, SampleType::F64] {
+        for at in [0, 1, AT, N / 2 + 3, N - 1] {
+            let frame0 = (0..N).map(|i| span_value(0, i) as f64).collect();
+            let frame1 = (0..N)
+                .map(|i| if i == at { 5_000_000.0 } else { 0.0 })
+                .collect();
+            let mut viewer = viewer_of(st, &[frame0, frame1]);
+            let mut gpu = Recorder::default();
+            show(&mut viewer, &mut gpu, 0);
+            show(&mut viewer, &mut gpu, 1);
+            let doc = viewer.document().expect("open");
+            let s = doc.display.settings()[0];
+            let what = format!("{st:?}, pixel {at}");
+            assert_eq!(s.bounds, Window::new(0.0, 5_000_000.0), "{what}");
+            // In the last bin of a histogram over the track it widened.
+            let hist = &doc.histograms().shown(doc)[0];
+            assert_eq!(hist.hi, 5_000_000.0, "{what}");
+            assert_eq!(hist.bins[BINS - 1], 1, "{what}");
+        }
     }
 }
 
@@ -640,35 +679,348 @@ fn a_window_set_past_the_track_widens_it() {
     );
 }
 
-/// A channel of 32-bit floats keeps the track the opening scan gave it, as it
-/// always has: nothing is sampled of its frames as they are shown, so its
-/// display costs what it did. A window can still be set past the track,
-/// which then holds it.
-#[test]
-fn a_float_track_is_the_opening_scans() {
-    let frame = |f: usize| -> Vec<u8> {
-        (0..N)
-            .flat_map(|i| (span_value(f, i) as f32).to_ne_bytes())
-            .collect()
-    };
-    let opts = WriterOptions::new(W, H, SampleType::F32)
+/// The bytes of `values` as samples of `st`: 32-bit integers, or floats of
+/// 32 or 64 bits.
+fn samples(st: SampleType, values: impl IntoIterator<Item = f64>) -> Vec<u8> {
+    values
+        .into_iter()
+        .flat_map(|v| match st {
+            SampleType::I32 => (v as i32).to_ne_bytes().to_vec(),
+            SampleType::F32 => (v as f32).to_ne_bytes().to_vec(),
+            SampleType::F64 => v.to_ne_bytes().to_vec(),
+            other => unreachable!("{other:?}"),
+        })
+        .collect()
+}
+
+/// A viewer with `frames` open, each [`N`] samples of `st`.
+fn viewer_of(st: SampleType, frames: &[Vec<f64>]) -> Viewer {
+    let frames: Vec<Vec<u8>> = frames
+        .iter()
+        .map(|f| samples(st, f.iter().copied()))
+        .collect();
+    let opts = WriterOptions::new(W, H, st)
         .rows_per_strip(4)
         .metadata(StackMetaWrite::new(1, 1));
     let mut viewer = Viewer::new();
     viewer
-        .load_bytes(file(opts, &[frame(0), frame(1)]), "f32.tif".into())
+        .load_bytes(file(opts, &frames), "grows.tif".into())
         .expect("open");
+    viewer
+}
+
+/// The two frames of [`two_spans`], as values.
+fn two_spans_values() -> Vec<Vec<f64>> {
+    (0..2)
+        .map(|f| (0..N).map(|i| span_value(f, i) as f64).collect())
+        .collect()
+}
+
+/// A channel of 32- or 64-bit floats grows its track with what is shown, as
+/// one of integers does: once frame 1, a hundred times brighter than the
+/// frame the channel opened on, is shown, the slider's track and the
+/// measured range reach it, its histogram is binned over them, and Auto
+/// draws it from black to white. Held to the opening scan's range, the
+/// slider stopped at 1000 and Auto on frame 1 drew it nearly all white.
+#[test]
+fn a_later_brighter_float_frame_widens_the_track() {
+    for st in [SampleType::F32, SampleType::F64] {
+        for active in [false, true] {
+            let what = format!("{st:?}, active range {active}");
+            let mut viewer = viewer_of(st, &two_spans_values());
+            viewer
+                .document_mut()
+                .expect("open")
+                .set_active_range_only(active);
+            let mut gpu = Recorder::default();
+            show(&mut viewer, &mut gpu, 0);
+            let s = viewer.document().expect("open").display.settings()[0];
+            assert!(s.units.track_grows(), "{what}");
+            assert_eq!(s.bounds, Window::new(0.0, 1000.0), "{what}: opened");
+            show(&mut viewer, &mut gpu, 1);
+            let mut doc = viewer.document_mut().expect("open");
+            let s = doc.display().settings()[0];
+            assert_eq!(s.bounds, Window::new(0.0, 100_000.0), "{what}");
+            assert_eq!(s.active_bounds, Window::new(0.0, 100_000.0), "{what}");
+            let hists = doc.histograms().shown(&doc).to_vec();
+            assert_eq!(hists.len(), 1, "{what}");
+            assert_eq!((hists[0].lo, hists[0].hi), (0.0, 100_000.0), "{what}");
+            assert_eq!(hists[0].bins, binned(&doc, 1), "{what}");
+            doc.display_mut().auto_contrast(&hists);
+            let w = doc.display().settings()[0].window;
+            assert!(w.lo < 1000.0 && w.hi > 95_000.0, "{what}: auto {w:?}");
+            let doc = viewer.document().expect("open");
+            let level = picture(doc, 1, 0);
+            let white = level.iter().filter(|&&l| l >= 1.0).count();
+            assert!(white <= 2, "{what}: {white} of {N} pixels white");
+            // Back on the first frame the track stays, so the window can be
+            // dragged out to the brighter frame from there.
+            show(&mut viewer, &mut gpu, 0);
+            let s = viewer.document().expect("open").display.settings()[0];
+            assert_eq!(s.bounds, Window::new(0.0, 100_000.0), "{what}");
+        }
+    }
+}
+
+/// Play `st`'s [`two_spans`] frames as three, the first twice, with the
+/// histogram open: frame 0 shown stopped, frame 1 binned at 10 s of the
+/// playback clock, which shuts the throttle on the interface thread for a
+/// quarter second, and frame 2, a hundred times brighter, a hundredth of a
+/// second later. With `read_ahead`, frame 2 is taken from the read-ahead
+/// (decoded ahead for `i32` and `f64`, read in place for `f32`), waited for
+/// rather than raced. Returns the viewer, frame 1's histograms, and how many
+/// planes the interface thread folded showing frame 2 and the histograms'
+/// version before and after.
+fn play_into_a_brighter_frame(
+    st: SampleType,
+    read_ahead: bool,
+) -> (
+    Viewer,
+    Recorder,
+    Vec<crate::histogram::Histogram>,
+    usize,
+    [u64; 2],
+) {
+    use crate::channels::FOLDS;
+    let [first, brighter] = <[Vec<f64>; 2]>::try_from(two_spans_values()).expect("two");
+    let mut viewer = viewer_of(st, &[first.clone(), first, brighter]);
     let mut gpu = Recorder::default();
     show(&mut viewer, &mut gpu, 0);
+    viewer.playback.playing = true;
+    viewer.playback.last_time = Some(10.0);
     show(&mut viewer, &mut gpu, 1);
-    let mut doc = viewer.document_mut().expect("open");
-    assert!(!doc.display().settings()[0].units.track_grows());
-    assert_eq!(doc.display().settings()[0].bounds, Window::new(0.0, 1000.0));
-    doc.display_mut().set_window(0, Window::new(0.0, 100_000.0));
+    if read_ahead {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let ready = |v: &Viewer| {
+            let doc = v.document().expect("open");
+            doc.services.prefetch.as_ref().is_some_and(|p| p.ready())
+        };
+        while !ready(&viewer) {
+            assert!(std::time::Instant::now() < deadline, "never read ahead");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+    let doc = viewer.document().expect("open");
+    let before = doc.histograms().shown(doc).to_vec();
+    let version = doc.services.histograms.version();
+    let folds = FOLDS.with(std::cell::Cell::get);
+    viewer.playback.last_time = Some(10.01);
+    show(&mut viewer, &mut gpu, 2);
+    let folded = FOLDS.with(std::cell::Cell::get) - folds;
+    let after = viewer
+        .document()
+        .expect("open")
+        .services
+        .histograms
+        .version();
+    (viewer, gpu, before, folded, [version, after])
+}
+
+/// During playback, with the histogram open and the throttle on this thread
+/// shut, a frame that widens the track is not binned for it: binning every
+/// such frame would cost the interface thread a binning on every frame of a
+/// first pass through a stack that brightens as it goes. Frame 1's
+/// histogram, binned over 0..1000, goes on being plotted, laid out again
+/// over the track frame 2 widened, so the plot lines up with the sliders and
+/// is not empty; and once the throttle allows (here, the movie stopped), the
+/// frame on screen is binned over the new track. Whichever path frame 2 took:
+/// decoded here, or taken from the read-ahead.
+#[test]
+fn a_frame_that_widens_the_track_in_playback_waits_for_the_throttle() {
+    let paths: &[bool] = if cfg!(feature = "threads") {
+        &[false, true]
+    } else {
+        &[false]
+    };
+    for st in [SampleType::I32, SampleType::F32, SampleType::F64] {
+        for &read_ahead in paths {
+            let what = format!("{st:?}, read ahead {read_ahead}");
+            let (mut viewer, mut gpu, before, _, [v0, v1]) =
+                play_into_a_brighter_frame(st, read_ahead);
+            let track = Window::new(0.0, 100_000.0);
+            let doc = viewer.document().expect("open");
+            assert_eq!(doc.display.settings()[0].bounds, track, "{what}");
+            assert_eq!(v0, v1, "{what}: binned on the interface thread");
+            assert!(!doc.histograms().describes(doc), "{what}: binned");
+            assert_eq!(before.len(), 1, "{what}");
+            assert_eq!((before[0].lo, before[0].hi), (0.0, 1000.0), "{what}");
+            let hists = doc.histograms().shown(doc);
+            assert_eq!(hists.len(), 1, "{what}: nothing to plot");
+            assert_eq!((hists[0].lo, hists[0].hi), (0.0, 100_000.0), "{what}");
+            assert_eq!(hists[0], before[0].relaid(track), "{what}");
+            // Frame 1 runs to 1000, within the first three bins of 390.6.
+            let total: u32 = hists[0].bins.iter().sum();
+            assert_eq!(total as usize, N, "{what}");
+            assert_eq!(hists[0].bins[..3].iter().sum::<u32>(), total, "{what}");
+
+            viewer.playback.playing = false;
+            show(&mut viewer, &mut gpu, 2);
+            let doc = viewer.document().expect("open");
+            assert!(doc.histograms().describes(doc), "{what}");
+            let hists = doc.histograms().shown(doc);
+            assert_eq!(hists[0].bins, binned(doc, 2), "{what}");
+        }
+    }
+}
+
+/// A frame taken from the read-ahead had its planes folded by the worker,
+/// decoded ahead (`i32`, `f64`) or read in place (`f32`, which the interface
+/// thread then borrows zero-copy): showing it folds none of them on the
+/// interface thread, and the track still reaches its values. A frame decoded
+/// here is folded here, once a plane.
+#[cfg(feature = "threads")]
+#[test]
+fn a_frame_read_ahead_is_folded_off_the_interface_thread() {
+    for st in [SampleType::I32, SampleType::F32, SampleType::F64] {
+        let (viewer, _, _, folded, _) = play_into_a_brighter_frame(st, true);
+        assert_eq!(folded, 0, "{st:?}: folded on the interface thread");
+        let s = viewer.document().expect("open").display.settings()[0];
+        assert_eq!(s.bounds, Window::new(0.0, 100_000.0), "{st:?}");
+
+        let mut viewer = viewer_of(st, &two_spans_values());
+        let mut gpu = Recorder::default();
+        show(&mut viewer, &mut gpu, 0);
+        let folds = crate::channels::FOLDS.with(std::cell::Cell::get);
+        show(&mut viewer, &mut gpu, 1);
+        let folded = crate::channels::FOLDS.with(std::cell::Cell::get) - folds;
+        assert_eq!(folded, 1, "{st:?}: a scrub");
+    }
+}
+
+/// The windows of a frame past the texture limit that the window worker
+/// builds are folded there, while it holds them: the track reaches a bright
+/// pixel the coarse view of the whole frame skipped once the finer window
+/// holding it lands, and the interface thread, which only uploads it, folds
+/// none of it. A window is up to twice the view across, tens of millions of
+/// samples a channel on a large panel.
+#[cfg(feature = "threads")]
+#[test]
+fn a_window_the_worker_builds_is_folded_off_the_interface_thread() {
+    use crate::channels::FOLDS;
+    // Frame 1 is frame 0 but for one pixel at an odd row and column, which a
+    // view of the whole frame at a stride of two passes over, and which the
+    // opening scan, which reads frame 0, does not see.
+    let first: Vec<f64> = (0..N).map(|i| span_value(0, i) as f64).collect();
+    let bright_at = 5 * W as usize + 13;
+    let mut bright = first.clone();
+    bright[bright_at] = 50_000.0;
+    let mut viewer = viewer_of(SampleType::F32, &[first, bright]);
+    let mut gpu = Recorder {
+        max_2d: W / 2,
+        ..Recorder::default()
+    };
+    let mut inputs = FrameInputs::default();
+    inputs.image.viewport = crate::PhysicalPx::new((W / 2) as f32, (H / 2) as f32);
+    let settle = |viewer: &mut Viewer,
+                  gpu: &mut Recorder,
+                  inputs: &FrameInputs,
+                  done: &dyn Fn(&Viewer) -> bool| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while viewer.sync(gpu, inputs).needs_repaint || !done(viewer) {
+            assert!(std::time::Instant::now() < deadline, "never settled");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    };
+    let coarse = |v: &Viewer| v.resident_window().is_some_and(|w| w.stride == 2);
+    settle(&mut viewer, &mut gpu, &inputs, &coarse);
+    viewer.document_mut().expect("open").set_frame(1);
+    settle(&mut viewer, &mut gpu, &inputs, &coarse);
+    assert!(viewer.over_texture_limit());
+    let s = viewer.document().expect("open").display.settings()[0];
     assert_eq!(
-        doc.display().settings()[0].bounds,
-        Window::new(0.0, 100_000.0)
+        s.bounds,
+        Window::new(0.0, 1000.0),
+        "the coarse view skips it"
     );
+
+    let folds = FOLDS.with(std::cell::Cell::get);
+    inputs.image.uv_offset = [0.5, 0.0];
+    inputs.image.uv_scale = [0.5, 1.0];
+    inputs.image.viewport = crate::PhysicalPx::new((W / 2) as f32, H as f32);
+    let fine = |v: &Viewer| v.resident_window().is_some_and(|w| w.stride == 1);
+    settle(&mut viewer, &mut gpu, &inputs, &fine);
+    let s = viewer.document().expect("open").display.settings()[0];
+    assert_eq!(s.bounds, Window::new(0.0, 50_000.0), "the window holds it");
+    let folded = FOLDS.with(std::cell::Cell::get) - folds;
+    assert_eq!(folded, 0, "folded on the interface thread");
+}
+
+/// What is not a finite number is no value to reach: NaNs and infinities in a
+/// frame shown leave the track where its finite values put it, and fall in no
+/// bin. Of a frame of nothing finite nothing is taken. A 64-bit value past
+/// what an `f32` holds is drawn as infinite, and is passed over with them.
+#[test]
+fn a_float_frame_s_nans_and_infinities_do_not_widen_the_track() {
+    for st in [SampleType::F32, SampleType::F64] {
+        let odd = |i: usize| match i % 4 {
+            0 => f64::NAN,
+            1 => f64::INFINITY,
+            2 => f64::NEG_INFINITY,
+            _ if st == SampleType::F64 && i == 7 => 1e300,
+            _ => (i as f64) * 50.0 - 2000.0,
+        };
+        let frames = vec![
+            two_spans_values().swap_remove(0),
+            vec![f64::NAN; N],
+            (0..N).map(odd).collect(),
+        ];
+        let mut viewer = viewer_of(st, &frames);
+        let mut gpu = Recorder::default();
+        show(&mut viewer, &mut gpu, 0);
+        show(&mut viewer, &mut gpu, 1);
+        let s = viewer.document().expect("open").display.settings()[0];
+        assert_eq!(s.bounds, Window::new(0.0, 1000.0), "{st:?}: all NaN");
+        show(&mut viewer, &mut gpu, 2);
+        let doc = viewer.document().expect("open");
+        let finite: Vec<f64> = (0..N)
+            .map(odd)
+            .filter(|v| v.is_finite() && v.abs() < f32::MAX as f64)
+            .collect();
+        let lo = finite.iter().copied().fold(f64::INFINITY, f64::min) as f32;
+        let hi = finite.iter().copied().fold(f64::NEG_INFINITY, f64::max) as f32;
+        assert_eq!(lo, -1850.0, "{st:?}");
+        let s = doc.display.settings()[0];
+        assert_eq!(s.bounds, Window::new(lo, hi), "{st:?}");
+        let hist = &doc.histograms().shown(doc)[0];
+        let counted: u32 = hist.bins.iter().sum();
+        assert_eq!(counted as usize, finite.len(), "{st:?}: binned");
+    }
+}
+
+/// Opening a stack of floats reads each IFD the contrast scan probes once,
+/// in the probes' order, and showing its frames, whose tracks grow, reads
+/// none of them for the scan again: the track grows by what is shown, a
+/// frame past the opening range included, not by scanning again. A guard
+/// against a regression in the scan's probing, which growth leaves as it was,
+/// as much as a test of growth.
+#[test]
+fn opening_a_float_stack_reads_each_probe_once() {
+    use crate::channels::MEASURED;
+    for st in [SampleType::F32, SampleType::F64] {
+        // Sixteen frames: the probes are 0, 8, 4, 12, ... and the first three
+        // are flat, so the scan reads four. Frame 15, which no probe reads,
+        // runs past what they found.
+        let frames: Vec<Vec<f64>> = (0..16)
+            .map(|f| match f {
+                12 => (0..N).map(|i| i as f64).collect(),
+                15 => vec![-40.0, 9000.0].into_iter().cycle().take(N).collect(),
+                _ => vec![f as f64; N],
+            })
+            .collect();
+        MEASURED.with(|m| m.borrow_mut().clear());
+        let mut viewer = viewer_of(st, &frames);
+        let read = MEASURED.with(|m| m.borrow().clone());
+        assert_eq!(read, [0, 8, 4, 12], "{st:?}");
+        let s = viewer.document().expect("open").display.settings()[0];
+        assert_eq!(s.window, Window::new(0.0, (N - 1) as f32), "{st:?}");
+        let mut gpu = Recorder::default();
+        for f in [0, 15, 12] {
+            show(&mut viewer, &mut gpu, f);
+        }
+        assert_eq!(MEASURED.with(|m| m.borrow().len()), 4, "{st:?}");
+        let s = viewer.document().expect("open").display.settings()[0];
+        assert_eq!(s.bounds, Window::new(-40.0, 9000.0), "{st:?}");
+    }
 }
 
 /// The 3D view grows the track as the 2D view does: to the largest value of
@@ -692,6 +1044,34 @@ fn the_volume_grows_the_track_to_its_brightest_slice() {
             "{float32}: {:?}",
             s.bounds
         );
+    }
+}
+
+/// So does a float channel's, whose volume is normalized over its opening
+/// plane's span with no floor: a voxel of 1e8 against a first plane of
+/// 0..1000 is a hundred thousand spans up. A full-float volume holds it, and
+/// the track reaches it; a half-float volume holds it at the largest half
+/// float, 65504 spans up, rather than as an infinity, which the track would
+/// pass over, and the track reaches what it shows as.
+#[test]
+fn the_volume_grows_a_float_track_to_its_brightest_voxel() {
+    for st in [SampleType::F32, SampleType::F64] {
+        for float32 in [true, false] {
+            let first = (0..N).map(|i| span_value(0, i) as f64).collect();
+            let bright = (0..N).map(|i| if i == 5 { 1e8 } else { 0.0 }).collect();
+            let mut viewer = viewer_of(st, &[first, bright]);
+            viewer.view_mode = ViewMode::Volume;
+            let mut gpu = Recorder {
+                caps: caps(float32),
+                ..Recorder::default()
+            };
+            show(&mut viewer, &mut gpu, 0);
+            let s = viewer.document().expect("open").display.settings()[0];
+            let top = if float32 { 1e8 } else { 65_504.0 * 1000.0 };
+            let what = format!("{st:?}, float32 {float32}: {:?}", s.bounds);
+            assert_eq!(s.bounds.lo, 0.0, "{what}");
+            assert!(near(s.bounds.hi, top, top * 1e-6), "{what}");
+        }
     }
 }
 

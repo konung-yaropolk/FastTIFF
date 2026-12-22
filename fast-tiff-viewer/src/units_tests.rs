@@ -194,21 +194,22 @@ fn integer_values_are_told_from_floats() {
     }
 }
 
-/// The slider track grows with what is shown for a float channel of integers
-/// or half floats; an 8- or 16-bit channel's is its type, and one of 32- or
-/// 64-bit floats keeps the opening scan's.
+/// The slider track grows with what is shown for every float channel, of
+/// floats or of 32- or 64-bit integers; an 8- or 16-bit channel's is its type.
 #[test]
-fn the_track_grows_for_integers_and_half_floats() {
+fn the_track_grows_for_every_float_channel() {
     for (what, units) in every_unit() {
-        let grows = what.ends_with("integers") || what == "half floats";
+        let grows =
+            what.ends_with("integers") || what.starts_with("float") || what == "half floats";
         assert_eq!(units.track_grows(), grows, "{what}");
+        assert_eq!(grows, units.kind() == ChannelKind::Float, "{what}");
     }
 }
 
 /// A channel's volume is of its texture's kind, but for one of 64-bit
-/// integers: a wide float, a full float wherever the GPU filters one. Only
-/// that channel saturates, and only in a half-float volume, at the largest
-/// half float.
+/// integers: a wide float, a full float wherever the GPU filters one. Every
+/// float channel but one of 32-bit integers, whose span holds every value of
+/// its type, saturates in a half-float volume, at the largest half float.
 #[test]
 fn sixty_four_bit_integers_have_a_volume_kind_of_their_own() {
     use scivis_render::pack::TexelFormat::*;
@@ -219,8 +220,9 @@ fn sixty_four_bit_integers_have_a_volume_kind_of_their_own() {
             false => units.kind().volume_kind(),
         };
         assert_eq!(units.volume_kind(), kind, "{what}");
+        let saturates = units.kind() == ChannelKind::Float && what != "wide integers";
         for format in [Unorm8, Unorm16, Float16, Float32] {
-            let limit = (wide && format == Float16).then_some(65_504.0);
+            let limit = (saturates && format == Float16).then_some(65_504.0);
             assert_eq!(units.volume_limit(format), limit, "{what}, {format:?}");
         }
     }

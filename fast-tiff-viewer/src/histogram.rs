@@ -52,6 +52,15 @@
 //! is decoded for them during playback but the channels switched off of the
 //! frame binned.
 //!
+//! That holds for a frame that widens the shared track too (a float channel's
+//! track grows with what is shown). The histograms held were binned over the
+//! track it leaves, and would not line up with the sliders under the plot, so
+//! until the next binning they are laid out again over the wider track
+//! (`FrameHistograms::follow`): the last frame binned, plotted on the axis
+//! of the frame shown, as between any two binnings. Binning every such frame
+//! instead would cost the interface thread some 4 ms a channel on every frame
+//! of a first pass through a stack that brightens as it goes.
+//!
 //! [`frame_histograms`] decodes and bins every channel outright, the way the
 //! held histograms used to be made. It is the reference they are tested
 //! against, and what a caller without a renderer, and so without a sync, uses.
@@ -105,6 +114,58 @@ pub struct Histogram {
     pub peak: u32,
     /// How many samples were counted (after subsampling).
     pub counted: u64,
+}
+
+impl Histogram {
+    /// These counts laid out over `track`, an axis that holds the one they
+    /// were binned over (`lo..hi`): each bin's count shared between the at
+    /// most two bins of `track` it overlaps, each bin of which is at least
+    /// as wide, in proportion to the overlap, as if its samples were spread
+    /// evenly across it. The total is kept exactly, and so is `counted`.
+    /// For a plot to go on showing these on the axis of a wider track until
+    /// a frame is binned over it ([`FrameHistograms::follow`]).
+    pub(crate) fn relaid(&self, track: Window) -> Histogram {
+        let n = BINS as f64;
+        let (from_lo, from_w) = (f64::from(self.lo), f64::from(self.hi - self.lo) / n);
+        let (to_lo, to_w) = (f64::from(track.lo), f64::from(track.hi - track.lo) / n);
+        let mut bins = vec![0u32; BINS];
+        if !(from_w > 0.0 && to_w > 0.0) {
+            return Histogram {
+                bins,
+                lo: track.lo,
+                hi: track.hi,
+                peak: 0,
+                ..self.clone()
+            };
+        }
+        let at = |x: f64| (((x - to_lo) / to_w).floor().max(0.0) as usize).min(BINS - 1);
+        for (i, &count) in self.bins.iter().enumerate() {
+            if count == 0 {
+                continue;
+            }
+            let start = from_lo + i as f64 * from_w;
+            let first = at(start);
+            let edge = to_lo + (first + 1) as f64 * to_w;
+            let inside = ((edge - start) / from_w).clamp(0.0, 1.0);
+            let kept = match first {
+                _ if first == BINS - 1 => count,
+                _ => (f64::from(count) * inside).round() as u32,
+            };
+            bins[first] += kept;
+            if kept < count {
+                bins[first + 1] += count - kept;
+            }
+        }
+        let peak = bins.iter().copied().max().unwrap_or(0);
+        Histogram {
+            channel: self.channel,
+            bins,
+            lo: track.lo,
+            hi: track.hi,
+            peak,
+            counted: self.counted,
+        }
+    }
 }
 
 /// What a frame's histograms are a function of: the frame, the channel layout
@@ -179,6 +240,20 @@ impl Binning {
         }
     }
 
+    /// Widen the track to hold `seen`, the finite range of a plane of a
+    /// channel whose slider track grows, as the interface thread widens that
+    /// channel's track when the plane is shown
+    /// ([`Display::widen_bounds`](crate::display::Display::widen_bounds)).
+    /// The shared track is the union of the channels', so it is widened by
+    /// the same range: what the read-ahead bins a frame over, so that what it
+    /// bins of a frame that widens the track is binned over the track that
+    /// frame leaves.
+    pub(crate) fn widen(&mut self, seen: Window) {
+        if seen.lo.is_finite() && seen.hi.is_finite() {
+            self.track = self.track.union(seen);
+        }
+    }
+
     /// Bin `channel`'s `data`, or `None` for a channel this has no units for.
     pub(crate) fn bin(&self, channel: usize, data: Samples<'_>) -> Option<Histogram> {
         let units = *self.units.get(channel)?;
@@ -214,6 +289,13 @@ struct Held {
     source: HistogramSource,
     /// One per channel binned, in channel order.
     hists: Vec<Histogram>,
+    /// `hists` laid out again over a wider shared track, the first of the
+    /// pair, which has grown past `key.track` since they were binned and over
+    /// which nothing has been binned yet ([`FrameHistograms::follow`]): what
+    /// is plotted in their place while that is the stack's shared track.
+    /// Always laid out from `hists`, so a track that grows frame after frame
+    /// smears nothing twice.
+    relaid: Option<(Window, Vec<Histogram>)>,
     /// The channels binned under this key, or tried and failed: what is not to
     /// be decoded for it again.
     done: [bool; MAX_CHANNELS],
@@ -226,18 +308,57 @@ impl FrameHistograms {
     /// stack has just left; a channel layout they were not binned under gives
     /// none, since their channel numbers would name other channels, and so
     /// does another shared track ([`shared_track`]: the active range switched
-    /// on or off, or a track widened since), since their bins would not line
-    /// up with the sliders drawn under them.
+    /// on or off), since their bins would not line up with the sliders drawn
+    /// under them. Of a shared track a frame shown has since widened, they are
+    /// those held laid out again over it (`follow`) until the frame is binned.
     pub fn shown(&self, stack: &Document) -> &[Histogram] {
-        match &self.held {
-            Some(held)
-                if held.key.layout == stack.display.revision().layout
-                    && held.key.track == shared_track(stack) =>
-            {
-                &held.hists
-            }
+        let Some(held) = &self.held else {
+            return &[];
+        };
+        if held.key.layout != stack.display.revision().layout {
+            return &[];
+        }
+        let track = shared_track(stack);
+        match &held.relaid {
+            _ if held.key.track == track => &held.hists,
+            Some((axis, relaid)) if *axis == track => relaid,
             _ => &[],
         }
+    }
+
+    /// Follow the shared track `track` as a frame shown widens it: lay the
+    /// held histograms out again over it, when it holds the track they were
+    /// binned over, so that they go on being plotted, lined up with the
+    /// sliders, until something bins over it. During playback that is the
+    /// next binning the throttle lets through ([`PLAYBACK_INTERVAL`]), so the
+    /// plot shows the last frame binned, as it does between any two
+    /// binnings, rather than nothing.
+    ///
+    /// Each bin's count is shared among the bins of the wider track it
+    /// overlaps, in proportion, as if its samples were spread evenly across
+    /// it ([`Histogram::relaid`]): close to what binning the same samples
+    /// over that track gives, and exact in total. The key is left as it was,
+    /// so the histograms still do not describe the stack
+    /// ([`describes`](Self::describes)) and are binned again as soon as that
+    /// is allowed; nor is the version moved, since nothing was binned.
+    ///
+    /// Not for a track that has narrowed or moved, which only the active
+    /// range switched on or off does: those histograms are not plotted until
+    /// binned again.
+    pub(crate) fn follow(&mut self, track: Window) {
+        let Some(held) = &mut self.held else {
+            return;
+        };
+        let binned = held.key.track;
+        if binned == track || held.relaid.as_ref().is_some_and(|(axis, _)| *axis == track) {
+            return;
+        }
+        if track.union(binned) != track {
+            held.relaid = None;
+            return;
+        }
+        let relaid = held.hists.iter().map(|h| h.relaid(track)).collect();
+        held.relaid = Some((track, relaid));
     }
 
     /// Where the held histograms were binned from, when any are held.
@@ -293,6 +414,10 @@ impl FrameHistograms {
             changed = true;
         }
         if changed {
+            // Laid out from fewer channels than are now held.
+            held.relaid = None;
+        }
+        if changed {
             self.version += 1;
         }
     }
@@ -325,31 +450,58 @@ impl FrameHistograms {
     }
 }
 
+/// [`FrameHistograms::follow`] `stack`'s shared track as it now stands: what a
+/// sync calls once what it showed has widened a slider track or a measured
+/// range.
+pub(crate) fn follow_track(stack: &mut Document) {
+    let track = shared_track(stack);
+    stack.services.histograms.follow(track);
+}
+
 /// Make `stack`'s held histograms those of the stack as it stands, binned from
 /// `source` — kept when they already are, emptied when they describe anything
 /// else — and say which channels are still to be binned for it.
 ///
 /// One flag per channel, indexed by channel; the form [`build_jobs`] takes.
 pub(crate) fn prepare(stack: &mut Document, source: HistogramSource) -> [bool; MAX_CHANNELS] {
-    if !stack.services.histograms.holds(stack, source) {
-        let key = HistogramKey::of(stack);
-        let histograms = &mut stack.services.histograms;
-        histograms.held = Some(Held {
-            key,
-            source,
-            hists: Vec::new(),
-            done: [false; MAX_CHANNELS],
-        });
-        histograms.version += 1;
-    }
-    let mut missing = [false; MAX_CHANNELS];
-    if let Some(held) = &stack.services.histograms.held {
-        let n = stack.display.channel_count().min(MAX_CHANNELS);
-        for (m, done) in missing.iter_mut().zip(&held.done).take(n) {
-            *m = !done;
+    let key = HistogramKey::of(stack);
+    let channels = stack.display.channel_count();
+    stack.services.histograms.prepare(key, source, channels)
+}
+
+impl FrameHistograms {
+    /// [`prepare`], for a stack of `channels` channels whose key is `key`:
+    /// what a sync holding planes borrowed from the stack's file calls, which
+    /// `prepare` would borrow whole.
+    pub(crate) fn prepare(
+        &mut self,
+        key: HistogramKey,
+        source: HistogramSource,
+        channels: usize,
+    ) -> [bool; MAX_CHANNELS] {
+        let holds = self
+            .held
+            .as_ref()
+            .is_some_and(|held| held.source == source && held.key == key);
+        if !holds {
+            self.held = Some(Held {
+                key,
+                source,
+                hists: Vec::new(),
+                relaid: None,
+                done: [false; MAX_CHANNELS],
+            });
+            self.version += 1;
         }
+        let mut missing = [false; MAX_CHANNELS];
+        if let Some(held) = &self.held {
+            let n = channels.min(MAX_CHANNELS);
+            for (m, done) in missing.iter_mut().zip(&held.done).take(n) {
+                *m = !done;
+            }
+        }
+        missing
     }
-    missing
 }
 
 /// Bin the planes just decoded to show the frame, for the channels `missing`

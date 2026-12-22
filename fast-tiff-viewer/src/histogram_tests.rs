@@ -389,6 +389,7 @@ fn a_frame_past_the_texture_limit_is_binned_from_its_overview() {
         roi,
         channels: jobs.iter().map(|j| j.channel).collect(),
         planes,
+        ranges: Vec::new(),
     };
     residency.overview = Some(Overview::capture(built, W, H, revision, usize::MAX).expect("spans"));
 
@@ -455,6 +456,7 @@ fn a_whole_frame_view_too_large_to_keep_is_binned_as_it_is_built() {
         roi,
         channels: jobs.iter().map(|j| j.channel).collect(),
         planes,
+        ranges: Vec::new(),
     };
     let binning = Binning::of(&stack);
     let want: Vec<Histogram> = built
@@ -499,4 +501,85 @@ fn playback_throttles_binning_on_this_thread() {
         held.may_bin_inline(Some(1.0)),
         "a restarted clock is not a gap"
     );
+}
+
+/// Laid out again over a wider track, a histogram keeps its total, its
+/// counted samples and its channel, and lands within two samples a bin (of
+/// some 780) of what binning the same samples over that track gives, for
+/// samples spread evenly across its bins: each bin of the wider track takes
+/// a rounded share of at most two of the narrower. Over the track it was binned over it is unchanged.
+#[test]
+fn a_histogram_laid_out_over_a_wider_track_is_close_to_one_binned_over_it() {
+    let narrow = Window::new(0.0, 1000.0);
+    let units = SampleUnits::float(narrow);
+    let samples: Vec<f32> = (0..200_000)
+        .map(|i| i as f32 * 1000.0 / 200_000.0)
+        .collect();
+    let binned = bin(3, Samples::F32(&samples), narrow, units);
+    assert_eq!(binned.relaid(narrow), binned);
+    for wide in [
+        Window::new(0.0, 1000.5),
+        Window::new(-500.0, 1500.0),
+        Window::new(-7.25, 3333.0),
+        Window::new(0.0, 100_000.0),
+    ] {
+        let relaid = binned.relaid(wide);
+        let want = bin(3, Samples::F32(&samples), wide, units);
+        assert_eq!((relaid.lo, relaid.hi), (wide.lo, wide.hi), "{wide:?}");
+        assert_eq!((relaid.channel, relaid.counted), (3, binned.counted));
+        let total: u32 = relaid.bins.iter().sum();
+        assert_eq!(total, want.bins.iter().sum::<u32>(), "{wide:?}");
+        assert_eq!(relaid.peak, relaid.bins.iter().copied().max().unwrap());
+        for (b, (&got, &want)) in relaid.bins.iter().zip(&want.bins).enumerate() {
+            assert!(
+                got.abs_diff(want) <= 2,
+                "{wide:?} bin {b}: {got} for {want}"
+            );
+        }
+    }
+}
+
+/// A shared track that grows past the one the held histograms were binned
+/// over, as a frame shown widens it, keeps them plotted, laid out again over
+/// it, from what was binned however often it grows; they still do not
+/// describe the stack, so they are binned again once that is allowed. A
+/// track that moves otherwise, as switching the active range on does here,
+/// plots nothing until they are.
+#[test]
+fn held_histograms_follow_a_track_that_grows() {
+    let mut stack = movie(1, 1);
+    let opened = Window::new(0.0, 65535.0);
+    show(&mut stack);
+    let binned = stack.histograms().shown(&stack).to_vec();
+    assert_eq!((binned[0].lo, binned[0].hi), opened.into());
+    let version = stack.services.histograms.version();
+    // A track that grows twice is laid out from what was binned each time,
+    // not from the last layout.
+    for hi in [70_000.0, 400_000.0] {
+        let wider = Window::new(-10.0, hi);
+        stack.display.set_window(0, wider);
+        assert_eq!(shared_track(&stack), wider);
+        assert!(
+            stack.histograms().shown(&stack).is_empty(),
+            "before following"
+        );
+        follow_track(&mut stack);
+        let shown = stack.histograms().shown(&stack);
+        assert_eq!(shown, [binned[0].relaid(wider)], "{wider:?}");
+        assert!(!stack.histograms().describes(&stack));
+        assert_eq!(
+            stack.services.histograms.version(),
+            version,
+            "nothing binned"
+        );
+    }
+    crate::DocumentMut::new(&mut stack).set_active_range_only(true);
+    follow_track(&mut stack);
+    assert!(
+        stack.histograms().shown(&stack).is_empty(),
+        "a track that moved"
+    );
+    assert_eq!(complete(&mut stack, true), 1);
+    let shown = stack.histograms().shown(&stack);
+    assert_eq!((shown[0].lo, shown[0].hi), shared_track(&stack).into());
 }

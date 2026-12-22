@@ -396,17 +396,22 @@ struct MovieSync {
     /// A float channel's slider track, or its measured range, grew to hold
     /// what was shown: the frontend draws it, and the histograms are binned
     /// again over the shared track it moved (the union of the measured
-    /// ranges with "Show active range only" on, of the tracks with it off).
+    /// ranges with "Show active range only" on, of the tracks with it off);
+    /// during playback once the throttle allows, those held being laid out
+    /// over it until then.
     widened: bool,
 }
 
 /// The finite range of the planes a sync uploads of each channel whose slider
 /// track grows ([`SampleUnits::track_grows`](crate::SampleUnits::track_grows)),
 /// every value of them ([`crate::channels::shown_range`]): what the track is
-/// widened to hold once they are up ([`Display::widen_bounds`]). Not before:
-/// the histograms a sync bins from the same planes are binned over the track
-/// as it was, and held under it, so they are binned again over the new one
-/// rather than kept as if they were of it. Nothing is folded of the other
+/// widened to hold once they are up ([`Display::widen_bounds`]), and before
+/// anything is binned of them, so that the histograms of a frame that widens
+/// the track are binned once, over the track it leaves, from the planes in
+/// hand. Folded by the read-ahead's worker for the frames it reads ahead,
+/// decoded or read in place, and by the window worker for the windows it
+/// builds of a frame past the texture limit; here only for the planes
+/// decoded or assembled here without either. Nothing is folded of the other
 /// channels.
 struct Seen {
     grows: [bool; MAX_CHANNELS],
@@ -427,26 +432,31 @@ impl Seen {
     }
 
     /// Note `data`, a plane of channel `channel` being uploaded: by `folded`,
-    /// its range as the read-ahead found it, when it did, or else by folding
-    /// it here.
-    fn note(&mut self, channel: usize, data: Samples<'_>, folded: Option<Window>) {
+    /// its range as the read-ahead found it, when it folded it (`Some(None)`:
+    /// no value of it is finite), or else by folding it here.
+    fn note(&mut self, channel: usize, data: Samples<'_>, folded: Option<Option<Window>>) {
         let Samples::F32(values) = data else {
             return;
         };
         if !self.grows.get(channel).is_some_and(|&g| g) {
             return;
         }
-        if let Some(range) = folded.or_else(|| crate::channels::shown_range(values)) {
+        let range = match folded {
+            Some(range) => range,
+            None => crate::channels::shown_range(values),
+        };
+        if let Some(range) = range {
             let slot = &mut self.ranges[channel];
             *slot = Some(slot.map_or(range, |had| had.union(range)));
         }
     }
 
-    /// Widen each channel's track to what was noted of it; whether any moved.
-    fn widen(self, display: &mut Display) -> bool {
+    /// Widen each channel's track to what was noted of it since this was last
+    /// asked; whether any moved.
+    fn widen(&mut self, display: &mut Display) -> bool {
         let mut widened = false;
-        for (c, seen) in self.ranges.into_iter().enumerate() {
-            if let Some(seen) = seen {
+        for (c, seen) in self.ranges.iter_mut().enumerate() {
+            if let Some(seen) = seen.take() {
                 widened |= display.widen_bounds(c, seen);
             }
         }
@@ -474,12 +484,10 @@ fn sync_movie<R: ImageRenderer>(
     // Whether showing the frame binned anything, by the time the read-ahead
     // is asked for the next one.
     let histograms_before = loaded.services.histograms.version();
-    // A view of the whole of a frame past the texture limit is binned as it
-    // is built (see `capture_overview`).
-    let bin = current.histograms.inline;
     let mut result = Ok(());
     let mut shown = false;
     let mut seen = Seen::of(&loaded.display);
+    let mut widened = false;
     let frame_index = loaded.plane_key(loaded.frame());
     let (fw, fh) = loaded
         .tiff
@@ -511,8 +519,10 @@ fn sync_movie<R: ImageRenderer>(
         if from_overview {
             let (tw, th) = roi.texture_size();
             let o = residency.overview.as_ref().expect("checked");
+            // Not noted: it was when it was first shown, under this revision,
+            // and a track only grows.
             for (channel, plane) in o.built.channels.iter().zip(&o.built.planes) {
-                upload_texture(renderer, *channel, tw, th, plane, &mut seen);
+                write_texture(renderer, *channel, tw, th, plane);
             }
         } else if partial {
             // Decode only the strips the window covers, a band at a time. This
@@ -540,8 +550,9 @@ fn sync_movie<R: ImageRenderer>(
                 Ok(planes) => {
                     let (tw, th) = roi.texture_size();
                     for (job, plane) in jobs.iter().zip(&planes) {
-                        upload_texture(renderer, job.channel, tw, th, plane, &mut seen);
+                        upload_texture(renderer, job.channel, tw, th, plane, &mut seen, None);
                     }
+                    widened |= seen.widen(&mut loaded.display);
                     // If that was the whole frame, keep it: it is what the next
                     // view leaving its window will fall back on.
                     let built = window::Built {
@@ -549,7 +560,9 @@ fn sync_movie<R: ImageRenderer>(
                         roi,
                         channels,
                         planes,
+                        ranges: Vec::new(),
                     };
+                    let bin = current.histograms.inline;
                     capture_overview(loaded, residency, built, fw, fh, revision, mode, bin);
                 }
                 Err(e) => result = Err(e),
@@ -561,22 +574,30 @@ fn sync_movie<R: ImageRenderer>(
             // only costs a little redundant work; it can never upload the
             // wrong frame.
             let mut used_prefetch = false;
+            // Of a frame read ahead in place, what the worker folded of it:
+            // the frame itself is read below, as it is shown.
+            let mut folded = Vec::new();
             let ready = loaded
                 .services
                 .prefetch
                 .as_ref()
                 .and_then(|p| p.take_matching(revision, frame_index));
             if let Some(mut ready) = ready {
-                if prefetch_matches(&ready, &jobs) {
+                if ready.channels.is_empty() {
+                    folded = std::mem::take(&mut ready.folded);
+                } else if prefetch_matches(&ready, &jobs) {
                     for ch in &ready.channels {
                         let data = ch.data.view();
                         seen.note(ch.channel, data, ch.range);
                         upload(renderer, ch.channel, ch.width, ch.height, &roi, data);
                     }
                     used_prefetch = true;
+                    widened |= seen.widen(&mut loaded.display);
                     if current.histograms.wanted {
                         // While it goes on reading ahead, a frame it did not
                         // bin is left to it: the next is asked for binned.
+                        // One that moved the track too: what is held is laid
+                        // out again over the new one meanwhile (see the end).
                         let bin_here = current.histograms.inline && !read_ahead;
                         keep_read_ahead_histograms(loaded, &mut ready, bin_here);
                     }
@@ -588,13 +609,6 @@ fn sync_movie<R: ImageRenderer>(
                 }
             }
             if !used_prefetch {
-                // The channels whose histograms this decode is to give, asked
-                // before it, because the planes it returns borrow the document.
-                let missing = if current.histograms.inline {
-                    histogram::prepare(loaded, HistogramSource::Frame)
-                } else {
-                    [false; MAX_CHANNELS]
-                };
                 // One call decodes every enabled channel; RGB planes share a
                 // single decompression pass. Into this view's buffers, which
                 // last frame's decode left the right size; and borrowed where
@@ -610,10 +624,23 @@ fn sync_movie<R: ImageRenderer>(
                 ) {
                     Ok(planes) => {
                         for (job, data) in jobs.iter().zip(planes.views(&inline.bufs)) {
-                            seen.note(job.channel, data, None);
+                            let range = folded.iter().find(|(c, _)| *c == job.channel);
+                            seen.note(job.channel, data, range.map(|&(_, r)| r));
                             let (w, h) = (job.width, job.height);
                             upload(renderer, job.channel, w, h, &roi, data);
                         }
+                        widened |= seen.widen(&mut loaded.display);
+                        // The channels to bin, under the key of the stack as
+                        // the planes leave it. Keyed here rather than by
+                        // `prepare`, which would borrow the file they borrow.
+                        let missing = if current.histograms.inline {
+                            let key = histogram::HistogramKey::of(loaded);
+                            let n = loaded.display.channel_count();
+                            let histograms = &mut loaded.services.histograms;
+                            histograms.prepare(key, HistogramSource::Frame, n)
+                        } else {
+                            [false; MAX_CHANNELS]
+                        };
                         // Binned from the planes just uploaded, which is all
                         // a histogram of them costs.
                         let binned = histogram::bin_shown(
@@ -697,12 +724,17 @@ fn sync_movie<R: ImageRenderer>(
                 let roi = built.roi;
                 let (tw, th) = roi.texture_size();
                 renderer.ensure_size(tw, th, kinds);
-                for (channel, plane) in built.channels.iter().zip(&built.planes) {
-                    upload_texture(renderer, *channel, tw, th, plane, &mut seen);
+                // Noted by the ranges the worker folded of the planes as it
+                // built them, so this thread passes over none of their values.
+                for (i, (channel, plane)) in built.channels.iter().zip(&built.planes).enumerate() {
+                    let folded = built.range(i);
+                    upload_texture(renderer, *channel, tw, th, plane, &mut seen, folded);
                 }
+                widened |= seen.widen(&mut loaded.display);
                 residency.uploaded(roi, frame_index, revision);
                 residency.pending_window = None;
                 shown = true;
+                let bin = current.histograms.inline;
                 capture_overview(loaded, residency, built, fw, fh, revision, mode, bin);
             }
             None => match &loaded.services.window_worker {
@@ -725,7 +757,7 @@ fn sync_movie<R: ImageRenderer>(
                     // them for a few frames; only the one it lands on is worth
                     // decoding.
                     if !in_flight && !view_moving {
-                        worker.request(frame_index, plan.want, revision, jobs);
+                        worker.request(frame_index, plan.want, revision, jobs, seen.grows);
                         residency.pending_window = Some((frame_index, plan.want, revision));
                     }
                     // Keep the frames coming until it lands; nothing else would
@@ -750,8 +782,9 @@ fn sync_movie<R: ImageRenderer>(
                         let (tw, th) = plan.want.texture_size();
                         renderer.ensure_size(tw, th, kinds);
                         for (job, plane) in jobs.iter().zip(&planes) {
-                            upload_texture(renderer, job.channel, tw, th, plane, &mut seen);
+                            upload_texture(renderer, job.channel, tw, th, plane, &mut seen, None);
                         }
+                        widened |= seen.widen(&mut loaded.display);
                         // Its twin above records this; leaving it out here
                         // means the next sync re-decodes a window already
                         // uploaded.
@@ -762,16 +795,22 @@ fn sync_movie<R: ImageRenderer>(
                             roi: plan.want,
                             channels: jobs.iter().map(|j| j.channel).collect(),
                             planes,
+                            ranges: Vec::new(),
                         };
+                        let bin = current.histograms.inline;
                         capture_overview(loaded, residency, built, fw, fh, revision, mode, bin);
                     }
                 }
             },
         }
     }
-    // The tracks last, the histograms of the planes having been binned over
-    // them as they were (see `Seen`).
-    let widened = seen.widen(&mut loaded.display);
+    // What showing the frame widened and did not bin over (the throttle on
+    // this thread shut, or the read-ahead binning the next frame instead):
+    // the histograms held go on being plotted, laid out again over the wider
+    // track, until the throttle lets a frame be binned.
+    if widened {
+        histogram::follow_track(loaded);
+    }
     result.map(|()| MovieSync {
         pending,
         shown,
@@ -897,7 +936,8 @@ fn upload<R: ImageRenderer>(
     );
 }
 
-/// Write an already-sized plane to its texture, noting it in `seen`.
+/// Write an already-sized plane to its texture, noting it in `seen`, by
+/// `folded` when its range was folded where it was built (see [`Seen::note`]).
 fn upload_texture<R: ImageRenderer>(
     renderer: &mut R,
     channel: usize,
@@ -905,8 +945,9 @@ fn upload_texture<R: ImageRenderer>(
     h: u32,
     data: &Decoded,
     seen: &mut Seen,
+    folded: Option<Option<Window>>,
 ) {
-    seen.note(channel, data.view(), None);
+    seen.note(channel, data.view(), folded);
     write_texture(renderer, channel, w, h, data);
 }
 
@@ -945,6 +986,8 @@ fn sync_volume<R: VolumeRenderer>(
     notices: &mut Notices,
 ) -> bool {
     let mut needs_repaint = false;
+    // Whether a volume built widened a track or a measured range.
+    let mut widened = false;
     let is_4d = loaded.display.dims().slices > 1;
     let time = if is_4d { loaded.frame() } else { 0 };
 
@@ -990,7 +1033,7 @@ fn sync_volume<R: VolumeRenderer>(
                 let generation = res.generation;
                 if let Some(volume) = built {
                     log_build(&volume, time);
-                    needs_repaint |= widen_to_volume(&mut loaded.display, &volume.packed);
+                    widened |= widen_to_volume(&mut loaded.display, &volume.packed);
                     upload_volume(renderer, &volume.packed, res, notices);
                 }
                 // Mark built even on failure so we don't retry every frame (the
@@ -1019,13 +1062,21 @@ fn sync_volume<R: VolumeRenderer>(
             let inline = CancelToken::never();
             if let Ok(Some(volume)) = crate::volume::build_volume(&loaded.tiff, &plan, &inline) {
                 log_build(&volume, time);
-                needs_repaint |= widen_to_volume(&mut loaded.display, &volume.packed);
+                widened |= widen_to_volume(&mut loaded.display, &volume.packed);
                 upload_volume(renderer, &volume.packed, res, notices);
             }
             if res.generation == generation {
                 res.built_frame = Some(time);
             }
         }
+    }
+
+    // The frontend draws the wider track, and the histograms held go on
+    // being plotted over it until the 2D frame is binned again (see
+    // `histogram::complete`), as the 2D view does (see `sync_movie`).
+    if widened {
+        histogram::follow_track(loaded);
+        needs_repaint = true;
     }
 
     renderer.set_volume_interp(view.interp);

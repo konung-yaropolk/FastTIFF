@@ -577,9 +577,10 @@ struct SliceOut<'a, 's> {
     z: u32,
     row: &'a mut Vec<f32>,
     bricks: &'a mut BrickMaxima,
-    /// Per channel, the magnitude its stored values saturate at, where the
-    /// format would otherwise hold them as infinite
-    /// ([`SampleUnits::volume_limit`]).
+    /// Per channel, the magnitude its finite stored values saturate at, where
+    /// the format would otherwise hold them as infinite
+    /// ([`SampleUnits::volume_limit`]). An infinity or a NaN of the file is
+    /// stored as it is.
     limits: &'a [Option<f32>],
 }
 
@@ -596,7 +597,9 @@ impl SliceOut<'_, '_> {
         let layout = self.layout;
         if let Some(&Some(limit)) = self.limits.get(c) {
             for v in self.row.iter_mut() {
-                *v = v.clamp(-limit, limit);
+                if v.is_finite() {
+                    *v = v.clamp(-limit, limit);
+                }
             }
         }
         let (t, k) = layout.place(c);
