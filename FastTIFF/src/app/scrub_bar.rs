@@ -2,6 +2,7 @@
 //! and contrast panel, and the status line.
 
 use super::*;
+use fast_tiff_viewer::roi::VramShare;
 
 /// What laying the bottom bar out leaves for the rest of the frame, beside the
 /// commands its controls queued.
@@ -39,6 +40,7 @@ impl ViewerApp {
         let mut playback_fps = self.core.playback.fps();
         let mut decode_mode = self.core.decode_mode;
         let mut large_image_mode = self.core.large_image_mode;
+        let mut vram_share = self.core.vram_share;
         // Read here, before the stack is borrowed for the controls: what the
         // last sync found the frame to be on this device.
         let over_texture_limit = self.core.over_texture_limit();
@@ -296,7 +298,7 @@ impl ViewerApp {
 
             if panel_expanded {
                 ui.separator();
-                // Wrapping, not clipping: this row holds up to six independent
+                // Wrapping, not clipping: this row holds several independent
                 // control groups, and which of them are present depends on the
                 // file. Narrow the window — or open the web build, whose chrome
                 // is drawn half again as large — and the tail of the row used to
@@ -493,11 +495,17 @@ impl ViewerApp {
                             })
                             .response
                             .on_hover_text(
-                                "This image is larger than the graphics card can hold as one texture, \
-                                 so only part of it is resident at a time.",
+                                "The full image exceeds the texture size or memory limit. \
+                                 Zoom in to see individual pixels.",
                             );
                         row_has_items = true;
                     }
+
+                    // The same ceiling applies to 2D images and 3D volumes.
+                    if row_has_items {
+                        ui.separator();
+                    }
+                    vram_selector(ui, &mut vram_share);
 
                     // The two pop-up toggles. They flow with the rest of the
                     // row rather than being pinned to its right edge: once the
@@ -505,9 +513,7 @@ impl ViewerApp {
                     // a button that jumps to the end of whichever line happens
                     // to be last is harder to find than one that simply follows
                     // the controls.
-                    if row_has_items {
-                        ui.separator();
-                    }
+                    ui.separator();
                     if histogram_button(ui).clicked() {
                         cmds.push(UiCommand::ToggleWindow(WindowId::HISTOGRAM));
                     }
@@ -548,10 +554,32 @@ impl ViewerApp {
         if large_image_mode != self.core.large_image_mode {
             cmds.push(UiCommand::SetLargeImageMode(large_image_mode));
         }
+        if vram_share != self.core.vram_share {
+            cmds.push(UiCommand::SetVramShare(vram_share));
+        }
         Bar {
             response,
             drawn_info,
             scrubber_held,
         }
     }
+}
+
+fn vram_selector(ui: &mut egui::Ui, share: &mut VramShare) {
+    const NOTE: &str = "This caps the share of available VRAM for 2D images and 3D volumes. FastTIFF uses only what it needs.\n\n\
+                        Lower the limit if other apps or FastTIFF windows run low on VRAM.";
+    ui.label("VRAM limit:");
+    egui::ComboBox::from_id_salt("vram_share")
+        .width(64.0)
+        .selected_text(share.label())
+        .show_ui(ui, |ui| {
+            ui.set_width(218.0);
+            for option in VramShare::ALL {
+                ui.selectable_value(share, option, option.label());
+            }
+            ui.separator();
+            ui.add(egui::Label::new(RichText::new(NOTE).small()).wrap());
+        })
+        .response
+        .on_hover_text(NOTE);
 }

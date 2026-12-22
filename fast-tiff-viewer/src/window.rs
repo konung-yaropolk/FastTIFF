@@ -12,7 +12,9 @@
 
 use crate::bandcache::{self, BandCache};
 use crate::display::Revision;
-use crate::prefetch::{decode_jobs, ChannelBufs, ChannelJob, Decoded, ReadScratch, Samples};
+use crate::prefetch::{
+    decode_band, decode_jobs, ChannelBufs, ChannelJob, Decoded, ReadScratch, Samples,
+};
 use crate::roi::{self, Roi};
 use crate::worker::{CancelToken, Cancelled, LatestWorker, Unclaimed};
 use fast_tiff_lib::{Crop, FrameInfo, TiffStack};
@@ -202,10 +204,10 @@ pub(crate) fn assemble(
     // Caching only pays when a later view can hit it. A window spanning more
     // bands than the cache holds — the zoomed-out overview, which covers every
     // row and never moves — would evict each band before it could be re-used.
-    let span_bytes = (grid.end - grid.start) as usize
-        * rows_per_band as usize
-        * frame_w as usize
-        * per_sample.max(1);
+    let span_bytes = ((grid.end - grid.start) as usize)
+        .saturating_mul(rows_per_band as usize)
+        .saturating_mul(frame_w as usize)
+        .saturating_mul(per_sample.max(1));
     let worth_caching = span_bytes <= bandcache::MAX_CACHE_BYTES;
 
     // The columns the window wants. On a tiled frame these narrow the decode to
@@ -295,13 +297,16 @@ pub(crate) fn assemble(
         }
 
         if bands.get(frame_index, &channels, band, cols).is_none() {
-            let crop = Crop::Region {
-                cols: want_cols.clone(),
-                rows: rows.clone(),
-            };
             // Kept in the band cache, so owned, in buffers of its own.
             let mut fresh = ChannelBufs::default();
-            let got = decode_jobs(tiff, jobs, Some(&crop), &mut fresh, scratch)?;
+            let got = decode_band(
+                tiff,
+                jobs,
+                want_cols.clone(),
+                rows.clone(),
+                &mut fresh,
+                scratch,
+            )?;
             got.own(&mut fresh);
             let covered = got.coverage.clone().expect("a crop's coverage");
             let (got_cols, got_rows) = (covered.cols, covered.rows);
@@ -371,8 +376,7 @@ pub(crate) struct Built {
 
 /// The most RAM a retained overview may occupy.
 ///
-/// An overview is a planned resident window, so [`roi::MAX_ROI_BYTES`] already
-/// bounds it — at 512 MB, which is far too much to hold for the life of a file.
+/// Tiled mode keeps only a small CPU copy even when VRAM is plentiful.
 /// This is sized instead at ten times the ~6 MB a fit view of a gigapixel
 /// mosaic costs on an ordinary panel, which leaves room for a HiDPI one and
 /// refuses the combinations (4K, several float channels) where holding it would
@@ -380,10 +384,10 @@ pub(crate) struct Built {
 pub(crate) const OVERVIEW_MAX_BYTES: usize = 64 << 20;
 
 /// The retention budget for `mode` — see [`Overview::capture`].
-pub(crate) fn overview_budget(mode: roi::LargeImageMode) -> usize {
+pub(crate) fn overview_budget(mode: roi::LargeImageMode, bytes: usize) -> usize {
     match mode {
-        roi::LargeImageMode::Preload => roi::MAX_PRELOAD_BYTES,
-        roi::LargeImageMode::Tiled => OVERVIEW_MAX_BYTES,
+        roi::LargeImageMode::Preload => roi::preload_budget(bytes),
+        roi::LargeImageMode::Tiled => OVERVIEW_MAX_BYTES.min(bytes),
     }
 }
 

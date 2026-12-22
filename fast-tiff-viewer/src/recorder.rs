@@ -82,6 +82,8 @@ pub(crate) struct Recorder {
     /// How many times the free memory was asked for. A `Cell`, as a backend
     /// answers it through `&self`.
     pub(crate) memory_asks: Cell<usize>,
+    pub(crate) image_memory_asks: Cell<usize>,
+    pub(crate) image_results: VecDeque<std::task::Poll<Result<(), String>>>,
     /// The 2D-texture limit it reports.
     pub(crate) max_2d: u32,
     /// How it says it stores volumes.
@@ -105,6 +107,8 @@ impl Default for Recorder {
             calls: Vec::new(),
             allocated: None,
             memory_asks: Cell::new(0),
+            image_memory_asks: Cell::new(0),
+            image_results: VecDeque::new(),
             max_2d: 16384,
             caps: VolumeCaps {
                 max_3d_size: 2048,
@@ -166,6 +170,37 @@ impl Recorder {
 impl ImageRenderer for Recorder {
     fn max_2d_texture_size(&self) -> u32 {
         self.max_2d
+    }
+
+    fn image_memory_available(&self) -> Option<u64> {
+        self.image_memory_asks.set(self.image_memory_asks.get() + 1);
+        self.free
+    }
+
+    fn try_ensure_size(
+        &mut self,
+        width: u32,
+        height: u32,
+        kinds: &[ChannelKind],
+    ) -> std::task::Poll<Result<(), String>> {
+        use std::task::Poll;
+        // Unchanged storage has no new allocation to refuse.
+        if self
+            .allocated
+            .as_ref()
+            .is_some_and(|(w, h, k)| (*w, *h) == (width, height) && k == kinds)
+        {
+            self.ensure_size(width, height, kinds);
+            return Poll::Ready(Ok(()));
+        }
+        let result = self
+            .image_results
+            .pop_front()
+            .unwrap_or(Poll::Ready(Ok(())));
+        if matches!(result, Poll::Ready(Ok(()))) {
+            self.ensure_size(width, height, kinds);
+        }
+        result
     }
 
     /// Held to the limit it reports: both backends refuse a texture past it

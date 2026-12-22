@@ -20,7 +20,7 @@
 //! file; the three properties above are required of both.
 
 use crate::roi::LargeImageMode::Tiled;
-use crate::roi::{extract, plan, Budget, Roi, MAX_ROI_BYTES};
+use crate::roi::{extract, plan, Budget, Roi, DEFAULT_IMAGE_BUDGET};
 use crate::PhysicalPx;
 
 /// A viewport large enough that it never drives the stride — so the tests below
@@ -278,7 +278,7 @@ fn wider_channels_buy_a_coarser_window_for_the_same_budget() {
     );
     for roi in [cheap, dear] {
         let (tw, th) = roi.texture_size();
-        assert!((tw as usize) * (th as usize) * 3 <= MAX_ROI_BYTES || roi.stride > 1);
+        assert!((tw as usize) * (th as usize) * 3 <= DEFAULT_IMAGE_BUDGET);
     }
 }
 
@@ -590,35 +590,73 @@ fn every_planned_window_cuts_to_exactly_its_texture() {
     }
 }
 
-/// The guard that keeps all of this from costing anything on ordinary images.
-///
-/// A frame the device can hold takes the original path — decoded whole,
-/// uploaded whole, no window planned and no copy made. Only a frame past the
-/// texture limit pays. Worth pinning rather than leaving implicit, because the
-/// cost of getting it wrong is a slower viewer for everyone in exchange for a
-/// feature almost nobody needs.
 #[test]
-fn only_frames_past_the_texture_limit_need_a_window() {
-    use crate::roi::needs_window;
+fn a_whole_frame_must_fit_both_the_axes_and_the_channel_budget() {
+    let gray = Budget::new(16_384, 1, Tiled);
     for (w, h) in [(1u32, 1u32), (512, 512), (4096, 4096), (16_384, 16_384)] {
-        assert!(
-            !needs_window(w, h, 16_384),
-            "{w}x{h} fits a 16k device and must not be windowed"
+        assert!(!gray.needs_window(w, h), "{w}x{h} should fit");
+    }
+    assert!(gray.needs_window(16_385, 16_384));
+    assert!(gray.needs_window(16_384, 16_385));
+
+    let gray16 = Budget::new(32_768, 2, Tiled);
+    assert!(!gray16.needs_window(16_384, 16_384)); // exactly 512 MiB
+    assert!(gray16.needs_window(16_384, 16_385));
+    assert!(Budget::new(32_768, RGB8, Tiled).needs_window(16_384, 16_384));
+    assert!(Budget::new(32_768, 4, Tiled).needs_window(32_768, 32_768)); // 4 GiB
+    assert!(Budget::new(u32::MAX, 24, Tiled).needs_window(u32::MAX, u32::MAX));
+}
+
+#[test]
+fn each_vram_share_is_a_ceiling_on_available_bytes() {
+    use crate::roi::VramShare;
+    assert_eq!(VramShare::default(), VramShare::Percent95);
+    assert_eq!(
+        VramShare::default().image_budget(None),
+        DEFAULT_IMAGE_BUDGET
+    );
+    for (share, percent) in VramShare::ALL.into_iter().zip([95, 75, 50, 25]) {
+        assert_eq!(share.label(), format!("{percent}%"));
+        assert_eq!(share.image_budget(Some(0)), 0);
+        assert_eq!(share.image_budget(Some(1001)), percent * 10);
+        assert_eq!(
+            share.image_budget(None),
+            (DEFAULT_IMAGE_BUDGET as u64 * percent as u64 / 95) as usize
         );
     }
-    assert!(
-        needs_window(16_385, 16_384, 16_384),
-        "one texel over on either axis is over"
-    );
-    assert!(needs_window(16_384, 16_385, 16_384));
-    assert!(
-        needs_window(40_000, 12_788, 32_768),
-        "the mosaic this exists for"
-    );
-    assert!(
-        !needs_window(40_000, 12_788, 65_536),
-        "...but not on a device that could hold it"
-    );
+}
+
+#[test]
+fn available_memory_can_admit_a_31k_rgb_frame_above_the_fallback() {
+    use crate::roi::VramShare;
+    #[cfg(target_pointer_width = "64")]
+    {
+        assert_eq!(VramShare::Percent50.image_budget(Some(16 << 30)), 8 << 30);
+        assert_eq!(
+            VramShare::Percent95.image_budget(Some(u64::MAX)),
+            isize::MAX as usize
+        );
+        let bytes = VramShare::default().image_budget(Some(4 << 30));
+        for axis in [16_384, 32_768] {
+            let budget = Budget::new(axis, RGB8, Tiled).with_bytes(bytes);
+            assert_eq!(budget.needs_window(31_000, 21_000), axis < 31_000);
+        }
+    }
+}
+
+#[test]
+fn a_31k_rgb_frame_uses_an_overview_then_a_full_resolution_crop_on_a_32k_gpu() {
+    let (w, h) = (31_000, 21_000);
+    let budget = Budget::new(32_768, RGB8, Tiled);
+    assert!(budget.needs_window(w, h));
+    let fit = plan(w, h, WHOLE.0, WHOLE.1, PANEL, budget).resident;
+    assert!(fit.spans_whole_frame(w, h) && fit.stride > 1);
+    let zoom = plan(w, h, [0.5; 2], [0.04; 2], PANEL, budget).resident;
+    assert_eq!(zoom.stride, 1);
+    for window in [fit, zoom] {
+        let (tw, th) = window.texture_size();
+        assert!(!budget.needs_window(tw, th));
+    }
 }
 
 // ---------------------------------------------------------------------------

@@ -150,23 +150,13 @@ pub(crate) fn apply_resolved_dimensions_reporting(
         slices: resolved.slices,
         frames: resolved.frames,
     };
-    // Chunky RGB and CMYK put their channels in one IFD's sample planes, which
-    // changes how many IFDs a given shape addresses. Asked of the frame rather
-    // than of `display.layout()`, because on a fresh load `setup_rgb` has not run
-    // yet — it runs after this.
-    let shares_an_ifd = loaded
-        .tiff
-        .frames
-        .first()
-        .is_some_and(|f| f.is_rgb() || f.is_cmyk());
+    // RGB and CMYK put their channels in one IFD's sample planes. On a
+    // fresh load the frame already knows this, before the display is set up.
+    let first = loaded.tiff.frames.first();
+    let rgb = first.is_some_and(|f| f.is_rgb());
+    let cmyk = first.is_some_and(|f| f.is_cmyk());
     loaded.display.plane_mismatch =
-        clamp_to_available(&mut dims, shares_an_ifd, loaded.tiff.frames.len());
-    let resolved = fast_tiff_lib::ResolvedDimensions {
-        channels: dims.channels,
-        slices: dims.slices,
-        frames: dims.frames,
-        ..resolved
-    };
+        clamp_to_available(&mut dims, rgb || cmyk, loaded.tiff.frames.len());
     // Both move the display's layout revision, which is what everything
     // decoded under the old interpretation — the frame on the GPU, a frame
     // read ahead, a window being built, the retained overview, the decoded
@@ -174,14 +164,23 @@ pub(crate) fn apply_resolved_dimensions_reporting(
     // viewer's residency at the top of its next sync, each worker and cache
     // as it is asked. Nothing here has to know about any of them.
     loaded.display.set_dims(dims);
+    // Colour components always open at their full range. Scanning for an
+    // intensity window here would decode the entire image before the first
+    // windowed read, only to discard the result.
+    if rgb {
+        return setup_rgb(loaded);
+    }
+    if cmyk {
+        return setup_cmyk(loaded);
+    }
     loaded.display.mode = loaded.tiff.meta.mode;
-    let shown = crate::display::Display::shown_channels(resolved.channels);
+    let shown = crate::display::Display::shown_channels(dims.channels);
     loaded.display.reseed_luts(&loaded.tiff.meta, shown);
     loaded
         .display
         .set_settings(build_channel_settings_reporting(
             &loaded.tiff,
-            resolved.channels,
+            dims.channels,
             on_channel,
         ));
     loaded.set_frame(0);
@@ -215,7 +214,7 @@ pub(crate) fn rgb_channel_plan(spp: usize) -> Vec<bool> {
 /// the additive shader would blend in as a solid color wash over the picture.
 /// Off-by-default is the only setting that's harmless for both: the channel row
 /// is visible, and one click shows it.
-pub(crate) fn setup_rgb(loaded: &mut Document) {
+fn setup_rgb(loaded: &mut Document) {
     let spp = loaded
         .tiff
         .frames
@@ -282,7 +281,7 @@ pub(crate) fn setup_rgb(loaded: &mut Document) {
 /// display model (and the frame index), so it is as safe to call on a stack
 /// already on screen as on one just opened: the display's revisions moving is
 /// what has a viewer drop everything it holds of the old mapping.
-pub(crate) fn setup_cmyk(loaded: &mut Document) {
+fn setup_cmyk(loaded: &mut Document) {
     // Addressed as RGB is (the channels are planes of one IFD), and told
     // apart from it so the channels are known to be derived.
     loaded.display.set_layout(ChannelLayout::Cmyk);

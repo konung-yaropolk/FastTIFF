@@ -608,6 +608,32 @@ impl ImageRenderer for ImageRenderResources {
         self.max_2d
     }
 
+    fn image_memory_available(&self) -> Option<u64> {
+        self.free_video_memory()
+    }
+
+    fn try_ensure_size(
+        &mut self,
+        width: u32,
+        height: u32,
+        kinds: &[ChannelKind],
+    ) -> std::task::Poll<Result<(), String>> {
+        use std::task::Poll;
+        let mut layout = self.channels;
+        if !layout.update(width, height, kinds) {
+            return Poll::Ready(Ok(()));
+        }
+        unsafe { drain_errors(&self.gl) };
+        self.ensure_size(width, height, kinds);
+        if unsafe { self.gl.get_error() } == glow::OUT_OF_MEMORY {
+            // Storage is replaced in place. Release any successful planes
+            // and invalidate the layout before the viewer tries again.
+            self.ensure_size(1, 1, &[]);
+            return Poll::Ready(Err("OpenGL ran out of texture memory".into()));
+        }
+        Poll::Ready(Ok(()))
+    }
+
     fn ensure_size(&mut self, width: u32, height: u32, kinds: &[ChannelKind]) {
         if !self.channels.update(width, height, kinds) {
             return;
@@ -711,15 +737,9 @@ impl ImageRenderer for ImageRenderResources {
     }
 }
 
-impl VolumeRenderer for ImageRenderResources {
-    /// Every kind at its own width: 8-bit and 16-bit as normalized integers,
-    /// float as `f32`.
-    fn volume_caps(&self) -> VolumeCaps {
-        self.volume.caps
-    }
-
+impl ImageRenderResources {
     /// What the driver says is free (`GL_NVX_gpu_memory_info` on NVIDIA,
-    /// `GL_ATI_meminfo` on AMD), plus what the current volume holds. Both
+    /// `GL_ATI_meminfo` on AMD). Both
     /// count the whole device, other programs included, so they are the
     /// cautious figure; `None` on a driver with neither.
     ///
@@ -728,7 +748,7 @@ impl VolumeRenderer for ImageRenderResources {
     /// integrated GPU is a small carve-out of system RAM (or nothing at all,
     /// on Intel's), while textures there live in system RAM anyway: going by
     /// it would cut a volume to a fraction for no gain.
-    fn volume_memory_available(&self) -> Option<u64> {
+    fn free_video_memory(&self) -> Option<u64> {
         /// `GL_NVX_gpu_memory_info`: the dedicated memory, and the free part
         /// of it, KiB.
         const DEDICATED_VIDMEM_NVX: u32 = 0x9047;
@@ -752,10 +772,22 @@ impl VolumeRenderer for ImageRenderResources {
         } else {
             return None;
         };
-        if free_kib <= 0 {
-            return None;
-        }
-        Some(free_kib as u64 * 1024 + self.volume.state.resident_bytes())
+        u64::try_from(free_kib).ok().map(|kib| kib * 1024)
+    }
+}
+
+impl VolumeRenderer for ImageRenderResources {
+    /// Every kind at its own width: 8-bit and 16-bit as normalized integers,
+    /// float as `f32`.
+    fn volume_caps(&self) -> VolumeCaps {
+        self.volume.caps
+    }
+
+    fn volume_memory_available(&self) -> Option<u64> {
+        Some(
+            self.free_video_memory()?
+                .saturating_add(self.volume.state.resident_bytes()),
+        )
     }
 
     /// When a texture's size and format are unchanged (a 4D timepoint step),

@@ -17,8 +17,8 @@
 //! on as plain values, so the residency plan, the volume plan and the budget
 //! are worked out from numbers, not from a GPU: the 2D limit on every sync and
 //! the [`VolumeCaps`] on every volume plan (both fields a backend set when it
-//! was made, so a read costs nothing), and the free memory once a volume
-//! generation, as asking the driver can cost a system call or two.
+//! was made, so a read costs nothing). Free memory is queried once per
+//! image layout and once per volume generation.
 
 use crate::camera::{build_volume_params, VolumeChannel};
 use crate::display::{ChannelMasks, Revision};
@@ -129,9 +129,8 @@ impl Viewer {
         }
 
         // Work out what should be resident for this view, and size the textures
-        // to it. For everything that fits a texture this is the whole frame at
-        // full resolution, exactly as before; only a frame past the device limit
-        // gets a window.
+        // to it. Keep the whole frame at full resolution when it fits both
+        // the device dimensions and the combined channel budget.
         let (frame_w, frame_h) = loaded
             .tiff
             .frames
@@ -139,14 +138,100 @@ impl Viewer {
             .map_or((0, 0), |f| (f.width, f.height));
         let large_mode = self.large_image_mode;
         let max_2d = renderer.max_2d_texture_size();
-        let target = plan_residency(loaded, residency, max_2d, current, &image, large_mode);
-        // Size the textures to what is being *shown*, not to what is being
-        // prepared: resizing now would blank the picture for as long as the new
-        // window takes to build, which is the stall this avoids.
-        if let Some(r) = target {
-            let (tw, th) = r.show.texture_size();
-            renderer.ensure_size(tw, th, kinds);
+        if self.view_mode == ViewMode::Volume && (pending.new_volume || residency.roi.is_some()) {
+            // The volume contains every slice. Give the inactive 2D textures
+            // back before measuring headroom for the 3D build.
+            renderer.ensure_size(1, 1, &[]);
+            residency.roi = None;
+            residency.frame = None;
+            discard_image_work(loaded, residency);
         }
+        if self.vram_share != residency.vram_share && residency.volume.planned_budget.is_some() {
+            let volume = &mut residency.volume;
+            let budget = volume_budget(
+                self.vram_share,
+                volume.available_vram,
+                crate::available_memory(),
+                volume.budget_cap,
+            );
+            let plan = plan_volume(
+                loaded,
+                renderer.volume_caps(),
+                0,
+                budget,
+                &self.volume,
+                &inputs.volume,
+            );
+            if !volume_still_fits(loaded, volume, &plan) {
+                // Invalidate even a completed result waiting on the worker.
+                // Its old generation must never override the new ceiling.
+                if volume.uploaded_generation.take().is_some() {
+                    renderer.release_volume();
+                }
+                volume.uploaded_dims = None;
+                volume.rebuild();
+                if self.view_mode != ViewMode::Volume {
+                    loaded.services.volume_builder = None;
+                }
+                self.notices.volume_replaced();
+            }
+            volume.planned_budget = Some(budget);
+        }
+        if residency.image_budget.is_none() {
+            residency.image_available = renderer.image_memory_available();
+        }
+        if residency.image_budget.is_none() || self.vram_share != residency.vram_share {
+            let free = residency.image_available;
+            let bpt = texel_bytes(kinds);
+            let bytes = self.vram_share.image_budget(free).max(bpt);
+            if residency.image_budget.is_some_and(|old| bytes < old) {
+                // An older worker result or retained overview can bypass the
+                // new plan. Keep the current pixels if they still fit.
+                discard_image_work(loaded, residency);
+                if residency.roi.is_some_and(|r| r.texture_bytes(bpt) > bytes) {
+                    residency.roi = None;
+                    residency.frame = None;
+                }
+                if residency
+                    .overview
+                    .as_ref()
+                    .is_some_and(|o| o.built.roi.texture_bytes(bpt) > bytes)
+                {
+                    residency.overview = None;
+                }
+            }
+            residency.vram_share = self.vram_share;
+            residency.image_budget = Some(bytes);
+            log::debug!("2D texture ceiling {bytes} bytes, available GPU memory {free:?}");
+        }
+        // Size only the window being shown. A finer one may still be under
+        // construction. A failed allocation lowers the budget before we
+        // plan again, so even the first decode stays within the new limit.
+        let target = loop {
+            if residency.image_budget == Some(0) {
+                if self.view_mode == ViewMode::Volume {
+                    break None;
+                }
+                return outcome;
+            }
+            let Some(r) = plan_residency(loaded, residency, max_2d, current, &image, large_mode)
+            else {
+                break None;
+            };
+            if self.view_mode == ViewMode::Volume {
+                // The histogram still needs the full-frame limit above.
+                break None;
+            }
+            match size_image(renderer, loaded, residency, r.show, kinds) {
+                Ok(ImageSize::Ready) => break Some(r),
+                Ok(ImageSize::Retry) => continue,
+                Ok(ImageSize::Pending) => {
+                    outcome.needs_repaint = true;
+                    return outcome;
+                }
+                Err(e) => self.notices.decode_failed(&e),
+            }
+        };
 
         if pending.upload_luts {
             for (c, lut) in loaded.display.luts().iter().enumerate().take(n_channels) {
@@ -164,6 +249,7 @@ impl Viewer {
                 loaded,
                 &self.volume,
                 &inputs.volume,
+                self.vram_share,
                 &mut residency.volume,
                 renderer,
                 &mut self.notices,
@@ -309,21 +395,65 @@ fn note_histograms(
     changed && clock.is_none()
 }
 
-/// Decide which window of the current frame should be on the GPU, whose 2D
-/// textures are at most `max_axis` a side, recording what that says about the
-/// frame (its stride, whether it is past the texture limit) in the residency.
-/// Returns the window now being targeted, or `None` when there is no frame to
-/// show.
-///
-/// Three outcomes, in decreasing order of how good the picture is:
-///
-/// - the frame fits a texture, so all of it is resident at full resolution;
-/// - it does not fit, but the decoded frame fits in memory, so a *window* of it
-///   is resident — full resolution when zoomed in, re-cut as the view moves;
-/// - it does not fit and cannot be held decoded either, so a coarse view of the
-///   whole frame is resident. Planning it as the whole frame is what makes this
-///   work without a cache: a window covering everything always serves the next
-///   view, so nothing is ever re-cut and nothing has to be decoded twice.
+/// Disabled channels also have allocated textures.
+fn texel_bytes(kinds: &[ChannelKind]) -> usize {
+    kinds
+        .iter()
+        .map(|k| k.bytes_per_sample())
+        .sum::<usize>()
+        .max(1)
+}
+
+enum ImageSize {
+    Ready,
+    Pending,
+    Retry,
+}
+
+fn discard_image_work(loaded: &mut Document, residency: &mut Residency) {
+    residency.pending_window = None;
+    residency.decode = Default::default();
+    loaded.services.window_worker = None;
+    loaded.services.prefetch = None;
+}
+
+fn size_image<R: ImageRenderer>(
+    renderer: &mut R,
+    loaded: &mut Document,
+    residency: &mut Residency,
+    roi: Roi,
+    kinds: &[ChannelKind],
+) -> anyhow::Result<ImageSize> {
+    use std::task::Poll;
+    let (w, h) = roi.texture_size();
+    let why = match renderer.try_ensure_size(w, h, kinds) {
+        Poll::Ready(Ok(())) => return Ok(ImageSize::Ready),
+        Poll::Pending => return Ok(ImageSize::Pending),
+        Poll::Ready(Err(why)) => why,
+    };
+    // Neither the retained overview nor an in-flight decode is guaranteed
+    // to fit the smaller budget. Discard them before planning another view.
+    residency.roi = None;
+    residency.frame = None;
+    residency.overview = None;
+    discard_image_work(loaded, residency);
+    if w == 1 && h == 1 {
+        residency.image_budget = Some(0);
+        anyhow::bail!("GPU could not allocate even a 1x1 image texture: {why}");
+    }
+    // A crop may be much smaller than the budget. Halve the failed size
+    // itself so every retry asks for strictly fewer bytes.
+    let bpt = texel_bytes(kinds);
+    let bytes = roi.texture_bytes(bpt);
+    let reduced = (bytes / 2).max(bpt);
+    log::warn!("GPU refused {w}x{h} textures ({why}), retrying with {reduced} bytes");
+    residency.image_budget = Some(reduced);
+    Ok(ImageSize::Retry)
+}
+
+/// Decide which window to show and record its stride and limits.
+/// Frames beyond either the axis limit or the texture memory budget use
+/// the large-image planner, which can still show a crop at full resolution.
 fn plan_residency(
     loaded: &Document,
     residency: &mut Residency,
@@ -335,20 +465,13 @@ fn plan_residency(
     let first = loaded.tiff.frames.first()?;
     let (w, h) = (first.width, first.height);
 
-    // Every display channel gets a full-size texture, disabled or not, so the
-    // per-texel cost is the sum over all of them.
-    let bytes_per_texel: usize = current
-        .masks
-        .kinds()
-        .iter()
-        .map(|k| k.bytes_per_sample())
-        .sum();
-
     // The ordinary case: it fits, so keep doing exactly what was done before.
     // Nothing below this line runs for an image of ordinary size — no planning,
     // no cropping, no extra copy — which is what keeps the machinery for huge
     // frames from costing anything on the frames that do not need it.
-    residency.over_texture_limit = roi::needs_window(w, h, max_axis);
+    let budget = roi::Budget::new(max_axis, texel_bytes(current.masks.kinds()), mode)
+        .with_bytes(residency.image_budget.unwrap_or(roi::DEFAULT_IMAGE_BUDGET));
+    residency.over_texture_limit = budget.needs_window(w, h);
     if !residency.over_texture_limit {
         residency.gpu_stride = 1;
         let full = Roi::full(w, h);
@@ -360,7 +483,6 @@ fn plan_residency(
         });
     }
 
-    let budget = roi::Budget::new(max_axis, bytes_per_texel, mode);
     let plan = roi::plan(
         w,
         h,
@@ -583,7 +705,9 @@ fn sync_movie<R: ImageRenderer>(
     // reads it straight from the file — so reaching it costs only the upload.
     // Skipped when behind (parallel decode handles that).
     let n = loaded.frame_count();
-    if read_ahead && n > 1 {
+    // The window path never consumes whole-frame decodes. Preparing one
+    // anyway would defeat the memory bound as soon as playback starts.
+    if !partial && read_ahead && n > 1 {
         // Started on the first frame read ahead: a stack that is never played
         // needs no thread for it.
         loaded.services.start_prefetch(&loaded.tiff);
@@ -631,12 +755,20 @@ fn sync_movie<R: ImageRenderer>(
                 // than what is now wanted — that is what made it usable.
                 let roi = built.roi;
                 let (tw, th) = roi.texture_size();
-                renderer.ensure_size(tw, th, kinds);
+                residency.pending_window = None;
+                if !matches!(
+                    size_image(renderer, loaded, residency, roi, kinds)?,
+                    ImageSize::Ready
+                ) {
+                    return Ok(MovieSync {
+                        pending: true,
+                        shown: false,
+                    });
+                }
                 for (channel, plane) in built.channels.iter().zip(&built.planes) {
                     upload_texture(renderer, *channel, tw, th, plane);
                 }
                 residency.uploaded(roi, frame_index, revision);
-                residency.pending_window = None;
                 shown = true;
                 capture_overview(loaded, residency, built, fw, fh, revision, mode, bin);
             }
@@ -670,6 +802,19 @@ fn sync_movie<R: ImageRenderer>(
                 None => {
                     // No worker — no threads, or the thread could not start.
                     // Take the stall rather than never sharpening.
+                    if !matches!(
+                        size_image(renderer, loaded, residency, plan.want, kinds)?,
+                        ImageSize::Ready
+                    ) {
+                        return Ok(MovieSync {
+                            pending: true,
+                            shown: false,
+                        });
+                    }
+                    // A resize discards the previous pixels, even if the
+                    // following synchronous decode fails.
+                    residency.frame = None;
+                    residency.roi = None;
                     let assembled = window::assemble(
                         &loaded.tiff,
                         &mut loaded.services.bands,
@@ -681,25 +826,23 @@ fn sync_movie<R: ImageRenderer>(
                         &mut residency.decode.scratch,
                     );
                     residency.decode.scratch.release();
-                    if let Ok(planes) = assembled {
-                        let (tw, th) = plan.want.texture_size();
-                        renderer.ensure_size(tw, th, kinds);
-                        for (job, plane) in jobs.iter().zip(&planes) {
-                            upload_texture(renderer, job.channel, tw, th, plane);
-                        }
-                        // Its twin above records this; leaving it out here
-                        // means the next sync re-decodes a window already
-                        // uploaded.
-                        residency.uploaded(plan.want, frame_index, revision);
-                        shown = true;
-                        let built = window::Built {
-                            frame_index,
-                            roi: plan.want,
-                            channels: jobs.iter().map(|j| j.channel).collect(),
-                            planes,
-                        };
-                        capture_overview(loaded, residency, built, fw, fh, revision, mode, bin);
+                    let planes = assembled?;
+                    let (tw, th) = plan.want.texture_size();
+                    for (job, plane) in jobs.iter().zip(&planes) {
+                        upload_texture(renderer, job.channel, tw, th, plane);
                     }
+                    // Its twin above records this; leaving it out here
+                    // means the next sync re-decodes a window already
+                    // uploaded.
+                    residency.uploaded(plan.want, frame_index, revision);
+                    shown = true;
+                    let built = window::Built {
+                        frame_index,
+                        roi: plan.want,
+                        channels: jobs.iter().map(|j| j.channel).collect(),
+                        planes,
+                    };
+                    capture_overview(loaded, residency, built, fw, fh, revision, mode, bin);
                 }
             },
         }
@@ -778,7 +921,10 @@ fn capture_overview(
     {
         histogram::bin_whole_view(loaded, &built);
     }
-    let budget = window::overview_budget(mode);
+    let budget = window::overview_budget(
+        mode,
+        residency.image_budget.unwrap_or(roi::DEFAULT_IMAGE_BUDGET),
+    );
     if let Some(o) = window::Overview::capture(built, fw, fh, revision, budget) {
         let (tw, th) = o.built.roi.texture_size();
         log::debug!(
@@ -838,6 +984,22 @@ fn upload_texture<R: ImageRenderer>(
     }
 }
 
+/// A percentage change only requires decoding again if it changes the
+/// actual resolution. A worker result from the old plan must be replaced.
+fn volume_still_fits(loaded: &Document, res: &VolumeResidency, plan: &VolumePlan) -> bool {
+    if res.requested.is_some()
+        || res.uploaded_generation != Some(res.generation)
+        || !plan.can_fit_voxel()
+    {
+        return false;
+    }
+    loaded.dimensions().is_some_and(|(w, h)| {
+        let d = loaded.volume_depth();
+        let (sx, sy, sz) = plan.strides((w, h, d));
+        res.uploaded_dims == Some((w.div_ceil(sx), h.div_ceil(sy), d.div_ceil(sz)))
+    })
+}
+
 /// 3D path: make sure the volume textures hold the current timepoint, then push
 /// the camera + per-channel window params. Returns whether a build is in flight
 /// (so the frontend keeps polling).
@@ -853,6 +1015,7 @@ fn sync_volume<R: VolumeRenderer>(
     loaded: &mut Document,
     view: &VolumeSettings,
     inputs: &VolumeInputs,
+    share: roi::VramShare,
     res: &mut VolumeResidency,
     renderer: &mut R,
     notices: &mut Notices,
@@ -881,9 +1044,21 @@ fn sync_volume<R: VolumeRenderer>(
         // The driver is asked what is free once a generation, not once a
         // frame: it can cost a system call or two.
         let budget = *res.planned_budget.get_or_insert_with(|| {
-            volume_budget(renderer.volume_memory_available(), res.budget_cap)
+            res.available_vram = renderer.volume_memory_available();
+            volume_budget(
+                share,
+                res.available_vram,
+                crate::available_memory(),
+                res.budget_cap,
+            )
         });
         let plan = plan_volume(loaded, renderer.volume_caps(), time, budget, view, inputs);
+        if !plan.can_fit_voxel() {
+            notices.set(Notice::Volume(VolumeNote::NoRoom(
+                "no memory available for a volume".into(),
+            )));
+            return false;
+        }
         let mut handled = false;
         // Started on first 3D use, over the same stack as the window — so a
         // stack held in memory gets one too.
@@ -1056,25 +1231,18 @@ pub(crate) fn plan_volume(
     }
 }
 
-/// The share of the GPU memory the renderer reports free that a volume may
-/// take; the rest is left for the frame textures, the window and everyone
-/// else on the GPU.
-pub(crate) const VOLUME_SHARE_OF_FREE: f64 = 0.5;
-
-/// The bytes a volume may take on the GPU: half of `free`, what the renderer
-/// reports free (the current volume counted as free, since it is replaced),
-/// or [`crate::volume::DEFAULT_VOLUME_BUDGET`] when it cannot tell; within
-/// [`crate::volume::MIN_VOLUME_BUDGET`]..=[`crate::volume::MAX_VOLUME_BUDGET`],
-/// and no more than `cap` (set after an upload ran out of memory).
-pub(crate) fn volume_budget(free: Option<u64>, cap: Option<usize>) -> usize {
-    let base = free
-        .map(|free| (free as f64 * VOLUME_SHARE_OF_FREE) as usize)
-        .unwrap_or(crate::volume::DEFAULT_VOLUME_BUDGET);
-    base.clamp(
-        crate::volume::MIN_VOLUME_BUDGET,
-        crate::volume::MAX_VOLUME_BUDGET,
-    )
-    .min(cap.unwrap_or(usize::MAX))
+/// The selected VRAM ceiling, limited by host staging space and any
+/// smaller retry after an allocation failure. Never round a low limit up.
+fn volume_budget(
+    share: roi::VramShare,
+    free: Option<u64>,
+    ram: Option<u64>,
+    cap: Option<usize>,
+) -> usize {
+    share
+        .budget(free, crate::volume::DEFAULT_VOLUME_BUDGET)
+        .min(crate::volume::ram_limit(ram))
+        .min(cap.unwrap_or(usize::MAX))
 }
 
 /// Upload a built volume. When the GPU ran out of memory, rebuild it at no
@@ -1089,6 +1257,7 @@ fn upload_volume<R: VolumeRenderer>(
     match renderer.upload_packed_volume(volume) {
         Ok(()) => {
             res.uploaded_generation = Some(res.generation);
+            res.uploaded_dims = Some(volume.layout.dims);
             notices.volume_uploaded();
         }
         Err(e @ scivis_render::VolumeUploadError::OutOfMemory(_)) => {

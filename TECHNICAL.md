@@ -433,11 +433,24 @@ beside a file. Details are in [`oir-reader/README.md`](oir-reader/README.md).
   whose length is not. The file already open stays on screen and usable until
   the new one lands. (A browser has no threads to spawn, so there the load
   still blocks.)
-- **Frames larger than one GPU texture, at full resolution** — every GPU caps a
-  texture at 16384 or 32768 pixels per axis, and mosaics run well past it
-  (Hubble's Andromeda is 40000 x 12788). Such a frame is shown through a
-  *window*: the part you are looking at is kept on the GPU, and re-cut as you
-  pan. Zoomed out that is a reduced view of the whole frame, flagged
+- **Large images at full resolution.** FastTIFF checks both the GPU's
+  per-axis texture limit and the decoded size of all display channels,
+  including disabled ones. On the first render of each file or new channel
+  layout, it measures how much dedicated GPU memory the driver reports
+  as available. The **VRAM limit** in the expanded bottom panel sets a
+  ceiling of 95% (default), 75%, 50%, or 25% of that amount. FastTIFF
+  allocates only the textures the image needs. Lower the limit if other
+  apps or FastTIFF windows run low on VRAM. Changes apply to the current
+  image, 3D volumes and subsequent files in the same window.
+
+  Without a usable estimate, the default ceiling is 512 MiB and lower
+  settings reduce it proportionally. Panning and zooming keep the budget
+  stable. If the GPU refuses a texture
+  allocation, FastTIFF retries with half the bytes of the failed request.
+
+  A frame exceeding either limit is shown through a *window*. The part
+  you are looking at is kept on the GPU and updated as you pan. Zoomed
+  out, that is a reduced view of the whole frame, flagged
   `1/N scale` in the toolbar; zoom in and the flag disappears, because you are
   then looking at the file's own pixels.
 
@@ -456,12 +469,13 @@ beside a file. Details are in [`oir-reader/README.md`](oir-reader/README.md).
     two levels, so a zoom crosses one boundary instead of a dozen, panning and
     zooming out decode nothing at all, and the reduced view aliases far less:
     point-sampling every second pixel of a stitched mosaic moirés where every
-    sixteenth does. Costs up to 512 MB held for the life of the file, so it is
-    worth choosing when you know the file fits that.
+    sixteenth does. The reduced copy can occupy as much system RAM as the
+    texture budget for the life of the file. The browser limits that copy
+    to 96 MiB.
 
   The rest of this section describes the machinery both share.
 
-  Nothing is held in memory to make that work. Moving the window decodes only
+  Moving the window decodes only
   the *strips* it covers (`Crop::Rows`), a band at a time, so both the time
   and the peak memory follow what is on screen rather than the size of the
   file — tenths of a second and a couple of hundred megabytes for a window of
@@ -586,10 +600,18 @@ with the same per-channel LUTs and contrast as the 2D view.
   - **Rays step by the voxel size along their own direction**, and a frame
     has a fixed ceiling on its work, so no view of any volume runs long enough
     for the system to reset the GPU.
-- **Sized to the GPU's real memory.** The volume's budget is half of what the
-  driver says is free (Vulkan, DX12 and NVIDIA/AMD OpenGL can say; elsewhere,
-  and on integrated GPUs, whose memory is the computer's own, 768 MB). If an
-  upload still runs out, the volume is rebuilt at half its size. A stack too
+- **Sized to the GPU's real memory.** The same **VRAM limit** applies to 3D
+  volumes. FastTIFF measures available VRAM before building the volume and
+  uses that figure for all timepoints. Each texture and mip level counts
+  toward the ceiling. Changing the limit keeps an existing volume when its
+  resolution would stay the same. Without a driver estimate, 95% uses a
+  768 MiB ceiling and lower settings reduce it proportionally.
+
+  The volume is assembled in system RAM. On Windows and Linux, its packed
+  size is also limited to half the available physical RAM, leaving space
+  for decoding and uploads. A 32-bit build also limits it to 1 GiB.
+  If an upload runs out of memory, FastTIFF retries at up to half the
+  failed size, down to a 32 MiB retry threshold. A stack too
   large is reduced by **averaging** boxes of voxels
   rather than keeping one in so many; the axis reduced first is the one
   whose voxels are physically finest, so a stack of thick optical sections

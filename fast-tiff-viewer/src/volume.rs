@@ -55,16 +55,19 @@ pub(crate) const DEFAULT_VOLUME_BUDGET: usize = 768 << 20;
 /// below this there is no volume worth showing.
 pub(crate) const MIN_VOLUME_BUDGET: usize = 32 << 20;
 
-/// The most a budget may be, whatever the GPU has: the volume is built in RAM
-/// before it is uploaded, and a frontend with a large card should not find its
-/// host out of memory instead. 4 GB on a 64-bit host; 1 GB where addresses are
-/// 32 bits (a browser's wasm32), whose whole address space is 4 GB — and where
-/// `4 << 30` would not even fit in a `usize`.
-pub(crate) const MAX_VOLUME_BUDGET: usize = if usize::BITS >= 64 {
-    (4u64 << 30) as usize
-} else {
-    1 << 30
-};
+/// The packed volume is built in RAM before upload. Leave half the available
+/// RAM for parallel slice decoding, staging, and other programs. On 32-bit
+/// hosts the file and the volume must also share a small address space.
+pub(crate) fn ram_limit(available: Option<u64>) -> usize {
+    let address_limit = if usize::BITS == 32 {
+        1 << 30
+    } else {
+        isize::MAX as usize
+    };
+    available.map_or(address_limit, |free| {
+        (free / 2).min(address_limit as u64) as usize
+    })
+}
 
 /// A built volume, packed for upload.
 pub(crate) type BuiltVolume = PackedVolume;
@@ -108,6 +111,27 @@ pub(crate) struct VolumePlan {
     pub detail_cap: u32,
 }
 
+impl VolumePlan {
+    pub(crate) fn strides(&self, dims: (u32, u32, u32)) -> (u32, u32, u32) {
+        choose_strides(
+            dims,
+            self.units.len().min(MAX_CHANNELS),
+            self.format,
+            self.budget,
+            self.scale,
+            self.max_dim,
+            self.detail_cap,
+        )
+    }
+
+    /// The smallest possible packed volume has one voxel and one mip level.
+    pub(crate) fn can_fit_voxel(&self) -> bool {
+        self.budget >= MAX_CHANNELS * 4
+            || self.budget
+                >= VolumeLayout::new((1, 1, 1), self.units.len(), self.format).total_bytes()
+    }
+}
+
 /// How many source voxels per output voxel along each axis, for a volume of
 /// `dims` voxels with `channels` channels stored as `format`.
 ///
@@ -128,12 +152,26 @@ pub(crate) fn choose_strides(
     let limit = max_dim.max(64).min(detail_cap.max(64));
     let dims = [dims.0.max(1), dims.1.max(1), dims.2.max(1)];
     let mut stride = dims.map(|d| d.div_ceil(limit).max(1));
-    let per_voxel = pack::bytes_per_voxel(channels, format);
+    let voxel_bytes = VolumeLayout::new((1, 1, 1), channels, format).total_bytes();
+    let voxel_limit = (budget / voxel_bytes) as u128;
+    if voxel_limit == 0 {
+        return (dims[0], dims[1], dims[2]);
+    }
     let scale = scale.map(|s| if s.is_finite() && s > 0.0 { s } else { 1.0 });
     loop {
         let out = [0, 1, 2].map(|i| dims[i].div_ceil(stride[i]));
-        let bytes = out.iter().map(|&o| o as f64).product::<f64>() * per_voxel;
-        if bytes <= budget as f64 {
+        // A thin volume can reach one voxel on one axis before the other
+        // axes stop shrinking. Count each actual mip level. Use wide math
+        // because even a rejected candidate can exceed the address space.
+        let levels = pack::mip_levels((out[0], out[1], out[2]));
+        let voxels: u128 = (0..levels)
+            .map(|level| {
+                out.iter()
+                    .map(|&d| u128::from((d >> level).max(1)))
+                    .product::<u128>()
+            })
+            .sum();
+        if voxels <= voxel_limit {
             break;
         }
         let pick = (0..3).filter(|&i| out[i] > 1).min_by(|&a, &b| {
@@ -186,18 +224,13 @@ pub(crate) fn build_volume(
     let ckinds: Vec<ChannelKind> = plan.units[..n].iter().map(|u| u.kind()).collect();
     let affines: Vec<(f32, f32)> = plan.units[..n].iter().map(|u| u.volume_affine()).collect();
 
-    let (sx, sy, sz) = choose_strides(
-        (w, h, depth),
-        n,
-        plan.format,
-        plan.budget,
-        plan.scale,
-        plan.max_dim,
-        plan.detail_cap,
-    );
+    let (sx, sy, sz) = plan.strides((w, h, depth));
     let out = |n: u32, s: u32| n.div_ceil(s);
     let (ow, oh, od) = (out(w, sx), out(h, sy), out(depth, sz));
     let layout = VolumeLayout::new((ow, oh, od), n, plan.format);
+    if layout.total_bytes() > plan.budget {
+        return Ok(None);
+    }
     let mut packed = PackedVolume::new(layout.clone());
 
     // Parallel across output slices: hand each task its slab of every packed

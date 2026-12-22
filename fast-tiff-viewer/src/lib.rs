@@ -136,6 +136,7 @@ pub mod plugins;
 // exported as ImageJ point ROIs. In the Plugins menu, but a tool rather than
 // a registry plugin; see the module for why it is here. (A comment, not docs:
 // outer docs would have rustdoc resolve the module's own links from here.)
+mod memory;
 pub mod point_counter;
 mod prefetch;
 /// A renderer that records what the sync sends it, for its tests.
@@ -166,6 +167,7 @@ pub use display::{ChannelLayout, Dims, Display, DisplayMut, GrayLuts, Revision};
 pub use document::{ChannelSettings, Document, DocumentMut, SampleUnits, Window};
 pub use frame::{FrameInputs, ImageInputs, Pose, VolumeInputs};
 pub use loader::{LoadSource, LoadStage};
+pub use memory::available_memory;
 pub use notice::{Notice, NoticeKind, ShapeNote, VolumeNote};
 pub use screen::PhysicalPx;
 pub use sync::SyncOutcome;

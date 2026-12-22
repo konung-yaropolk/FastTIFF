@@ -42,6 +42,7 @@ impl ChannelTextures {
 }
 
 /// The image size and channel kinds the 2D textures are allocated for.
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ChannelAllocation {
     size: (u32, u32),
     /// `None` for a channel that is not there, whose textures are dummies.

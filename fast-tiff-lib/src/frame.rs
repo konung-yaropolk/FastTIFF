@@ -237,6 +237,34 @@ impl<'a> Frame<'a> {
         }
     }
 
+    /// A view of exactly these full-width rows when one uncompressed strip
+    /// holds the frame in row order. Returns `None` for an empty or invalid
+    /// range, or when the layout does not allow this shortcut.
+    ///
+    /// Unlike [`crop`](Self::crop), this can split a strip. A viewer reading
+    /// a large interleaved image in bands can then deinterleave just one
+    /// band at a time. Horizontal prediction starts afresh on every row.
+    pub fn uncompressed_rows(&self, rows: Range<u32>) -> Option<Frame<'a>> {
+        let info = self.info();
+        if info.is_planar() || rows.is_empty() || rows.end > info.height {
+            return None;
+        }
+        // whole_strip checks the decoded length and that offset + length
+        // fits in u64. Both endpoints below are within that interval.
+        let offset = info.whole_strip()?;
+        let row_bytes = info.decoded_len().ok()? as u64 / u64::from(info.height);
+        let mut band = info.clone();
+        band.height = rows.end - rows.start;
+        band.rows_per_strip = band.height;
+        band.strip_offsets = crate::Strips::One(offset + u64::from(rows.start) * row_bytes);
+        band.strip_byte_counts = crate::Strips::One(u64::from(band.height) * row_bytes);
+        Some(Frame {
+            info: Cow::Owned(band),
+            order: self.order,
+            bytes: self.bytes,
+        })
+    }
+
     /// The pieces covering part of this frame, as a frame of its own, and what
     /// it covers. Arithmetic on the strip table only: nothing is read.
     ///
