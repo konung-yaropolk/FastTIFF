@@ -10,7 +10,7 @@
 //! selection and read-ahead wiring for free instead of reimplementing them.
 
 use crate::channels::refresh_pseudocolor;
-use crate::dimensions::{apply_resolved_dimensions_reporting, setup_cmyk, setup_rgb};
+use crate::dimensions::apply_resolved_dimensions_reporting;
 use crate::display::{ChannelLayout, Display, DisplayMut};
 use crate::loader::LoadStage;
 use crate::prefetch::Prefetcher;
@@ -252,10 +252,8 @@ impl Document {
 
     /// [`open`](Self::open), reporting how far it has got.
     ///
-    /// Opening is two costs: indexing the IFD chain, whose length is not known
-    /// until it has been walked, and then one contrast scan per channel, which
-    /// is countable. `on_stage` therefore sees an unquantified `Reading`
-    /// followed by a counted `Contrast`, which is as honest as the work allows.
+    /// Indexing the IFD chain reports `Reading`. Channels that need contrast
+    /// scans then report `Contrast`. RGB and CMYK use fixed display ranges.
     #[cfg(feature = "mmap")]
     pub(crate) fn open_reporting(
         path: PathBuf,
@@ -343,17 +341,6 @@ impl Document {
             &mut |done, total| on_stage(LoadStage::Contrast { done, total }),
         );
         stack.display.has_z_axis = stack.display.dims().slices > 1;
-        // Chunky RGB overrides the channel layout: the sample planes of each IFD
-        // become red/green/blue display channels.
-        if stack.tiff.frames.first().is_some_and(|f| f.is_rgb()) {
-            setup_rgb(&mut stack);
-        }
-        // CMYK (Separated) frames become three converted RGB channels. Checked
-        // separately from `is_rgb` rather than folded into it: `is_rgb` means
-        // photometric=2, and these planes are derived, not stored.
-        if stack.tiff.frames.first().is_some_and(|f| f.is_cmyk()) {
-            setup_cmyk(&mut stack);
-        }
         // Remember the file's own LUT (a single-channel image carrying a
         // ColorMap / ImageJ LUT) so the LUT selector can offer a "Built-in"
         // option that restores it. Captured now, before pseudocolor could touch

@@ -45,7 +45,7 @@
 //! change asks of the renderer is answered without one, and tested so.
 
 use crate::display::{Display, Revision};
-use crate::roi::Roi;
+use crate::roi::{Roi, VramShare};
 use crate::window::Overview;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -59,10 +59,16 @@ pub(crate) struct Residency {
     /// is the file's own resolution, higher when the view had to be coarsened
     /// to fit a texture. Worked out on every sync.
     pub(crate) gpu_stride: u32,
-    /// Whether the frame on screen is past the device's per-axis texture
-    /// limit, and so can only be shown through a window at all. Worked out on
-    /// every sync, since it depends on the device.
+    /// Whether the full frame exceeds the device's per-axis limit or the
+    /// texture memory budget across all channels. Worked out on every sync.
     pub(crate) over_texture_limit: bool,
+    /// Reuse the initial estimate when changing the ceiling. A new query
+    /// would count the currently displayed image against its own budget.
+    pub(crate) image_available: Option<u64>,
+    pub(crate) vram_share: VramShare,
+    /// Effective ceiling after any allocation failures. Zero means even
+    /// a 1x1 texture failed. None triggers a fresh query on the next sync.
+    pub(crate) image_budget: Option<usize>,
     /// The window of the frame the 2D textures are cut to. `None` until a
     /// frame has been uploaded under this layout.
     ///
@@ -134,6 +140,9 @@ impl Default for Residency {
             // what this device can hold.
             gpu_stride: 1,
             over_texture_limit: false,
+            image_available: None,
+            vram_share: VramShare::default(),
+            image_budget: None,
             roi: None,
             frame: None,
             luts: None,
@@ -210,6 +219,8 @@ impl Residency {
             // shape. A new document arrives the same way, its revisions never
             // having been seen.
             self.layout = Some(now.layout);
+            self.image_available = None;
+            self.image_budget = None;
             self.roi = None;
             self.frame = None;
             self.luts = None;
@@ -288,6 +299,11 @@ pub(crate) struct VolumeResidency {
     /// The GPU memory budget worked out for the current generation, so every
     /// timepoint of a 4D stack is built at the same size.
     pub(crate) planned_budget: Option<usize>,
+    /// Snapshot before the first upload. Percentage changes use the same
+    /// baseline even while the current volume occupies GPU memory.
+    pub(crate) available_vram: Option<u64>,
+    /// Reuse an upload when changing the ceiling leaves its resolution intact.
+    pub(crate) uploaded_dims: Option<(u32, u32, u32)>,
     /// The most bytes the volume may take after an upload ran out of GPU
     /// memory: half the volume that failed, so the next one is smaller
     /// whatever limited the last one's size. Kept across a layout change —
@@ -314,6 +330,8 @@ impl Default for VolumeResidency {
             uploaded_generation: None,
             requested: None,
             planned_budget: None,
+            available_vram: None,
+            uploaded_dims: None,
             budget_cap: None,
             release: true,
         }
@@ -333,6 +351,7 @@ impl VolumeResidency {
         // this one, and not drawn in the meantime (a frontend shows its
         // loading state until the new one lands).
         self.release |= self.uploaded_generation.take().is_some();
+        self.uploaded_dims = None;
         self.rebuild();
         true
     }

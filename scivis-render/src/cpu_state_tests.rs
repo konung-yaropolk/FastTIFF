@@ -21,6 +21,19 @@ fn each_kind_gets_its_textures() {
     assert_eq!(of(None), (false, (1, 1), (1, 1)));
 }
 
+#[test]
+fn image_usage_tracks_allocated_channels_and_crop_size() {
+    let mut allocation = ChannelAllocation::default();
+    assert_eq!(allocation.resident_bytes(), 0);
+    let kinds = [ChannelKind::Int8, ChannelKind::Int16, ChannelKind::Float];
+    allocation.update(4096, 2048, &kinds);
+    assert_eq!(allocation.resident_bytes(), 4096 * 2048 * (1 + 2 + 4));
+    allocation.update(129, 65, &kinds);
+    assert_eq!(allocation.resident_bytes(), 129 * 65 * 7);
+    allocation.update(1, 1, &[]);
+    assert_eq!(allocation.resident_bytes(), 0);
+}
+
 /// The textures are remade only when the size or a channel's kind changed:
 /// what a backend is made with (dummies) is no change, the same image again
 /// is none, and the kinds past the last channel there is room for are not
@@ -53,6 +66,21 @@ fn the_textures_are_remade_only_on_a_change() {
     a.update(8, 8, &many);
     many[MAX_CHANNELS] = ChannelKind::Float;
     assert!(!a.update(8, 8, &many), "past the last slot");
+}
+
+#[test]
+fn volume_usage_includes_packed_components_and_all_mips() {
+    let mut v = VolumeState {
+        layout: Some(crate::pack::VolumeLayout::new(
+            (8, 8, 8),
+            5,
+            TexelFormat::Unorm16,
+        )),
+        ..VolumeState::default()
+    };
+    assert_eq!(v.resident_bytes(), (512 + 64 + 8 + 1) * (4 + 1) * 2);
+    v.forget();
+    assert_eq!(v.resident_bytes(), 0);
 }
 
 fn params(window_max: f32) -> VolumeParams {

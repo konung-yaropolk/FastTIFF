@@ -151,12 +151,9 @@ pub enum HistogramSource {
     /// The frame itself, at its own resolution: the planes decoded to show it,
     /// with at most a million samples of each binned.
     Frame,
-    /// The overview of a frame too large for one texture
-    /// (the retained overview): every `stride`-th pixel along each axis
-    /// of the whole frame, which is never decoded whole. The same
-    /// distribution sampled differently, so the shape is the frame's but the
-    /// counts are not the counts [`Frame`](Self::Frame) would give, and a
-    /// feature narrower than the stride can be missed.
+    /// A filtered overview of a frame too large for one texture. Each
+    /// value represents a `stride` by `stride` cell. Averaging can change
+    /// the distribution, especially for features smaller than a cell.
     Overview { stride: u32 },
 }
 

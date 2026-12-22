@@ -218,12 +218,9 @@ fn histogram_window(
                 ui.separator();
                 ui.weak(format!("From the 1/{stride} overview"))
                     .on_hover_text(format!(
-                        "This frame is too large to decode whole, so its \
-                         histogram is binned from the coarse copy kept for \
-                         zooming out: one pixel in {stride} across and down. \
-                         The shape is the frame's; the counts are the \
-                         overview's, and a feature narrower than {stride} \
-                         pixels can be missed."
+                        "This histogram uses the filtered overview. Each value \
+                         represents a {stride} × {stride} area of the image. \
+                         Averaging can soften peaks or hide small features."
                     ));
             }
             // Auto and Reset drive the very sliders above them, so they

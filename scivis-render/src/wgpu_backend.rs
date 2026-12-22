@@ -109,6 +109,9 @@ pub struct ImageRenderResources {
     /// are only rebuilt when the frame size or the per-channel int/float
     /// layout changes (e.g. opening a different stack).
     channels: ChannelAllocation,
+    /// WebGPU resolves the allocation check asynchronously. Keep the old
+    /// bind group valid until the new textures have passed the check.
+    pending_image: Option<Box<(ImageTextures, LateCheck)>>,
     /// The device's 2D-texture limit, asked once.
     max_2d: u32,
 
@@ -339,6 +342,7 @@ impl ImageRenderResources {
             lut_texture,
             sampler,
             channels: ChannelAllocation::default(),
+            pending_image: None,
             max_2d: limits.max_texture_dimension_2d,
             volume_pipeline: volume.pipeline,
             volume_bind_group_layout: volume.layout,
@@ -360,6 +364,16 @@ impl ImageRenderResources {
             capture_target: None,
             capture: None,
         }
+    }
+
+    /// Bytes charged to the 2D texture budget by the current image or crop.
+    pub fn image_texture_bytes(&self) -> u64 {
+        self.channels.resident_bytes()
+    }
+
+    /// Bytes charged to the 3D texture budget, including all mip levels.
+    pub fn volume_texture_bytes(&self) -> u64 {
+        self.volume.resident_bytes()
     }
 
     // --- 3D volume ---------------------------------------------------------
@@ -741,19 +755,16 @@ impl ImageRenderResources {
     }
 }
 
-impl ImageRenderer for ImageRenderResources {
-    fn max_2d_texture_size(&self) -> u32 {
-        self.max_2d
-    }
+struct ImageTextures {
+    layout: ChannelAllocation,
+    int: [wgpu::Texture; MAX_CHANNELS],
+    float: [wgpu::Texture; MAX_CHANNELS],
+}
 
-    /// Rebuilds the bind group when anything changed.
-    fn ensure_size(&mut self, width: u32, height: u32, kinds: &[ChannelKind]) {
-        if !self.channels.update(width, height, kinds) {
-            return;
-        }
-        let want = self.channels.textures();
-        let device = &self.device;
-        self.channel_textures = std::array::from_fn(|c| {
+impl ImageTextures {
+    fn new(device: &wgpu::Device, layout: ChannelAllocation) -> Self {
+        let want = layout.textures();
+        let int = std::array::from_fn(|c| {
             // R8Uint or R16Uint, both sampled through the same
             // `texture_2d<u32>`.
             let (w, h) = want[c].int_size;
@@ -764,12 +775,21 @@ impl ImageRenderer for ImageRenderResources {
             };
             create_int_texture(device, w, h, format, &format!("FastTIFFchannel {c}"))
         });
-        self.channel_ftextures = std::array::from_fn(|c| {
+        let float = std::array::from_fn(|c| {
             let (w, h) = want[c].float_size;
             create_float_texture(device, w, h, &format!("FastTIFFchannel-f {c}"))
         });
+        Self { layout, int, float }
+    }
+}
+
+impl ImageRenderResources {
+    fn install_image(&mut self, textures: ImageTextures) {
+        self.channels = textures.layout;
+        self.channel_textures = textures.int;
+        self.channel_ftextures = textures.float;
         self.bind_group = build_bind_group(
-            device,
+            &self.device,
             &self.bind_group_layout,
             &self.uniform_buffer,
             &self.channel_textures,
@@ -777,6 +797,68 @@ impl ImageRenderer for ImageRenderResources {
             &self.lut_texture,
             &self.sampler,
         );
+    }
+}
+
+impl ImageRenderer for ImageRenderResources {
+    fn max_2d_texture_size(&self) -> u32 {
+        self.max_2d
+    }
+
+    fn image_memory_available(&self) -> Option<u64> {
+        Some(crate::vram::wgpu_budget(self.adapter.as_ref()?)?.headroom())
+    }
+
+    fn ensure_size(&mut self, width: u32, height: u32, kinds: &[ChannelKind]) {
+        let mut layout = self.channels;
+        if layout.update(width, height, kinds) {
+            self.pending_image = None;
+            self.install_image(ImageTextures::new(&self.device, layout));
+        }
+    }
+
+    fn try_ensure_size(
+        &mut self,
+        width: u32,
+        height: u32,
+        kinds: &[ChannelKind],
+    ) -> std::task::Poll<Result<(), String>> {
+        use std::task::Poll;
+        let mut layout = self.channels;
+        if !layout.update(width, height, kinds) {
+            return Poll::Ready(Ok(()));
+        }
+        if let Some(pending) = self.pending_image.take() {
+            if pending.0.layout == layout {
+                let answer = pending.1.lock().unwrap_or_else(|e| e.into_inner()).take();
+                match answer {
+                    None => {
+                        self.pending_image = Some(pending);
+                        return Poll::Pending;
+                    }
+                    Some(Some(why)) => return Poll::Ready(Err(why)),
+                    Some(None) => {
+                        self.install_image(pending.0);
+                        return Poll::Ready(Ok(()));
+                    }
+                }
+            }
+        }
+        // An allocation that runs out of memory returns an invalid texture.
+        // Check before creating views, binding, or writing any of the planes.
+        let scope = OutOfMemoryScope::push(&self.device);
+        let textures = ImageTextures::new(&self.device, layout);
+        match scope.pop() {
+            Ok(None) => {
+                self.install_image(textures);
+                Poll::Ready(Ok(()))
+            }
+            Ok(Some(check)) => {
+                self.pending_image = Some(Box::new((textures, check)));
+                Poll::Pending
+            }
+            Err(why) => Poll::Ready(Err(why)),
+        }
     }
 
     fn upload_channel_u8(&mut self, channel: usize, width: u32, height: u32, samples: &[u8]) {
@@ -876,8 +958,10 @@ impl VolumeRenderer for ImageRenderResources {
     /// one, on Metal and in the browser, which have no way to ask, and for an
     /// integrated GPU.
     fn volume_memory_available(&self) -> Option<u64> {
-        let budget = crate::vram::wgpu_budget(self.adapter.as_ref()?)?;
-        Some(budget.headroom() + self.volume.resident_bytes())
+        Some(
+            self.image_memory_available()?
+                .saturating_add(self.volume.resident_bytes()),
+        )
     }
 
     /// Textures whose size and format are unchanged (a 4D timepoint step) are
@@ -952,7 +1036,7 @@ impl VolumeRenderer for ImageRenderResources {
                     Err(why) => {
                         drop(texture);
                         self.clear_volume();
-                        return Err(why);
+                        return Err(VolumeUploadError::OutOfMemory(why));
                     }
                 }
                 self.volume_textures[t] = texture;
@@ -1153,25 +1237,38 @@ fn write_channel(
     bytes: u32,
     samples: &[u8],
 ) {
-    queue.write_texture(
-        wgpu::TexelCopyTextureInfo {
-            texture,
-            mip_level: 0,
-            origin: wgpu::Origin3d::ZERO,
-            aspect: wgpu::TextureAspect::All,
-        },
-        samples,
-        wgpu::TexelCopyBufferLayout {
-            offset: 0,
-            bytes_per_row: Some(width * bytes),
-            rows_per_image: Some(height),
-        },
-        wgpu::Extent3d {
-            width,
-            height,
-            depth_or_array_layers: 1,
-        },
-    );
+    let row = (width * bytes) as usize;
+    let rows = (UPLOAD_CHUNK_BYTES / row.max(1)).max(1);
+    for y in (0..height as usize).step_by(rows) {
+        let end = (y + rows).min(height as usize);
+        let count = (end - y) as u32;
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d {
+                    x: 0,
+                    y: y as u32,
+                    z: 0,
+                },
+                aspect: wgpu::TextureAspect::All,
+            },
+            &samples[y * row..end * row],
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(width * bytes),
+                rows_per_image: Some(count),
+            },
+            wgpu::Extent3d {
+                width,
+                height: count,
+                depth_or_array_layers: 1,
+            },
+        );
+        if rows < height as usize {
+            queue.submit(std::iter::empty());
+        }
+    }
 }
 
 fn int_texture_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
@@ -1559,9 +1656,8 @@ fn create_volume_texture(
     })
 }
 
-/// Bound on one write of a volume level: a level is written in z-slabs of at
-/// most this many bytes, so no single staging copy is the whole volume.
-const VOLUME_UPLOAD_CHUNK_BYTES: usize = 32 << 20;
+/// Split large uploads into 2D row bands or 3D slabs to bound staging copies.
+const UPLOAD_CHUNK_BYTES: usize = 32 << 20;
 
 /// Write one whole mip `level` (`dims` texels of `texel` bytes, x fastest) of a
 /// 3D texture, in z-slabs, each submitted before the next is written.
@@ -1579,7 +1675,7 @@ fn write_volume_level(
     data: &[u8],
 ) {
     let slice = w as usize * h as usize * texel;
-    let per_chunk = (VOLUME_UPLOAD_CHUNK_BYTES / slice.max(1)).clamp(1, d.max(1) as usize);
+    let per_chunk = (UPLOAD_CHUNK_BYTES / slice.max(1)).clamp(1, d.max(1) as usize);
     let mut z0 = 0usize;
     while z0 < d as usize {
         let zn = per_chunk.min(d as usize - z0);
@@ -1683,7 +1779,7 @@ fn build_volume_bind_group(
 /// comes, then `Some(None)` for room and `Some(Some(why))` for none.
 type LateCheck = std::sync::Arc<std::sync::Mutex<Option<Option<String>>>>;
 
-/// Catches the device running out of memory while a volume is made, so the
+/// Catches the device running out of memory while a texture is made, so the
 /// upload can say so instead of the device being lost.
 struct OutOfMemoryScope {
     guard: wgpu::ErrorScopeGuard,
@@ -1700,12 +1796,12 @@ impl OutOfMemoryScope {
     /// there at once. WebGPU gives it through a promise, which resolves only
     /// once the page's code yields; then this returns where it will be left
     /// (see `volume_checks`).
-    fn pop(self) -> Result<Option<LateCheck>, VolumeUploadError> {
+    fn pop(self) -> Result<Option<LateCheck>, String> {
         use std::future::Future as _;
         let mut answer = Box::pin(self.guard.pop());
         let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
         match answer.as_mut().poll(&mut cx) {
-            std::task::Poll::Ready(Some(e)) => Err(VolumeUploadError::OutOfMemory(e.to_string())),
+            std::task::Poll::Ready(Some(e)) => Err(e.to_string()),
             std::task::Poll::Ready(None) => Ok(None),
             #[cfg(target_arch = "wasm32")]
             std::task::Poll::Pending => {

@@ -115,6 +115,31 @@ fn a_band_matches_the_same_rows_of_the_whole_frame() {
     );
 }
 
+#[test]
+fn exact_rows_split_only_a_single_uncompressed_run() {
+    let stack = TiffStack::from_bytes(build(H, Compression::None, false, false, 3)).unwrap();
+    let frame = stack.frame(0).unwrap();
+    let whole = reads::all(&frame, Stored(stack.byte_order)).unwrap();
+    let cut = frame.uncompressed_rows(9..H).unwrap();
+    let inner = cut.uncompressed_rows(2..7).unwrap();
+    let planes = reads::all(&inner, Stored(stack.byte_order)).unwrap();
+    for (part, full) in planes.iter().zip(whole) {
+        assert_eq!(part, &full[(11 * W) as usize..(16 * W) as usize]);
+    }
+    assert!(frame.uncompressed_rows(1..1).is_none());
+    assert!(frame.uncompressed_rows(H - 1..H + 1).is_none());
+    // The public strip-aligned crop still covers the whole strip.
+    assert_eq!(band(&frame, 11..16).1.rows, 0..H);
+    for bytes in [
+        build(H, Compression::Deflate, false, false, 3),
+        build(4, Compression::None, false, false, 3),
+        build(H, Compression::None, false, true, 3),
+    ] {
+        let stack = TiffStack::from_bytes(bytes).unwrap();
+        assert!(stack.frame(0).unwrap().uncompressed_rows(11..16).is_none());
+    }
+}
+
 /// Every codec, because the band is cut from the *strip table* and each codec
 /// decompresses strips its own way. A band that worked uncompressed and not
 /// under LZW would be a very confusing bug to meet in the wild.

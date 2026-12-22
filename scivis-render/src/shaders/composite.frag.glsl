@@ -31,52 +31,85 @@ uniform int num_channels;
 uniform vec2 uv_offset;
 uniform vec2 uv_scale;
 
-float load_texel(usampler2D tex, vec2 uv, vec2 dims) {
-    ivec2 c = clamp(ivec2(uv * dims), ivec2(0), ivec2(dims) - ivec2(1));
-    return float(texelFetch(tex, c, 0).r);
-}
-float load_texel_f(sampler2D tex, vec2 uv, vec2 dims) {
-    ivec2 c = clamp(ivec2(uv * dims), ivec2(0), ivec2(dims) - ivec2(1));
-    return texelFetch(tex, c, 0).r;
+// Same coordinate and weight calculation as composite.wgsl. Mirrored
+// pairs cover both parities, even for power-of-two reductions.
+struct Filter {
+    ivec4 x;
+    ivec4 y;
+    vec2 weight;
+    int taps;
+};
+
+Filter image_filter(vec2 uv, vec2 footprint, vec2 dims) {
+    vec2 p = uv * dims;
+    vec2 span = footprint * dims;
+    float size = max(span.x, span.y);
+    ivec2 last = ivec2(dims) - 1;
+    if (size <= 1.001) {
+        ivec2 c = clamp(ivec2(p), ivec2(0), last);
+        return Filter(ivec4(c.x), ivec4(c.y), vec2(0.0), 1);
+    }
+    ivec2 mid = ivec2(floor(p + 0.5001));
+    if (size <= 2.001) {
+        ivec2 a = clamp(mid - 1, ivec2(0), last);
+        ivec2 b = clamp(mid, ivec2(0), last);
+        // Blend from bilinear near native size to an exact 2x2 box at half size.
+        vec2 weight = 0.5 + (p - vec2(mid)) * clamp(2.0 - span, vec2(0.0), vec2(1.0));
+        return Filter(ivec4(a.x, b.x, 0, 0), ivec4(a.y, b.y, 0, 0), weight, 2);
+    }
+    vec2 radius = max(span, vec2(MAX_MINIFY_TAPS)) / (2.0 * MAX_MINIFY_TAPS);
+    ivec2 inner = ivec2(radius + 0.001);
+    ivec2 outer = ivec2(3.0 * radius + 0.001);
+    ivec2 a = clamp(mid - inner - 1, ivec2(0), last);
+    ivec2 b = clamp(mid + inner, ivec2(0), last);
+    ivec2 c = clamp(mid - outer - 1, ivec2(0), last);
+    ivec2 d = clamp(mid + outer, ivec2(0), last);
+    vec2 weight = clamp(1.0 - 2.0 / span, vec2(0.0), vec2(0.5));
+    return Filter(ivec4(a.x, b.x, c.x, d.x), ivec4(a.y, b.y, c.y, d.y), weight, 4);
 }
 
-// Single crisp nearest read at 1:1 / zoom-in; an NxN box filter when minifying
-// (zoom-out), to kill nearest-neighbor shimmer. N is capped so cost is bounded.
-// Two near-identical copies, one per sampler type (GLSL can't pass a sampler of
-// runtime-chosen type).
-float sample_int(usampler2D tex, vec2 uv, vec2 footprint) {
-    vec2 dims = vec2(textureSize(tex, 0));
-    vec2 texels = footprint * dims;
-    int n = int(clamp(ceil(max(texels.x, texels.y)), 1.0, MAX_MINIFY_TAPS));
-    if (n <= 1) {
-        return load_texel(tex, uv, dims);
-    }
-    float fn = float(n);
-    float sum = 0.0;
-    for (int i = 0; i < n; i++) {
-        for (int j = 0; j < n; j++) {
-            vec2 o = (vec2(float(i), float(j)) + 0.5) / fn - 0.5;
-            sum += load_texel(tex, uv + o * footprint, dims);
-        }
-    }
-    return sum / (fn * fn);
+float row(usampler2D tex, Filter f, int y) {
+    float inner = float(texelFetch(tex, ivec2(f.x.x, y), 0).r) + float(texelFetch(tex, ivec2(f.x.y, y), 0).r);
+    float outer = float(texelFetch(tex, ivec2(f.x.z, y), 0).r) + float(texelFetch(tex, ivec2(f.x.w, y), 0).r);
+    return mix(inner, outer, f.weight.x);
 }
-float sample_flt(sampler2D tex, vec2 uv, vec2 footprint) {
-    vec2 dims = vec2(textureSize(tex, 0));
-    vec2 texels = footprint * dims;
-    int n = int(clamp(ceil(max(texels.x, texels.y)), 1.0, MAX_MINIFY_TAPS));
-    if (n <= 1) {
-        return load_texel_f(tex, uv, dims);
-    }
-    float fn = float(n);
-    float sum = 0.0;
-    for (int i = 0; i < n; i++) {
-        for (int j = 0; j < n; j++) {
-            vec2 o = (vec2(float(i), float(j)) + 0.5) / fn - 0.5;
-            sum += load_texel_f(tex, uv + o * footprint, dims);
+
+float sample_int(usampler2D tex, Filter f) {
+    if (f.taps <= 2) {
+        float a = float(texelFetch(tex, ivec2(f.x.x, f.y.x), 0).r);
+        if (f.taps == 1) {
+            return a;
         }
+        float b = float(texelFetch(tex, ivec2(f.x.y, f.y.x), 0).r);
+        float c = float(texelFetch(tex, ivec2(f.x.x, f.y.y), 0).r);
+        float d = float(texelFetch(tex, ivec2(f.x.y, f.y.y), 0).r);
+        return mix(mix(a, b, f.weight.x), mix(c, d, f.weight.x), f.weight.y);
     }
-    return sum / (fn * fn);
+    float inner = row(tex, f, f.y.x) + row(tex, f, f.y.y);
+    float outer = row(tex, f, f.y.z) + row(tex, f, f.y.w);
+    return 0.25 * mix(inner, outer, f.weight.y);
+}
+
+float row_f(sampler2D tex, Filter f, int y) {
+    float inner = texelFetch(tex, ivec2(f.x.x, y), 0).r + texelFetch(tex, ivec2(f.x.y, y), 0).r;
+    float outer = texelFetch(tex, ivec2(f.x.z, y), 0).r + texelFetch(tex, ivec2(f.x.w, y), 0).r;
+    return mix(inner, outer, f.weight.x);
+}
+
+float sample_flt(sampler2D tex, Filter f) {
+    if (f.taps <= 2) {
+        float a = texelFetch(tex, ivec2(f.x.x, f.y.x), 0).r;
+        if (f.taps == 1) {
+            return a;
+        }
+        float b = texelFetch(tex, ivec2(f.x.y, f.y.x), 0).r;
+        float c = texelFetch(tex, ivec2(f.x.x, f.y.y), 0).r;
+        float d = texelFetch(tex, ivec2(f.x.y, f.y.y), 0).r;
+        return mix(mix(a, b, f.weight.x), mix(c, d, f.weight.x), f.weight.y);
+    }
+    float inner = row_f(tex, f, f.y.x) + row_f(tex, f, f.y.y);
+    float outer = row_f(tex, f, f.y.z) + row_f(tex, f, f.y.w);
+    return 0.25 * mix(inner, outer, f.weight.y);
 }
 
 vec3 apply_channel(float value, int idx, vec4 p) {
@@ -88,13 +121,15 @@ vec3 apply_channel(float value, int idx, vec4 p) {
 
 void main() {
     vec2 uv = uv_offset + v_uv * uv_scale;
-    vec2 fp = fwidth(uv);
+    vec2 fp = fwidth(v_uv) * abs(uv_scale);
+    ivec2 dims = max(textureSize(ch_tex[0], 0), textureSize(ch_ftex[0], 0));
+    Filter f = image_filter(uv, fp, vec2(dims));
     vec3 color = vec3(0.0);
-    color += apply_channel(ch_params[0].w > 0.5 ? sample_flt(ch_ftex[0], uv, fp) : sample_int(ch_tex[0], uv, fp), 0, ch_params[0]);
-    if (num_channels > 1) color += apply_channel(ch_params[1].w > 0.5 ? sample_flt(ch_ftex[1], uv, fp) : sample_int(ch_tex[1], uv, fp), 1, ch_params[1]);
-    if (num_channels > 2) color += apply_channel(ch_params[2].w > 0.5 ? sample_flt(ch_ftex[2], uv, fp) : sample_int(ch_tex[2], uv, fp), 2, ch_params[2]);
-    if (num_channels > 3) color += apply_channel(ch_params[3].w > 0.5 ? sample_flt(ch_ftex[3], uv, fp) : sample_int(ch_tex[3], uv, fp), 3, ch_params[3]);
-    if (num_channels > 4) color += apply_channel(ch_params[4].w > 0.5 ? sample_flt(ch_ftex[4], uv, fp) : sample_int(ch_tex[4], uv, fp), 4, ch_params[4]);
-    if (num_channels > 5) color += apply_channel(ch_params[5].w > 0.5 ? sample_flt(ch_ftex[5], uv, fp) : sample_int(ch_tex[5], uv, fp), 5, ch_params[5]);
+    color += apply_channel(ch_params[0].w > 0.5 ? sample_flt(ch_ftex[0], f) : sample_int(ch_tex[0], f), 0, ch_params[0]);
+    if (num_channels > 1) color += apply_channel(ch_params[1].w > 0.5 ? sample_flt(ch_ftex[1], f) : sample_int(ch_tex[1], f), 1, ch_params[1]);
+    if (num_channels > 2) color += apply_channel(ch_params[2].w > 0.5 ? sample_flt(ch_ftex[2], f) : sample_int(ch_tex[2], f), 2, ch_params[2]);
+    if (num_channels > 3) color += apply_channel(ch_params[3].w > 0.5 ? sample_flt(ch_ftex[3], f) : sample_int(ch_tex[3], f), 3, ch_params[3]);
+    if (num_channels > 4) color += apply_channel(ch_params[4].w > 0.5 ? sample_flt(ch_ftex[4], f) : sample_int(ch_tex[4], f), 4, ch_params[4]);
+    if (num_channels > 5) color += apply_channel(ch_params[5].w > 0.5 ? sample_flt(ch_ftex[5], f) : sample_int(ch_tex[5], f), 5, ch_params[5]);
     frag_color = vec4(clamp(color, vec3(0.0), vec3(1.0)), 1.0);
 }

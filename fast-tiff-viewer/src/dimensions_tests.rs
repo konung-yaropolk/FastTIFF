@@ -4,6 +4,36 @@
 use super::*;
 
 #[test]
+fn fixed_range_colour_opens_without_a_full_frame_contrast_scan() {
+    use crate::LoadStage;
+    use fast_tiff_lib::{SampleType, TiffWriter, WriterOptions};
+
+    for (samples, layout) in [(3, ChannelLayout::Rgb), (4, ChannelLayout::Cmyk)] {
+        let opts = WriterOptions::new(4, 2, SampleType::U8)
+            .samples_per_pixel(samples)
+            .cmyk(layout == ChannelLayout::Cmyk);
+        let mut writer = TiffWriter::new(std::io::Cursor::new(Vec::new()), opts).unwrap();
+        writer
+            .write_frame_u8(&vec![23; 8 * samples as usize])
+            .unwrap();
+        let mut stages = Vec::new();
+        let doc = Document::from_bytes_reporting(
+            writer.finish().unwrap().into_inner(),
+            "colour.tif".into(),
+            false,
+            &mut |stage| stages.push(stage),
+        )
+        .unwrap();
+        assert_eq!(stages, [LoadStage::Reading]);
+        assert_eq!(doc.display.layout(), layout);
+        assert_eq!(doc.display.channel_count(), 3);
+        for channel in doc.display.settings() {
+            assert_eq!(channel.window, SampleUnits::RAW8.full_range());
+        }
+    }
+}
+
+#[test]
 fn rgb_extra_samples_get_channels_but_start_disabled() {
     // Plain RGB: three channels, all on.
     assert_eq!(rgb_channel_plan(3), vec![true, true, true]);
