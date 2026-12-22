@@ -29,7 +29,8 @@ impl ViewerApp {
     pub(super) fn scrub_bar(&mut self, ui: &mut egui::Ui, cmds: &Commands) -> Bar {
         // In 3D the arrow keys rotate the volume (handled in the central panel),
         // so the movie's arrow-scrub and wheel-scrub paths must stand down.
-        let view_is_volume = self.core.view_mode == ViewMode::Volume;
+        let view = self.core.view_mode;
+        let view_is_volume = view == ViewMode::Volume;
 
         let panel_expanded = self.panel.expanded;
         let is_playing = self.core.playback.playing();
@@ -44,6 +45,10 @@ impl ViewerApp {
         // Read here, before the stack is borrowed for the controls: what the
         // last sync found the frame to be on this device.
         let over_texture_limit = self.core.over_texture_limit();
+        let vram_limit = match view {
+            ViewMode::Movie => self.core.image_texture_budget(),
+            ViewMode::Volume => self.core.volume_texture_budget(),
+        };
 
         // The readout is the same whichever slow thing is running: a worker —
         // import, plugin, save, export — or the core opening a file on its own.
@@ -505,7 +510,13 @@ impl ViewerApp {
                     if row_has_items {
                         ui.separator();
                     }
-                    vram_selector(ui, &mut vram_share);
+                    vram_selector(ui, &mut vram_share, view, vram_limit, || {
+                        let resources = self.render.as_ref()?.lock().ok()?;
+                        Some(match view {
+                            ViewMode::Movie => resources.image_texture_bytes(),
+                            ViewMode::Volume => resources.volume_texture_bytes(),
+                        })
+                    });
 
                     // The two pop-up toggles. They flow with the rest of the
                     // row rather than being pinned to its right edge: once the
@@ -565,10 +576,40 @@ impl ViewerApp {
     }
 }
 
-fn vram_selector(ui: &mut egui::Ui, share: &mut VramShare) {
+fn vram_selector(
+    ui: &mut egui::Ui,
+    share: &mut VramShare,
+    view: ViewMode,
+    limit: Option<usize>,
+    usage: impl Fn() -> Option<u64>,
+) {
     const NOTE: &str = "This caps the share of available VRAM for 2D images and 3D volumes. FastTIFF uses only what it needs.\n\n\
                         Lower the limit if other apps or FastTIFF windows run low on VRAM.";
-    ui.label("VRAM limit:");
+    // Only read the renderer while the tooltip is open. Until the first
+    // sync, its textures may still belong to the previous document.
+    let tooltip = |ui: &mut egui::Ui| {
+        ui.set_max_width(280.0);
+        ui.strong(match view {
+            ViewMode::Movie => "2D image textures",
+            ViewMode::Volume => "3D volume textures",
+        });
+        if let Some(limit) = limit {
+            let used = usage().map(mib).unwrap_or_else(|| "Unavailable".into());
+            egui::Grid::new("vram_usage").num_columns(2).show(ui, |ui| {
+                ui.label("Used");
+                ui.monospace(used);
+                ui.end_row();
+                ui.label("Limit");
+                ui.monospace(mib(limit as u64));
+                ui.end_row();
+            });
+        } else {
+            ui.label("Calculating VRAM limit…");
+        }
+        ui.separator();
+        ui.label(NOTE);
+    };
+    ui.label("VRAM limit:").on_hover_ui(tooltip);
     egui::ComboBox::from_id_salt("vram_share")
         .width(64.0)
         .selected_text(share.label())
@@ -581,5 +622,18 @@ fn vram_selector(ui: &mut egui::Ui, share: &mut VramShare) {
             ui.add(egui::Label::new(RichText::new(NOTE).small()).wrap());
         })
         .response
-        .on_hover_text(NOTE);
+        .on_hover_ui(tooltip);
 }
+
+fn mib(bytes: u64) -> String {
+    let value = bytes as f64 / 1_048_576.0;
+    if bytes != 0 && value < 0.01 {
+        "<0.01 MiB".into()
+    } else {
+        format!("{value:.2} MiB")
+    }
+}
+
+#[cfg(test)]
+#[path = "scrub_bar_tests.rs"]
+mod tests;

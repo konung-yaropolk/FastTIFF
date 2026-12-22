@@ -279,6 +279,16 @@ impl ImageRenderResources {
         v.state.occupancy_for = Some(occ.vis);
     }
 
+    /// Bytes charged to the 2D texture budget by the current image or crop.
+    pub fn image_texture_bytes(&self) -> u64 {
+        self.channels.resident_bytes()
+    }
+
+    /// Bytes charged to the 3D texture budget, including all mip levels.
+    pub fn volume_texture_bytes(&self) -> u64 {
+        self.volume.state.resident_bytes()
+    }
+
     /// Draw the 3D view into the viewport the host has set (egui_glow sets it
     /// to the callback's rect): the ray-march itself, or — when
     /// `set_volume_target` asked for a reduced render — a picture that many

@@ -366,6 +366,16 @@ impl ImageRenderResources {
         }
     }
 
+    /// Bytes charged to the 2D texture budget by the current image or crop.
+    pub fn image_texture_bytes(&self) -> u64 {
+        self.channels.resident_bytes()
+    }
+
+    /// Bytes charged to the 3D texture budget, including all mip levels.
+    pub fn volume_texture_bytes(&self) -> u64 {
+        self.volume.resident_bytes()
+    }
+
     // --- 3D volume ---------------------------------------------------------
 
     /// Hand over the adapter the device came from, so the renderer can ask

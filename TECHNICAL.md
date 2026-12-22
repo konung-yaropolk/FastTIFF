@@ -443,6 +443,12 @@ beside a file. Details are in [`oir-reader/README.md`](oir-reader/README.md).
   apps or FastTIFF windows run low on VRAM. Changes apply to the current
   image, 3D volumes and subsequent files in the same window.
 
+  Hover over **VRAM limit** to see texture usage and the effective ceiling
+  in MiB for the active view. The 2D figure counts every allocated channel
+  in the current image or crop. The 3D figure includes all packed textures
+  and their mip levels. Both exclude temporary uploads, driver overhead,
+  and memory used by other views or applications.
+
   Without a usable estimate, the default ceiling is 512 MiB and lower
   settings reduce it proportionally. Panning and zooming keep the budget
   stable. If the GPU refuses a texture
