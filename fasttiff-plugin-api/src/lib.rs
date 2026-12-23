@@ -155,4 +155,12 @@ pub const API_VERSION_MAJOR: u32 = 1;
 /// [`HostContextExt`]; and [`HostContext::read_plane_native`], with
 /// [`NativeMut`], [`NativeBuf`] and [`HostContextExt::read_plane_native_buf`],
 /// reads a plane in the stack's own type, carried by the C ABI's minor 9.
-pub const API_VERSION_MINOR: u32 = 6;
+/// 7: wide samples. [`PixelType`] gains `U32`, `I32` and `F64`, and
+/// [`PlaneData`], [`PlaneRef`], [`NativeMut`] and [`NativeBuf`] the `U32`
+/// and `F64` lanes they travel in, an `I32`'s samples as their bits in `U32`;
+/// [`NativeMut::narrow_from_f64`] stores a double in any of them, exactly
+/// for every 32-bit integer. [`HostContext::read_plane_f64_into`] reads a
+/// plane in the file's units without `f32`'s rounding, and
+/// [`HostContext::check_plane`], which was `plane_len`, is asked across the
+/// C table too. Carried by the C ABI's minor 10.
+pub const API_VERSION_MINOR: u32 = 7;

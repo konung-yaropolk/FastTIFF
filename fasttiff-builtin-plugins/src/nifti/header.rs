@@ -53,10 +53,10 @@ pub(super) struct Hdr<'a> {
 
 /// How a NIfTI datatype maps onto what the host can hold.
 ///
-/// The host has four sample types and NIfTI has eighteen, so most of this is
-/// widening. The two interesting rows are the ones that are *not* lossless, and
-/// they are called out in [`Datatype::widened_from`] so a reader of this file
-/// can see at a glance which conversions change a value.
+/// This reader uses four of the host's sample types and NIfTI has eighteen,
+/// so most of this is widening. The two interesting rows are the ones that are
+/// *not* lossless, and they are called out in [`Datatype::widened_from`] so a
+/// reader of this file can see at a glance which conversions change a value.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Datatype {
     /// `NIFTI_TYPE_UINT8`.

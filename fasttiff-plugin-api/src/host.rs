@@ -34,7 +34,8 @@ use crate::{PlaneRef, PluginError};
 /// and then read into it. They resize only when the length differs, so a
 /// buffer reused from plane to plane is allocated and zeroed once per run.
 ///
-/// Those two give every stack in one type: float in the file's units, or the
+/// Those give every stack in one type: float in the file's units — `f32`, or
+/// `f64`, which holds every 32-bit integer and every double exactly — or the
 /// display's `u16`. A plugin that keeps the samples as they are — copies
 /// planes, crops them, drops some — reads
 /// [`read_plane_native`](Self::read_plane_native) instead, the plane in the
@@ -99,20 +100,51 @@ pub trait HostContext {
     /// is.
     fn read_plane_f32_into(&mut self, plane: Plane, out: &mut [f32]) -> Result<(), PluginError>;
 
+    /// Decode one plane as `f64`, in the file's own units, into `out`, which
+    /// must be exactly `image().plane_len()` long: the values
+    /// [`read_plane_f32_into`](Self::read_plane_f32_into) gives, without its
+    /// rounding. Every integer of 32 bits or fewer and every double arrives
+    /// exactly, where `f32` holds integers exactly only to 2^24 — 16_777_217
+    /// reads as 16_777_216.0 — and a double to about seven digits; 64-bit
+    /// integers past 2^53 are rounded to the nearest double.
+    ///
+    /// Written and refused as [`read_plane_u16_into`](Self::read_plane_u16_into)
+    /// is.
+    ///
+    /// Provided, and **lossy**: the plane read as `f32`, into a buffer made
+    /// for the call, and widened, which gives `f32`'s values in `f64`s, no
+    /// more exact than they were. That is right for a test host whose planes
+    /// are `f32` already; a host holding wider samples overrides it and
+    /// reads them exactly, as FastTIFF's does. Across the C table,
+    /// `fasttiff-plugin`'s host asks the host for them, and widens the `f32`
+    /// read when the host is too old to answer.
+    fn read_plane_f64_into(&mut self, plane: Plane, out: &mut [f64]) -> Result<(), PluginError> {
+        let image = self.image();
+        fits_len(&image, plane, out.len())?;
+        let mut values = Vec::new();
+        grow(&mut values, image.plane_len())?;
+        self.read_plane_f32_into(plane, &mut values)?;
+        for (o, &v) in out.iter_mut().zip(&values) {
+            *o = f64::from(v);
+        }
+        Ok(())
+    }
+
     /// Decode one plane in the stack's own sample type —
     /// [`image().pixel_type`](ImageInfo::pixel_type) — into `out`, which must
     /// be the lane that type travels in ([`NativeMut::holds`]) and exactly
     /// `image().plane_len()` long.
     ///
     /// The values are the file's own, the ones
-    /// [`read_plane_f32_into`](Self::read_plane_f32_into) gives, held in the
-    /// type itself, with nothing rescaled or windowed: a signed 16-bit sample
-    /// as its bits in the `U16` lane, as [`PlaneRef`] carries it, and a
-    /// narrower sample the type holds as its value — FastTIFF reports signed
-    /// 8-bit stacks as `I16`, so theirs arrive sign-extended. A value the
-    /// type cannot hold, as in a frame stored in another sign or format than
-    /// the reported type, arrives as the `f32` read narrowed
-    /// ([`NativeMut::narrow_from`]): rounded and clamped. So a plugin that
+    /// [`read_plane_f64_into`](Self::read_plane_f64_into) gives, held in the
+    /// type itself, with nothing rescaled or windowed: a signed sample as its
+    /// bits in the unsigned lane of its width, `U16` or `U32`, as
+    /// [`PlaneRef`] carries it, and a narrower sample the type holds as its
+    /// value — FastTIFF reports signed 8-bit stacks as `I16`, so theirs
+    /// arrive sign-extended. A value the type cannot hold, as in a frame
+    /// stored in another sign or format than the reported type, arrives as
+    /// the file's value narrowed ([`NativeMut::narrow_from`],
+    /// [`NativeMut::narrow_from_f64`]): rounded and clamped. So a plugin that
     /// moves samples rather than computing with them — a crop, a subset of
     /// the slices, a split — pushes what it read as it is, at the width it
     /// was read, where reading float and narrowing back would move every
@@ -124,14 +156,17 @@ pub trait HostContext {
     /// is; a buffer in another lane than the stack's type is refused as well,
     /// with nothing written.
     ///
-    /// Provided: the plane read as `f32` into a buffer made for the call,
-    /// then narrowed ([`NativeMut::narrow_from`]), which for the stack's own
-    /// type gives the same values. That is right for a test host, but it
-    /// allocates a plane of `f32` on every call, so a host that serves real
-    /// runs overrides it. One that holds the samples in their own type
-    /// writes them straight in, as FastTIFF's does; across the C table,
-    /// `fasttiff-plugin`'s host asks the host for them, and narrows into a
-    /// buffer it keeps for the run when the host is too old to answer.
+    /// Provided: the plane read in the file's units into a buffer made for
+    /// the call, then narrowed — the 8- and 16-bit lanes and `F32` from the
+    /// `f32` read ([`NativeMut::narrow_from`]), the wide lanes from the `f64`
+    /// one ([`NativeMut::narrow_from_f64`]) — which for the stack's own type
+    /// gives the same values, as exactly as those reads give them. That is
+    /// right for a test host, but it allocates a plane on every call, so a
+    /// host that serves real runs overrides it. One that holds the samples
+    /// in their own type writes them straight in, as FastTIFF's does; across
+    /// the C table, `fasttiff-plugin`'s host asks the host for them, and
+    /// narrows into a buffer it keeps for the run when the host is too old
+    /// to answer.
     fn read_plane_native(
         &mut self,
         plane: Plane,
@@ -139,6 +174,12 @@ pub trait HostContext {
     ) -> Result<(), PluginError> {
         let image = self.image();
         out.fits(&image, plane)?;
+        if out.is_wide() {
+            let mut values = Vec::new();
+            grow(&mut values, image.plane_len())?;
+            self.read_plane_f64_into(plane, &mut values)?;
+            return out.narrow_from_f64(image.pixel_type, &values);
+        }
         let mut values = Vec::new();
         grow(&mut values, image.plane_len())?;
         self.read_plane_f32_into(plane, &mut values)?;
@@ -154,16 +195,23 @@ pub trait HostContext {
     /// decoded — a header claiming more pixels than the file holds bytes for,
     /// which is what a damaged or hostile file looks like — refuses here, so
     /// a plugin is not made to allocate and zero a buffer of the size the
-    /// header claims only for the read to refuse it.
+    /// header claims only for the read to refuse it. FastTIFF's host does;
+    /// across the C table, `fasttiff-plugin`'s host asks it through
+    /// `FtHost::check_plane`.
     ///
-    /// Provided: a host that cannot tell answers `image().plane_len()`, which
-    /// is the length every read takes anyway, and leaves the refusal to the
-    /// read. A plugin across the C table is one of those: the table has no
-    /// call to ask this through, so `fasttiff-plugin`'s host keeps the
-    /// default.
-    fn plane_len(&self, plane: Plane) -> Result<usize, PluginError> {
-        let _ = plane;
-        Ok(self.image().plane_len())
+    /// Provided: a plane outside the stack is [`PluginError::OutOfRange`],
+    /// which `image()` alone can tell; any other is `image().plane_len()`,
+    /// the length every read takes anyway, with whether the file holds it
+    /// left to the read.
+    fn check_plane(&self, plane: Plane) -> Result<usize, PluginError> {
+        let image = self.image();
+        if !image.contains(plane.c, plane.z, plane.t) {
+            return Err(PluginError::OutOfRange(format!(
+                "plane (c{}, z{}, t{})",
+                plane.c, plane.z, plane.t
+            )));
+        }
+        Ok(image.plane_len())
     }
 
     /// Report progress, `0.0..=1.0`.
@@ -320,8 +368,9 @@ pub trait HostContext {
 /// run, not once per plane — and then reads into it through the host's own
 /// slice read, so the host writes straight into the plugin's memory. A
 /// buffer that has to grow is grown to what the host's
-/// [`plane_len`](HostContext::plane_len) says, after it has had the chance to
-/// refuse the plane, and fallibly: a plane too large to allocate is an `Err`.
+/// [`check_plane`](HostContext::check_plane) says, after it has had the chance
+/// to refuse the plane, and fallibly: a plane too large to allocate is an
+/// `Err`.
 pub trait HostContextExt: HostContext {
     /// Decode one plane as `u16` into `out`, resized to `image().plane_len()`
     /// if it is not that already. See
@@ -339,6 +388,15 @@ pub trait HostContextExt: HostContext {
     fn read_plane_f32(&mut self, plane: Plane, out: &mut Vec<f32>) -> Result<(), PluginError> {
         fit(self, plane, out)?;
         self.read_plane_f32_into(plane, out)
+    }
+
+    /// Decode one plane as `f64`, in the file's own units, into `out`,
+    /// resized to `image().plane_len()` if it is not that already: the exact
+    /// values of 32-bit integers and doubles; see
+    /// [`read_plane_f64_into`](HostContext::read_plane_f64_into).
+    fn read_plane_f64(&mut self, plane: Plane, out: &mut Vec<f64>) -> Result<(), PluginError> {
+        fit(self, plane, out)?;
+        self.read_plane_f64_into(plane, out)
     }
 
     /// Decode one plane in the stack's own sample type into the buffer of
@@ -372,6 +430,16 @@ pub trait HostContextExt: HostContext {
                 fit(self, plane, &mut buf.f32)?;
                 self.read_plane_native(plane, NativeMut::F32(&mut buf.f32))?;
                 Ok(PlaneRef::F32(&buf.f32))
+            }
+            PixelType::U32 | PixelType::I32 => {
+                fit(self, plane, &mut buf.u32)?;
+                self.read_plane_native(plane, NativeMut::U32(&mut buf.u32))?;
+                Ok(PlaneRef::U32(&buf.u32))
+            }
+            PixelType::F64 => {
+                fit(self, plane, &mut buf.f64)?;
+                self.read_plane_native(plane, NativeMut::F64(&mut buf.f64))?;
+                Ok(PlaneRef::F64(&buf.f64))
             }
         }
     }
@@ -414,7 +482,7 @@ impl<T: HostContext + ?Sized> HostContextExt for T {}
 ///
 /// A buffer one plane long already is left alone, which is what makes a
 /// reused one free. Any other is sized by the host's
-/// [`plane_len`](HostContext::plane_len), so a plane the host can tell is
+/// [`check_plane`](HostContext::check_plane), so a plane the host can tell is
 /// unreadable is refused before it is allocated; and grown fallibly, so a
 /// length no allocation can hold — a header's claim the host could not check
 /// — is an `Err` rather than the end of the process. The read that follows
@@ -428,7 +496,20 @@ where
     if out.len() == host.image().plane_len() {
         return Ok(());
     }
-    grow(out, host.plane_len(plane)?)
+    grow(out, host.check_plane(plane)?)
+}
+
+/// `Ok` when a slice `len` long is one plane of `image`; the error names
+/// `plane`. What a provided read checks before it allocates or writes.
+fn fits_len(image: &ImageInfo, plane: Plane, len: usize) -> Result<(), PluginError> {
+    let n = image.plane_len();
+    if len == n {
+        return Ok(());
+    }
+    Err(PluginError::failed(format!(
+        "a buffer of {len} samples cannot hold plane (c{}, z{}, t{}), which has {n}",
+        plane.c, plane.z, plane.t
+    )))
 }
 
 /// Make `out` `n` long, keeping what it holds: grown fallibly, zero-filled
@@ -450,23 +531,22 @@ fn grow<T: Copy + Default>(out: &mut Vec<T>, n: usize) -> Result<(), PluginError
 ///
 /// The lanes of [`PlaneRef`], and its rule for signed samples: a
 /// [`PixelType::I16`] stack's samples travel in `U16` as their bits
-/// (`v as u16`), the stack's type saying what they mean. So a plane read into
-/// one is pushed back out as it is.
+/// (`v as u16`), and a [`PixelType::I32`] stack's in `U32` (`v as u32`), the
+/// stack's type saying what they mean. So a plane read into one is pushed
+/// back out as it is.
 #[derive(Debug)]
 pub enum NativeMut<'a> {
     U8(&'a mut [u8]),
     U16(&'a mut [u16]),
     F32(&'a mut [f32]),
+    U32(&'a mut [u32]),
+    F64(&'a mut [f64]),
 }
 
 impl NativeMut<'_> {
     /// Samples it holds.
     pub fn len(&self) -> usize {
-        match self {
-            NativeMut::U8(s) => s.len(),
-            NativeMut::U16(s) => s.len(),
-            NativeMut::F32(s) => s.len(),
-        }
+        self.as_plane_ref().len()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -474,14 +554,9 @@ impl NativeMut<'_> {
     }
 
     /// Whether this is the lane `pixel_type`'s samples travel in: `U16` for
-    /// both 16-bit types.
+    /// both 16-bit integer types, `U32` for both 32-bit ones.
     pub fn holds(&self, pixel_type: PixelType) -> bool {
-        matches!(
-            (self, pixel_type),
-            (NativeMut::U8(_), PixelType::U8)
-                | (NativeMut::U16(_), PixelType::U16 | PixelType::I16)
-                | (NativeMut::F32(_), PixelType::F32)
-        )
+        self.as_plane_ref().carries(pixel_type)
     }
 
     /// The samples, borrowed as the plane a result is pushed as.
@@ -490,7 +565,15 @@ impl NativeMut<'_> {
             NativeMut::U8(s) => PlaneRef::U8(s),
             NativeMut::U16(s) => PlaneRef::U16(s),
             NativeMut::F32(s) => PlaneRef::F32(s),
+            NativeMut::U32(s) => PlaneRef::U32(s),
+            NativeMut::F64(s) => PlaneRef::F64(s),
         }
+    }
+
+    /// Whether this is one of the lanes `f32` cannot hold every value of —
+    /// `U32` and `F64` — which the provided reads fill from the `f64` read.
+    pub fn is_wide(&self) -> bool {
+        matches!(self, NativeMut::U32(_) | NativeMut::F64(_))
     }
 
     /// `Ok` when a plane of `image` can be read into this: the lane of its
@@ -524,7 +607,9 @@ impl NativeMut<'_> {
     /// type comes back the same whoever narrows it: for a plane of that type
     /// it is exact, every sample a whole number in range. `NaN` goes to the
     /// bottom rather than to zero, which for a signed type is mid-grey rather
-    /// than nothing.
+    /// than nothing. Into a wide lane each value is widened to `f64` first,
+    /// exactly, and stored as [`narrow_from_f64`](Self::narrow_from_f64)
+    /// stores it.
     ///
     /// Refused with nothing written when this is not `pixel_type`'s lane, or
     /// `values` is not as long as this.
@@ -533,14 +618,7 @@ impl NativeMut<'_> {
         pixel_type: PixelType,
         values: &[f32],
     ) -> Result<(), PluginError> {
-        if !self.holds(pixel_type) || values.len() != self.len() {
-            return Err(PluginError::failed(format!(
-                "{} values cannot be stored as {pixel_type:?} in a {} buffer of {}",
-                values.len(),
-                self.lane(),
-                self.len()
-            )));
-        }
+        self.check_narrowing(pixel_type, values.len())?;
         match (self, pixel_type) {
             (NativeMut::U8(out), _) => {
                 for (o, &v) in out.iter_mut().zip(values) {
@@ -558,8 +636,93 @@ impl NativeMut<'_> {
                 }
             }
             (NativeMut::F32(out), _) => out.copy_from_slice(values),
+            (NativeMut::U32(out), PixelType::I32) => {
+                for (o, &v) in out.iter_mut().zip(values) {
+                    *o = whole64(f64::from(v), I32_LO, I32_HI) as i32 as u32;
+                }
+            }
+            (NativeMut::U32(out), _) => {
+                for (o, &v) in out.iter_mut().zip(values) {
+                    *o = whole64(f64::from(v), 0.0, U32_HI) as u32;
+                }
+            }
+            (NativeMut::F64(out), _) => {
+                for (o, &v) in out.iter_mut().zip(values) {
+                    *o = f64::from(v);
+                }
+            }
         }
         Ok(())
+    }
+
+    /// Store `values` here as `pixel_type`'s samples, by the rule of
+    /// [`narrow_from`](Self::narrow_from): each rounded to the nearest whole
+    /// sample, half away from zero, and clamped into the type's range, `NaN`
+    /// as the bottom of it; a signed one as its bits; into `F32` rounded to
+    /// the nearest `f32`, into `F64` as it is.
+    ///
+    /// Exact for every value a 32-bit integer type holds — `i32::MIN`,
+    /// `u32::MAX` and everything between arrive as themselves — where an
+    /// `f32` holds integers exactly only to 2^24. So a value read through
+    /// [`read_plane_f64_into`](HostContext::read_plane_f64_into) and stored
+    /// in its own type comes back as it was, whoever stores it. An `f32`
+    /// value narrows to what [`narrow_from`](Self::narrow_from) gives it.
+    ///
+    /// Refused with nothing written when this is not `pixel_type`'s lane, or
+    /// `values` is not as long as this.
+    pub fn narrow_from_f64(
+        &mut self,
+        pixel_type: PixelType,
+        values: &[f64],
+    ) -> Result<(), PluginError> {
+        self.check_narrowing(pixel_type, values.len())?;
+        match (self, pixel_type) {
+            (NativeMut::U8(out), _) => {
+                for (o, &v) in out.iter_mut().zip(values) {
+                    *o = whole64(v, 0.0, 255.0) as u8;
+                }
+            }
+            (NativeMut::U16(out), PixelType::I16) => {
+                for (o, &v) in out.iter_mut().zip(values) {
+                    *o = whole64(v, -32768.0, 32767.0) as i16 as u16;
+                }
+            }
+            (NativeMut::U16(out), _) => {
+                for (o, &v) in out.iter_mut().zip(values) {
+                    *o = whole64(v, 0.0, 65535.0) as u16;
+                }
+            }
+            (NativeMut::F32(out), _) => {
+                for (o, &v) in out.iter_mut().zip(values) {
+                    *o = v as f32;
+                }
+            }
+            (NativeMut::U32(out), PixelType::I32) => {
+                for (o, &v) in out.iter_mut().zip(values) {
+                    *o = whole64(v, I32_LO, I32_HI) as i32 as u32;
+                }
+            }
+            (NativeMut::U32(out), _) => {
+                for (o, &v) in out.iter_mut().zip(values) {
+                    *o = whole64(v, 0.0, U32_HI) as u32;
+                }
+            }
+            (NativeMut::F64(out), _) => out.copy_from_slice(values),
+        }
+        Ok(())
+    }
+
+    /// `Ok` when `n` values can be stored here as `pixel_type`: this is its
+    /// lane, and as long as them. What both narrowings refuse.
+    fn check_narrowing(&self, pixel_type: PixelType, n: usize) -> Result<(), PluginError> {
+        if self.holds(pixel_type) && n == self.len() {
+            return Ok(());
+        }
+        Err(PluginError::failed(format!(
+            "{n} values cannot be stored as {pixel_type:?} in a {} buffer of {}",
+            self.lane(),
+            self.len()
+        )))
     }
 
     /// The lane's name, for a refusal.
@@ -568,9 +731,16 @@ impl NativeMut<'_> {
             NativeMut::U8(_) => "u8",
             NativeMut::U16(_) => "u16",
             NativeMut::F32(_) => "f32",
+            NativeMut::U32(_) => "u32",
+            NativeMut::F64(_) => "f64",
         }
     }
 }
+
+/// The 32-bit integer ranges, as the `f64`s that hold them exactly.
+const I32_LO: f64 = i32::MIN as f64;
+const I32_HI: f64 = i32::MAX as f64;
+const U32_HI: f64 = u32::MAX as f64;
 
 /// `x` to the nearest whole number, half away from zero, within `lo..=hi`,
 /// and `NaN` to `lo`: `x.clamp(lo, hi).round()`, with `NaN` as the bottom.
@@ -596,6 +766,21 @@ fn whole(x: f32, lo: f32, hi: f32) -> i32 {
     t + i32::from(f >= 0.5) - i32::from(f <= -0.5)
 }
 
+/// [`whole`] in `f64`, for bounds as wide as the 32-bit integer types':
+/// `x.clamp(lo, hi).round()`, half away from zero, with `NaN` as `lo`.
+///
+/// The same reasoning makes it exact: the bounds are whole numbers within
+/// `±2^32`, so a clamped `x` truncates exactly (`as i64`), its fraction
+/// `x - t` is exact in an `f64`'s 53 bits, and the rounding is a comparison
+/// of that fraction.
+#[inline(always)]
+fn whole64(x: f64, lo: f64, hi: f64) -> i64 {
+    let x = x.max(lo).min(hi);
+    let t = x as i64;
+    let f = x - t as f64;
+    t + i64::from(f >= 0.5) - i64::from(f <= -0.5)
+}
+
 /// The buffers [`HostContextExt::read_plane_native_buf`] reads into, one per
 /// lane, kept by a plugin for its run: whatever the stack's type, its planes
 /// go into one buffer, allocated at the first and reused after.
@@ -604,6 +789,8 @@ pub struct NativeBuf {
     u8: Vec<u8>,
     u16: Vec<u16>,
     f32: Vec<f32>,
+    u32: Vec<u32>,
+    f64: Vec<f64>,
 }
 
 impl NativeBuf {

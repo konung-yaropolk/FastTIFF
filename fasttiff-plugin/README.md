@@ -148,12 +148,25 @@ out.push(host, plane)?;    // a result declared with info.pixel_type
 The values are the ones `read_plane_f32` gives, held in the type itself, so
 nothing is rounded and each sample is moved once in and once out at its own
 width, where reading float and narrowing back moves it three times. Signed
-16-bit samples come in the `U16` lane as their bits, as a result's planes carry
-them. FastTIFF reports a stack as one of four types: 4- and 8-bit unsigned as
-`U8` (4-bit palette indices one to a byte), signed 8-bit as `I16`, which holds
-every such value, 16-bit integers as `U16` or `I16`, and 32- and 64-bit
-samples, integer or float, as `F32`. 16-bit (half) floats are `F32` too, which
-holds every one exactly.
+samples come in the unsigned lane of their width as their bits — `I16` in
+`U16`, `I32` in `U32` — as a result's planes carry them. FastTIFF reports a
+stack in one of four types: 4- and 8-bit unsigned as `U8` (4-bit palette
+indices one to a byte), signed 8-bit as `I16`, which holds every such value,
+16-bit integers as `U16` or `I16`, and 32- and 64-bit samples, integer or
+float, as `F32`. 16-bit (half) floats are `F32` too, which holds every one
+exactly. The contract also names `U32`, `I32` and `F64`, which a result may be
+declared in and FastTIFF writes as they are; it does not report a stack in
+them yet.
+
+`f32` holds integers exactly only up to 2^24, so a 32-bit integer stack's
+`read_plane_f32` rounds 16 777 217 to 16 777 216. `read_plane_f64` gives the
+same values without that rounding, exact for every integer of 32 bits or fewer
+and every double:
+
+```rust
+let mut exact: Vec<f64> = Vec::new();
+host.read_plane_f64(Plane::new(c, z, t), &mut exact)?;
+```
 
 Plane coordinates are **file** coordinates. `info.channels` is what the file
 has, not what the viewer is compositing — the renderer only has six texture
@@ -189,6 +202,8 @@ For the whole of one run:
 * Every `read_*` either writes every sample of a buffer exactly `plane_len()`
   long or returns `Err` — never a short read — and never reads what the buffer
   held.
+* A plane whose header claims more samples than the file holds is refused
+  before a `Vec` read grows a buffer for it (`check_plane`).
 
 And for every call: **your plugin is treated exactly as a built-in one is.**
 FastTIFF registers its own plugins through this same crate and this same C
@@ -236,7 +251,17 @@ carries its own size and fields are only ever appended, so an older plugin runs
 on a newer host and a newer plugin runs on an older one — each side reads only
 the fields both agree exist.
 
-The current minor is **1.9**, which added `FtHost::read_plane_native`: a plane
+The current minor is **1.10**, which added 32-bit integer and double samples:
+`FtPixelType` `U32`, `I32` and `F64` for results and stacks, and two calls at
+the end of `FtHost`. `read_plane_f64` reads a plane in the file's units
+without `f32`'s rounding, behind `HostContext::read_plane_f64_into` and
+`read_plane_f64`; on an older host this crate reads `f32` and widens it, which
+is all such a host can give. `check_plane` asks whether a plane can be read
+before a buffer is allocated for it, behind `HostContext::check_plane`; an
+older host cannot tell, and the read itself refuses. An older host refuses a
+result declared in one of the new types, naming it.
+
+Minor 1.9 added `FtHost::read_plane_native`: a plane
 in the stack's own sample type, behind `HostContext::read_plane_native` and
 `read_plane_native_buf` (see [Reading pixels](#reading-pixels)). On an older
 host this crate reads the plane as `f32` and narrows it to the type, which
@@ -271,8 +296,26 @@ names, which an older host simply does not send.
 
 What changed in the code a plugin, or a host written for one, is made of,
 newest first. The minor above says what a host can do; this says what to
-change in yours. Both entries are `fasttiff-plugin-api` 1.6
-(`API_VERSION_MINOR`).
+change in yours. The first entry is `fasttiff-plugin-api` 1.7, the other
+two 1.6 (`API_VERSION_MINOR`).
+
+* **32-bit integer and double samples (ABI minor 10).** `PixelType` gains
+  `U32`, `I32` and `F64`, and `PlaneData`, `PlaneRef`, `NativeMut` and
+  `NativeBuf` gain the `U32` and `F64` lanes they travel in, an `I32`'s
+  samples as their bits in `U32` (`v as u32`) as an `I16`'s are in `U16`. A
+  `match` over any of them needs the new arms. `NativeMut::narrow_from_f64`
+  stores doubles in any lane, exact for every 32-bit integer: rounded half
+  away from zero, clamped, `NaN` to the bottom of the range. `HostContext`
+  gains `read_plane_f64_into` (and `HostContextExt` the `Vec` form
+  `read_plane_f64`): provided as the `f32` read widened, which is lossy past
+  2^24 — right for a test host whose planes are `f32` — and overridden by a
+  host holding wider samples, as FastTIFF's is. The provided
+  `read_plane_native` fills the wide lanes from it. `HostContext::plane_len`
+  is renamed `check_plane`, and is now asked across the C table too
+  (`FtHost::check_plane`), so a damaged file's plane is refused before a
+  plugin across it allocates for it. Its provided body now refuses a plane
+  outside `image()` as `OutOfRange`, where it answered the plane's length
+  for any plane. Pushing a plane misaligned for its type is refused.
 
 * **Planes in the stack's own type (ABI minor 9).** `HostContext` gains
   `read_plane_native`, which writes a plane in the stack's `pixel_type` into
@@ -300,10 +343,9 @@ change in yours. Both entries are `fasttiff-plugin-api` 1.6
   `read_plane_f32(plane, &mut buf)` and `read_plane_u16`, moved to
   `HostContextExt`; `use fasttiff_plugin::api::*` brings it in, a narrower
   import names it. They resize the buffer only when its length differs, to
-  what the host's `plane_len(plane)` answers (a provided method: a Rust host
-  that can tell a damaged file's plane is unreadable refuses it there, before
-  the buffer grows; across the C table, which has no such call yet, it is
-  `image().plane_len()` and the read itself refuses), and the host decodes
+  what the host's `plane_len(plane)` answers (a provided method, `check_plane`
+  since 1.7: a Rust host that can tell a damaged file's plane is unreadable
+  refuses it there, before the buffer grows), and the host decodes
   straight into it, where it used to decode into a buffer of its own and copy
   across, after the plugin's side had zeroed yours. A plugin written against
   the C table directly must pass a buffer aligned for its sample type and

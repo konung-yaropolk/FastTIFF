@@ -8,11 +8,14 @@ use super::*;
 use crate::image_tools::test_host::{signed, Mock, Reads};
 use fasttiff_plugin_api::{ParamValue, Params, PixelType, Plane, PlaneData, Plugin};
 
-const TYPES: [PixelType; 4] = [
+const TYPES: [PixelType; 7] = [
     PixelType::U8,
     PixelType::U16,
     PixelType::I16,
     PixelType::F32,
+    PixelType::U32,
+    PixelType::I32,
+    PixelType::F64,
 ];
 
 /// Two channels, five slices, three frames.

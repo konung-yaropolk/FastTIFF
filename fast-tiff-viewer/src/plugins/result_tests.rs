@@ -103,6 +103,103 @@ fn every_pixel_type_survives_the_round_trip() {
     }
 }
 
+/// A plane's samples as their bytes, so a `NaN`'s payload is compared too.
+fn plane_bytes(plane: &PlaneData) -> Vec<u8> {
+    match plane.as_plane_ref() {
+        PlaneRef::U8(s) => s.to_vec(),
+        PlaneRef::U16(s) => bytemuck::cast_slice(s).to_vec(),
+        PlaneRef::F32(s) => bytemuck::cast_slice(s).to_vec(),
+        PlaneRef::U32(s) => bytemuck::cast_slice(s).to_vec(),
+        PlaneRef::F64(s) => bytemuck::cast_slice(s).to_vec(),
+    }
+}
+
+/// A 32-bit integer or double result is written as itself — a TIFF of
+/// signed or unsigned 32-bit integers, or of doubles — and reads back byte
+/// for byte, whether it came whole or a plane at a time, in memory or in a
+/// file: the ends of the signed range, 2^24 + 1, which `f32` cannot hold,
+/// and a `NaN`'s payload included. A signed sample is its bits in the `U32`
+/// lane, as on the way in.
+#[test]
+fn a_wide_result_is_written_and_read_back_byte_exact() {
+    use fast_tiff_lib::SampleType;
+    let dir = scratch("wide");
+    let nan = f64::from_bits(0x7ff8_0000_dead_beef);
+    let signed = [i32::MAX, -i32::MAX, i32::MIN, -1].map(|v| v as u32);
+    let cases = [
+        (
+            PixelType::I32,
+            SampleType::I32,
+            PlaneData::U32(signed.to_vec()),
+        ),
+        (
+            PixelType::U32,
+            SampleType::U32,
+            PlaneData::U32(vec![u32::MAX, 0, 16_777_217, 1 << 31]),
+        ),
+        (
+            PixelType::F64,
+            SampleType::F64,
+            PlaneData::F64(vec![f64::from(i32::MAX), -f64::from(i32::MAX), nan, 0.1]),
+        ),
+    ];
+    for (ty, stored, plane) in cases {
+        let mut second = plane.clone();
+        match &mut second {
+            PlaneData::U32(v) => v.reverse(),
+            PlaneData::F64(v) => v.reverse(),
+            _ => unreachable!(),
+        }
+        let img = ImageResult {
+            width: 2,
+            height: 2,
+            channels: 1,
+            slices: 1,
+            frames: 2,
+            pixel_type: ty,
+            planes: vec![plane, second],
+            channel_colors: Vec::new(),
+            metadata: None,
+            name: "wide".into(),
+        };
+        img.validate().expect("valid");
+        let want: Vec<Vec<u8>> = img.planes.iter().map(plane_bytes).collect();
+        let whole = to_tiff_bytes(&img, None).unwrap();
+
+        // Streamed, into memory and into a file.
+        for dest in [ResultDest::Memory, ResultDest::Dir(dir.clone())] {
+            let mut w = ResultWriter::begin(img.spec(), &[], &dest).unwrap();
+            for p in &img.planes {
+                w.push(p.as_plane_ref()).unwrap();
+            }
+            let streamed = w.finish().unwrap();
+            let back = streamed.to_image().unwrap();
+            assert_eq!(back.pixel_type, ty, "{ty:?} via {dest:?}");
+            let got: Vec<Vec<u8>> = back.planes.iter().map(plane_bytes).collect();
+            assert_eq!(got, want, "{ty:?} via {dest:?}: read back differently");
+            let bytes = streamed.into_bytes().unwrap();
+            assert!(bytes == whole, "{ty:?} via {dest:?}: the file differs");
+        }
+
+        // Whole, in memory, as a result that came back whole is written.
+        let written = write_result(img.clone(), None, &[], &ResultDest::Memory, &mut |_| true)
+            .unwrap()
+            .expect("not stopped");
+        let back = written.to_image().unwrap();
+        let got: Vec<Vec<u8>> = back.planes.iter().map(plane_bytes).collect();
+        assert_eq!(got, want, "{ty:?} whole: read back differently");
+
+        // The file says what it holds, and opens.
+        let tiff = fast_tiff_lib::TiffStack::from_bytes(whole).unwrap();
+        let info = tiff.frame(0).unwrap().info().sample_type().unwrap();
+        assert_eq!(info, stored, "{ty:?}");
+        let stack = to_stack(&img, None, false).unwrap_or_else(|e| panic!("{ty:?}: {e:#}"));
+        assert_eq!(stack.dimensions(), Some((2, 2)), "{ty:?}");
+    }
+    assert!(files_in(&dir).is_empty(), "{:?}", files_in(&dir));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A malformed result must be refused here, before it becomes a corrupt file.
 #[test]
 fn a_malformed_result_is_refused_before_encoding() {

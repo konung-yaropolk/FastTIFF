@@ -15,20 +15,37 @@
 /// as every `F32` plane is, by all three reads: their values from
 /// `read_plane_f32` and `read_plane_native`, rescaled through the window from
 /// [`read_plane_u16`](crate::HostContext::read_plane_u16_into).
+///
+/// `U32`, `I32` and `F64` are what a result may be declared as, so a plugin
+/// computing in wide types, or an importer reading them, hands back what it
+/// made. FastTIFF does not report a stack as one of them yet; a host that
+/// does reads their planes exactly through
+/// [`read_plane_f64_into`](crate::HostContext::read_plane_f64_into) and
+/// `read_plane_native`, and only to a plugin built against a contract that
+/// knows them.
+///
+/// Signed integers travel in the unsigned lane of their width as their bits:
+/// an `I16` plane in [`PlaneData::U16`](crate::PlaneData::U16), an `I32`
+/// plane in [`PlaneData::U32`](crate::PlaneData::U32).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum PixelType {
     U8,
     U16,
     I16,
     F32,
+    U32,
+    I32,
+    F64,
 }
 
 impl PixelType {
+    /// Bytes in one sample.
     pub fn bytes(self) -> usize {
         match self {
             PixelType::U8 => 1,
             PixelType::U16 | PixelType::I16 => 2,
-            PixelType::F32 => 4,
+            PixelType::F32 | PixelType::U32 | PixelType::I32 => 4,
+            PixelType::F64 => 8,
         }
     }
 }

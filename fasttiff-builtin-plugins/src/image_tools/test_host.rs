@@ -99,7 +99,8 @@ impl Mock {
     /// type's range, or for float a fraction, and different from plane to
     /// plane. A signed stack's span the range, so about half of them are
     /// negative, and its first three are the most negative, -1 and the most
-    /// positive.
+    /// positive. A 32-bit stack's are those an `f32` holds exactly, so they
+    /// come back the same through either read.
     pub fn values(&self, p: Plane) -> Vec<f32> {
         let tag = (p.c * 7919 + p.z * 613 + p.t * 97) as i64;
         (0..self.info.plane_len() as i64)
@@ -110,13 +111,17 @@ impl Mock {
                 (PixelType::I16, 1) => -1.0,
                 (PixelType::I16, 2) => 32767.0,
                 (PixelType::I16, _) => ((i * 1009 + tag) % 65536 - 32768) as f32,
-                (PixelType::F32, _) => (i * 1009 + tag) as f32 * 0.37 - 4000.0,
+                (PixelType::F32 | PixelType::F64, _) => (i * 1009 + tag) as f32 * 0.37 - 4000.0,
+                (PixelType::U32, _) => ((i * 1009 + tag) << 8) as f32,
+                (PixelType::I32, 0) => i32::MIN as f32,
+                (PixelType::I32, 1) => -1.0,
+                (PixelType::I32, _) => (((i * 1009 + tag) << 8) - (1 << 30)) as f32,
             })
             .collect()
     }
 
     /// Plane `p` as the host hands it over in the stack's own type: a
-    /// signed sample as its bits in the `U16` lane.
+    /// signed sample as its bits in the unsigned lane of its width.
     pub fn plane(&self, p: Plane) -> PlaneData {
         let values = self.values(p);
         let n = values.len();
@@ -133,6 +138,16 @@ impl Mock {
                 PlaneData::U16(out)
             }
             PixelType::F32 => PlaneData::F32(values),
+            PixelType::U32 | PixelType::I32 => {
+                let mut out = vec![0; n];
+                NativeMut::U32(&mut out).narrow_from(ty, &values).unwrap();
+                PlaneData::U32(out)
+            }
+            PixelType::F64 => {
+                let mut out = vec![0.0; n];
+                NativeMut::F64(&mut out).narrow_from(ty, &values).unwrap();
+                PlaneData::F64(out)
+            }
         }
     }
 
@@ -197,6 +212,8 @@ impl HostContext for Mock {
             (NativeMut::U8(o), PlaneData::U8(v)) => o.copy_from_slice(&v),
             (NativeMut::U16(o), PlaneData::U16(v)) => o.copy_from_slice(&v),
             (NativeMut::F32(o), PlaneData::F32(v)) => o.copy_from_slice(&v),
+            (NativeMut::U32(o), PlaneData::U32(v)) => o.copy_from_slice(&v),
+            (NativeMut::F64(o), PlaneData::F64(v)) => o.copy_from_slice(&v),
             _ => unreachable!("`fits` checked the lane"),
         }
         Ok(())

@@ -1023,6 +1023,8 @@ fn address(out: &NativeMut<'_>) -> usize {
         NativeMut::U8(s) => s.as_ptr() as usize,
         NativeMut::U16(s) => s.as_ptr() as usize,
         NativeMut::F32(s) => s.as_ptr() as usize,
+        NativeMut::U32(s) => s.as_ptr() as usize,
+        NativeMut::F64(s) => s.as_ptr() as usize,
     }
 }
 
@@ -1065,9 +1067,21 @@ fn sample_bytes(ty: abi::FtPixelType) -> usize {
     match ty {
         abi::FtPixelType::U8 => 1,
         abi::FtPixelType::U16 | abi::FtPixelType::I16 => 2,
+        abi::FtPixelType::F64 => 8,
         _ => 4,
     }
 }
+
+/// Every type a stack can be stated in.
+const EVERY_TYPE: [PixelType; 7] = [
+    PixelType::U8,
+    PixelType::U16,
+    PixelType::I16,
+    PixelType::F32,
+    PixelType::U32,
+    PixelType::I32,
+    PixelType::F64,
+];
 
 /// The stack's shape, as a plugin asks for it.
 ///
@@ -1123,12 +1137,7 @@ fn a_native_plane_crosses_into_the_plugins_buffer_in_the_stacks_type() {
     }
 
     let mut p = plugin_with_run!(run);
-    for ty in [
-        PixelType::U8,
-        PixelType::U16,
-        PixelType::I16,
-        PixelType::F32,
-    ] {
+    for ty in EVERY_TYPE {
         let mut host = Typed::new(ty);
         let out = p.run(&mut host, &Params::new()).expect("run");
         let want: Vec<u8> = match ty {
@@ -1142,6 +1151,18 @@ fn a_native_plane_crosses_into_the_plugins_buffer_in_the_stacks_type() {
                 .flat_map(|v| v.to_ne_bytes())
                 .collect(),
             PixelType::F32 => TYPED.iter().flat_map(|v| v.to_ne_bytes()).collect(),
+            PixelType::U32 => [0u32, 0, 3, 300]
+                .iter()
+                .flat_map(|v| v.to_ne_bytes())
+                .collect(),
+            PixelType::I32 => [-2i32, 0, 3, 300]
+                .iter()
+                .flat_map(|v| v.to_ne_bytes())
+                .collect(),
+            PixelType::F64 => TYPED
+                .iter()
+                .flat_map(|&v| f64::from(v).to_ne_bytes())
+                .collect(),
         };
         assert_eq!(out, Outcome::Message(format!("Ok {want:02x?}")), "{ty:?}");
         assert_eq!(
@@ -1155,8 +1176,9 @@ fn a_native_plane_crosses_into_the_plugins_buffer_in_the_stacks_type() {
 /// A native buffer the plane cannot be decoded into — null, a byte short of
 /// the plane, or misaligned for the stack's type — is `BadArgument`, refused
 /// before the run's host is asked, so not a byte of it is written. Aligned
-/// for `u16` is not aligned for `f32`: the type decides. A `u8` buffer is
-/// aligned wherever it starts, so for `U8` only the first two apply.
+/// for `u16` is not aligned for `f32`, nor that for `f64`: the type decides.
+/// A `u8` buffer is aligned wherever it starts, so for `U8` only the first
+/// two apply.
 #[test]
 fn a_native_buffer_the_plane_cannot_go_into_is_refused_with_nothing_written() {
     unsafe extern "C" fn run(
@@ -1171,7 +1193,7 @@ fn a_native_buffer_the_plane_cannot_go_into_is_refused_with_nothing_written() {
         let plane = (info.width * info.height) as u64 * bytes as u64;
         // Room for a plane and more, aligned for every type; every byte
         // 0xAB, so a write anywhere in it shows.
-        let mut words = [0xABAB_ABABu32; 8];
+        let mut words = [0xABAB_ABAB_ABAB_ABABu64; 6];
         let base = words.as_mut_ptr().cast::<u8>();
         let mut got = vec![
             (h.read_plane_native)(h.ctx, 0, 0, 0, std::ptr::null_mut(), plane),
@@ -1187,7 +1209,7 @@ fn a_native_buffer_the_plane_cannot_go_into_is_refused_with_nothing_written() {
                 plane,
             ));
         }
-        if bytes == 4 {
+        if bytes >= 4 {
             got.push((h.read_plane_native)(
                 h.ctx,
                 0,
@@ -1197,7 +1219,17 @@ fn a_native_buffer_the_plane_cannot_go_into_is_refused_with_nothing_written() {
                 plane,
             ));
         }
-        let untouched = words.iter().all(|&w| w == 0xABAB_ABAB);
+        if bytes == 8 {
+            got.push((h.read_plane_native)(
+                h.ctx,
+                0,
+                0,
+                0,
+                base.add(4).cast(),
+                plane,
+            ));
+        }
+        let untouched = words.iter().all(|&w| w == 0xABAB_ABAB_ABAB_ABAB);
         let text = format!("{got:?} untouched: {untouched}");
         let s = &*sink;
         (s.set_outcome)(
@@ -1214,6 +1246,9 @@ fn a_native_buffer_the_plane_cannot_go_into_is_refused_with_nothing_written() {
         (PixelType::U16, 3),
         (PixelType::I16, 3),
         (PixelType::F32, 4),
+        (PixelType::U32, 4),
+        (PixelType::I32, 4),
+        (PixelType::F64, 5),
     ] {
         let mut host = Typed::new(ty);
         let out = p.run(&mut host, &Params::new()).expect("run");
@@ -1569,6 +1604,403 @@ fn a_signed_result_crosses_and_validates() {
     // And it becomes a real signed TIFF rather than being reinterpreted.
     let stack = crate::plugins::to_stack(&img, None, false).expect("open");
     assert_eq!(stack.dimensions(), Some((2, 2)));
+}
+
+/// The 32-bit integer and double results cross as their bits, an `I32`'s in
+/// the `U32` lane as an `I16`'s are in `U16`: the ends of the signed range,
+/// and a `NaN` with a payload, arrive as they left, and the declaration is
+/// kept. Whole in memory here; streamed in the test after.
+#[test]
+fn a_wide_result_crosses_as_its_bits() {
+    unsafe extern "C" fn run(
+        _h: *const abi::FtHost,
+        values: *const abi::FtValue,
+        n: u64,
+        sink: *const abi::FtSink,
+    ) -> abi::FtStatus {
+        let s = &*sink;
+        // The first value says which: an integer result, or a double one.
+        let double = n > 0 && (*values).b != 0;
+        let ty = if double {
+            abi::FtPixelType::F64
+        } else {
+            abi::FtPixelType::I32
+        };
+        (s.begin_image)(s.ctx, 2, 2, 1, 1, 1, ty, abi::FtStr::from_str("wide"));
+        let st = if double {
+            (s.push_plane)(s.ctx, WIDE_F64.as_ptr().cast(), 4)
+        } else {
+            (s.push_plane)(s.ctx, WIDE_I32.as_ptr().cast(), 4)
+        };
+        if st != abi::FtStatus::Ok {
+            return st;
+        }
+        (s.set_outcome)(s.ctx, abi::FtOutcomeKind::NewDocument, abi::FtStr::EMPTY)
+    }
+    let mut p = plugin_with_run!(run);
+    for double in [false, true] {
+        let mut params = Params::new();
+        params.set("double", ParamValue::Bool(double));
+        let mut host = FakeHost::default();
+        let out = p.run(&mut host, &params).expect("run");
+        let Outcome::NewDocument(img) = out else {
+            panic!("expected a document, got {out:?}");
+        };
+        img.validate().expect("a wide result in its lane is valid");
+        if double {
+            assert_eq!(img.pixel_type, PixelType::F64);
+            let PlaneData::F64(got) = &img.planes[0] else {
+                panic!("{:?}", img.planes[0]);
+            };
+            let bits: Vec<u64> = got.iter().map(|v| v.to_bits()).collect();
+            assert_eq!(bits, WIDE_F64.map(f64::to_bits));
+        } else {
+            assert_eq!(img.pixel_type, PixelType::I32);
+            assert_eq!(img.planes, vec![PlaneData::U32(WIDE_I32.to_vec())]);
+        }
+    }
+}
+
+/// The signed ends and their neighbours, as the bits an `I32` result's
+/// samples travel as.
+const WIDE_I32: [u32; 4] = [
+    i32::MIN as u32,
+    -(i32::MAX) as u32,
+    -1i32 as u32,
+    i32::MAX as u32,
+];
+
+/// Doubles `f32` cannot hold, and a `NaN` with a payload.
+const WIDE_F64: [f64; 4] = [
+    16_777_217.0,
+    -(i32::MAX as f64),
+    0.1,
+    f64::from_bits(0x7ff8_0000_dead_beef),
+];
+
+/// Streamed, the same planes go to the host's `push_plane` in their lanes, and
+/// the host's `begin_image` hears the wide declaration.
+#[test]
+fn a_streamed_wide_result_reaches_the_host_in_its_lanes() {
+    unsafe extern "C" fn run(
+        _h: *const abi::FtHost,
+        _v: *const abi::FtValue,
+        _n: u64,
+        sink: *const abi::FtSink,
+    ) -> abi::FtStatus {
+        let s = &*sink;
+        let name = abi::FtStr::from_str("wide");
+        (s.begin_image)(s.ctx, 2, 2, 1, 1, 2, abi::FtPixelType::U32, name);
+        (s.push_plane)(s.ctx, WIDE_I32.as_ptr().cast(), 4);
+        (s.push_plane)(s.ctx, [u32::MAX; 4].as_ptr().cast(), 4);
+        (s.set_outcome)(s.ctx, abi::FtOutcomeKind::NewDocument, abi::FtStr::EMPTY)
+    }
+    let mut p = plugin_with_run!(run);
+    let mut host = StreamingHost::default();
+    let out = p.run(&mut host, &Params::new()).expect("runs");
+    assert!(matches!(out, Outcome::Streamed { .. }), "{out:?}");
+    assert_eq!(host.begun[0].pixel_type, PixelType::U32);
+    assert_eq!(
+        host.planes,
+        vec![
+            PlaneData::U32(WIDE_I32.to_vec()),
+            PlaneData::U32(vec![u32::MAX; 4])
+        ]
+    );
+}
+
+/// A plane pushed at an address not aligned for its samples is refused, as a
+/// null one is: a Rust slice over it would be undefined behaviour whether or
+/// not it was read. A `u8` plane is aligned wherever it starts.
+#[test]
+fn a_plane_pushed_misaligned_for_its_type_is_refused() {
+    unsafe extern "C" fn run(
+        _h: *const abi::FtHost,
+        _v: *const abi::FtValue,
+        _n: u64,
+        sink: *const abi::FtSink,
+    ) -> abi::FtStatus {
+        let s = &*sink;
+        let words = [0u64; 6];
+        let odd = words.as_ptr().cast::<u8>().add(4);
+        (s.begin_image)(
+            s.ctx,
+            2,
+            2,
+            1,
+            1,
+            1,
+            abi::FtPixelType::F64,
+            abi::FtStr::from_str("odd"),
+        );
+        let st = (s.push_plane)(s.ctx, odd.cast(), 4);
+        (s.set_outcome)(
+            s.ctx,
+            abi::FtOutcomeKind::Message,
+            abi::FtStr::from_str(&format!("{st:?}")),
+        );
+        abi::FtStatus::Ok
+    }
+    let mut p = plugin_with_run!(run);
+    let err = p
+        .run(&mut FakeHost::default(), &Params::new())
+        .expect_err("a misaligned plane must not be taken");
+    assert!(err.to_string().contains("not aligned"), "{err}");
+}
+
+/// A host whose `f64` read holds what `f32` cannot, and which can tell plane
+/// (0, 0, 1) is one the file cannot hold.
+#[derive(Default)]
+struct Exact {
+    base: FakeHost,
+}
+
+impl HostContext for Exact {
+    fn image(&self) -> ImageInfo {
+        ImageInfo {
+            frames: 2,
+            ..self.base.image()
+        }
+    }
+    fn view(&self) -> &ViewParams {
+        self.base.view()
+    }
+    fn stack_info(&self) -> &StackInfo {
+        self.base.stack_info()
+    }
+    fn read_plane_u16_into(&mut self, p: Plane, out: &mut [u16]) -> Result<(), PluginError> {
+        self.base.read_plane_u16_into(p, out)
+    }
+    fn read_plane_f32_into(&mut self, p: Plane, out: &mut [f32]) -> Result<(), PluginError> {
+        self.base.read_plane_f32_into(p, out)
+    }
+    fn read_plane_f64_into(&mut self, p: Plane, out: &mut [f64]) -> Result<(), PluginError> {
+        fake_plane(p, out, WIDE_F64)
+    }
+    fn check_plane(&self, p: Plane) -> Result<usize, PluginError> {
+        match (p.c, p.z, p.t) {
+            (0, 0, 0) => Ok(4),
+            (0, 0, 1) => Err(PluginError::failed("the file cannot hold this plane")),
+            _ => Err(PluginError::OutOfRange(format!("{p:?}"))),
+        }
+    }
+    fn progress(&mut self, f: f32) -> bool {
+        self.base.progress(f)
+    }
+    fn log(&mut self, m: &str) {
+        self.base.log(m)
+    }
+}
+
+/// The two calls minor 10 appended to the host table reach the run's host:
+/// an `f64` read arrives exactly in the plugin's buffer, `NaN` payload and
+/// all, and `check_plane` says what the host says — readable, a plane the
+/// file cannot hold, or one the stack lacks — without a buffer.
+#[test]
+fn an_f64_read_and_a_plane_check_cross_the_table() {
+    unsafe extern "C" fn run(
+        host: *const abi::FtHost,
+        _v: *const abi::FtValue,
+        _n: u64,
+        sink: *const abi::FtSink,
+    ) -> abi::FtStatus {
+        let h = &*host;
+        let mut out = [0f64; 4];
+        let read = (h.read_plane_f64)(h.ctx, 0, 0, 0, out.as_mut_ptr(), 4);
+        let short = (h.read_plane_f64)(h.ctx, 0, 0, 0, out.as_mut_ptr(), 3);
+        let bits = out.map(f64::to_bits);
+        let checks = [
+            (h.check_plane)(h.ctx, 0, 0, 0),
+            (h.check_plane)(h.ctx, 0, 0, 1),
+            (h.check_plane)(h.ctx, 0, 0, 2),
+            (h.check_plane)(h.ctx, u64::MAX, 0, 0),
+        ];
+        let text = format!("{read:?} {short:?} {bits:x?} {checks:?}");
+        let s = &*sink;
+        (s.set_outcome)(
+            s.ctx,
+            abi::FtOutcomeKind::Message,
+            abi::FtStr::from_str(&text),
+        );
+        abi::FtStatus::Ok
+    }
+    let mut p = plugin_with_run!(run);
+    let out = p.run(&mut Exact::default(), &Params::new()).expect("run");
+    let want = format!(
+        "{:?} {:?} {:x?} {:?}",
+        abi::FtStatus::Ok,
+        abi::FtStatus::BadArgument,
+        WIDE_F64.map(f64::to_bits),
+        [
+            abi::FtStatus::Ok,
+            abi::FtStatus::Error,
+            abi::FtStatus::OutOfRange,
+            abi::FtStatus::OutOfRange
+        ]
+    );
+    assert_eq!(out, Outcome::Message(want));
+}
+
+/// Asks, while its dialog is declared, whether each of four planes can be
+/// read, and declares a label saying what it was told about each.
+#[derive(Default)]
+struct AsksPlanes;
+
+impl Plugin for AsksPlanes {
+    fn info(&self) -> PluginInfo {
+        PluginInfo::new("dev.test.asks-planes", "Asks planes")
+    }
+    fn params(&self, host: &dyn HostContext) -> Vec<ParamDecl> {
+        [(0, 0, 0), (0, 0, 1), (0, 0, 2), (9, 9, 9)]
+            .into_iter()
+            .enumerate()
+            .map(|(i, (c, z, t))| {
+                let answer = match host.check_plane(Plane::new(c, z, t)) {
+                    Ok(n) => format!("Ok({n})"),
+                    Err(PluginError::OutOfRange(_)) => "OutOfRange".into(),
+                    Err(PluginError::Failed(_)) => "Failed".into(),
+                    Err(e) => format!("{e:?}"),
+                };
+                ParamDecl::new(format!("p{i}"), answer, ParamKind::Label)
+            })
+            .collect()
+    }
+    fn run(&mut self, _h: &mut dyn HostContext, _p: &Params) -> Result<Outcome, PluginError> {
+        Ok(Outcome::Nothing)
+    }
+}
+
+/// A dialog is told what the host says about a plane: readable, one the file
+/// cannot hold, one outside the stack. The shim a dialog is declared through
+/// left `check_plane` to the default, so once minor 10 put the call on the
+/// table a dialog heard `Ok` for all four.
+#[test]
+fn a_dialog_asking_whether_a_plane_can_be_read_hears_the_host() {
+    let p = plugin_of::<AsksPlanes>().expect("registers");
+    let decls = p.dialog(&Exact::default()).expect("a dialog");
+    assert_eq!(
+        decls.iter().map(|d| d.label.as_str()).collect::<Vec<_>>(),
+        ["Ok(4)", "Failed", "OutOfRange", "OutOfRange"]
+    );
+}
+
+/// No plane can be read during an import, as no stack is open: the table an
+/// importer is handed says so. The default found plane (0, 0, 0) in the
+/// shim's zero-sized image and said it could be read.
+#[test]
+fn no_plane_can_be_read_during_an_import() {
+    struct Quiet;
+    impl ImportHost for Quiet {
+        fn progress(&mut self, _f: f32) -> bool {
+            true
+        }
+        fn log(&mut self, _m: &str) {}
+    }
+    let mut quiet = Quiet;
+    let mut shim = ImportOnly(&mut quiet);
+    let cell = Gated::new(HostCell::new(&mut shim, String::new(), String::new()));
+    let table = host_table(&cell);
+    for (c, z, t) in [(0, 0, 0), (0, 0, 1)] {
+        // SAFETY: the table's own context, alive for the call.
+        let st = unsafe { (table.check_plane)(table.ctx, c, z, t) };
+        assert_eq!(st, abi::FtStatus::OutOfRange, "({c}, {z}, {t})");
+    }
+}
+
+/// What a library's registration says it was built against is kept on what
+/// it registered: a library of minor 8 is a minor-8 plugin, one that writes
+/// nothing there says 0, and a built-in registered in this process says the
+/// minor it was compiled with.
+#[test]
+fn what_a_plugin_was_built_against_is_recorded() {
+    unsafe extern "C" fn minor_8(reg: *mut abi::FtRegistrar) -> abi::FtStatus {
+        static VT: abi::FtPluginVtable = abi::FtPluginVtable {
+            struct_size: std::mem::size_of::<abi::FtPluginVtable>() as u32,
+            _pad: 0,
+            params: NO_DECLS,
+            run: ok_run,
+            last_error: no_error,
+        };
+        let desc = desc_for(&VT, "dev.test.minor8");
+        let r = &mut *reg;
+        r.plugin_abi_minor = 8;
+        (r.add_plugin)(r.ctx, desc)
+    }
+    unsafe extern "C" fn says_nothing(reg: *mut abi::FtRegistrar) -> abi::FtStatus {
+        static VT: abi::FtPluginVtable = abi::FtPluginVtable {
+            struct_size: std::mem::size_of::<abi::FtPluginVtable>() as u32,
+            _pad: 0,
+            params: NO_DECLS,
+            run: ok_run,
+            last_error: no_error,
+        };
+        let desc = desc_for(&VT, "dev.test.minor0");
+        let r = &mut *reg;
+        (r.add_plugin)(r.ctx, desc)
+    }
+    let loaded = load(minor_8).expect("loads");
+    assert_eq!(loaded.plugins[0].plugin_abi_minor(), 8);
+    let loaded = load(says_nothing).expect("loads");
+    assert_eq!(loaded.plugins[0].plugin_abi_minor(), 0);
+
+    assert_eq!(
+        plugin_of::<Counter>()
+            .expect("registers")
+            .plugin_abi_minor(),
+        abi::ABI_MINOR
+    );
+    assert_eq!(
+        importer_of::<NoImport>()
+            .expect("registers")
+            .plugin_abi_minor(),
+        abi::ABI_MINOR
+    );
+    assert_eq!(
+        exporter_of::<NoExport>()
+            .expect("registers")
+            .plugin_abi_minor(),
+        abi::ABI_MINOR
+    );
+}
+
+/// An importer that reads nothing, for what its registration records.
+#[derive(Default)]
+struct NoImport;
+
+impl Importer for NoImport {
+    fn info(&self) -> PluginInfo {
+        PluginInfo::new("dev.test.noimport", "No import")
+    }
+    fn file_types(&self) -> Vec<FileType> {
+        vec![FileType::new("Nothing", &["nothing"])]
+    }
+    fn import(
+        &mut self,
+        _r: &ImportRequest,
+        _h: &mut dyn ImportHost,
+    ) -> Result<ImportResult, PluginError> {
+        Err(PluginError::unsupported("nothing to import"))
+    }
+}
+
+/// An exporter that writes nothing, likewise.
+#[derive(Default)]
+struct NoExport;
+
+impl Exporter for NoExport {
+    fn info(&self) -> PluginInfo {
+        PluginInfo::new("dev.test.noexport", "No export")
+    }
+    fn file_types(&self) -> Vec<FileType> {
+        vec![FileType::new("Nothing", &["nothing"])]
+    }
+    fn export(
+        &mut self,
+        _r: &fasttiff_plugin_api::ExportRequest,
+        _h: &mut dyn HostContext,
+    ) -> Result<(), PluginError> {
+        Err(PluginError::unsupported("nothing to export"))
+    }
 }
 
 // --- structs from a version this host has never heard of --------------------

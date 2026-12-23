@@ -459,6 +459,8 @@ impl ResultWriter {
             PlaneRef::U8(v) => self.w.write_frame_bytes(v),
             PlaneRef::U16(v) => self.w.write_frame_bytes(&le_bytes_u16(v)),
             PlaneRef::F32(v) => self.w.write_frame_bytes(&le_bytes_f32(v)),
+            PlaneRef::U32(v) => self.w.write_frame_bytes(&le_bytes_u32(v)),
+            PlaneRef::F64(v) => self.w.write_frame_bytes(&le_bytes_f64(v)),
         }?;
         Ok(())
     }
@@ -689,6 +691,10 @@ impl ResultTiff {
                     PlaneData::U16(stored_samples(&frame, &mut scratch)?)
                 }
                 PixelType::F32 => PlaneData::F32(stored_samples(&frame, &mut scratch)?),
+                PixelType::U32 | PixelType::I32 => {
+                    PlaneData::U32(stored_samples(&frame, &mut scratch)?)
+                }
+                PixelType::F64 => PlaneData::F64(stored_samples(&frame, &mut scratch)?),
             });
         }
         Ok(self.spec.clone().with_planes(planes))
@@ -1026,6 +1032,9 @@ fn writer_options(spec: &ImageSpec, luts: &[Lut]) -> WriterOptions {
         PixelType::U16 => SampleType::U16,
         PixelType::I16 => SampleType::I16,
         PixelType::F32 => SampleType::F32,
+        PixelType::U32 => SampleType::U32,
+        PixelType::I32 => SampleType::I32,
+        PixelType::F64 => SampleType::F64,
     };
     WriterOptions::new(spec.width, spec.height, sample).metadata(stack_meta(spec, luts))
 }
@@ -1142,6 +1151,8 @@ macro_rules! le_bytes {
 }
 le_bytes!(le_bytes_u16, u16);
 le_bytes!(le_bytes_f32, f32);
+le_bytes!(le_bytes_u32, u32);
+le_bytes!(le_bytes_f64, f64);
 
 /// Encode a result and open it as a stack, exactly as a file would be opened.
 pub fn to_stack(

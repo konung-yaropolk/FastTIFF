@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::batch_oracle_tests::{every_file, VIEW};
-use fasttiff_plugin_api::{HostContextExt, NativeBuf};
+use fasttiff_plugin_api::{HostContextExt, ImageResult, NativeBuf, PlaneData};
 use std::path::{Path, PathBuf};
 
 fn host_of(doc: &Document) -> StackHost {
@@ -16,6 +16,8 @@ fn bytes_of(plane: PlaneRef<'_>) -> Vec<u8> {
         PlaneRef::U8(s) => s.to_vec(),
         PlaneRef::U16(s) => bytemuck::cast_slice(s).to_vec(),
         PlaneRef::F32(s) => bytemuck::cast_slice(s).to_vec(),
+        PlaneRef::U32(s) => bytemuck::cast_slice(s).to_vec(),
+        PlaneRef::F64(s) => bytemuck::cast_slice(s).to_vec(),
     }
 }
 
@@ -24,10 +26,13 @@ fn bytes_of(plane: PlaneRef<'_>) -> Vec<u8> {
 fn narrowed(ty: PixelType, values: &[f32]) -> Vec<u8> {
     let n = values.len();
     let (mut a, mut b, mut c) = (vec![0u8; n], vec![0u16; n], vec![0f32; n]);
+    let (mut d, mut e) = (vec![0u32; n], vec![0f64; n]);
     let mut out = match ty {
         PixelType::U8 => NativeMut::U8(&mut a),
         PixelType::U16 | PixelType::I16 => NativeMut::U16(&mut b),
         PixelType::F32 => NativeMut::F32(&mut c),
+        PixelType::U32 | PixelType::I32 => NativeMut::U32(&mut d),
+        PixelType::F64 => NativeMut::F64(&mut e),
     };
     out.narrow_from(ty, values).unwrap();
     bytes_of(out.as_plane_ref())
@@ -534,4 +539,172 @@ fn a_frame_of_another_sign_is_narrowed_to_the_stacks_type() {
         kept,
         "the f32 buffer is kept for the run"
     );
+}
+
+/// A stack of 32-bit integers or doubles is still `F32` to a plugin, as it
+/// was, but its `f64` read is the file's values exactly where the `f32` read
+/// rounds: 2^24 + 1, the ends of the signed range, a double's last digits
+/// and a `NaN`'s payload. A host without its own `f64` read would widen the
+/// `f32` one.
+#[test]
+fn a_wide_stack_reads_exactly_as_f64() {
+    let nan = f64::from_bits(0x7ff8_0000_dead_beef);
+    let cases = [
+        (
+            PixelType::I32,
+            PlaneData::U32(
+                [16_777_217, i32::MIN, i32::MAX, -1]
+                    .map(|v| v as u32)
+                    .to_vec(),
+            ),
+            vec![16_777_217.0, f64::from(i32::MIN), f64::from(i32::MAX), -1.0],
+        ),
+        (
+            PixelType::U32,
+            PlaneData::U32(vec![u32::MAX, 16_777_217, 0, 1 << 31]),
+            vec![f64::from(u32::MAX), 16_777_217.0, 0.0, 2_147_483_648.0],
+        ),
+        (
+            PixelType::F64,
+            PlaneData::F64(vec![0.1, -1e300, nan, 16_777_217.5]),
+            vec![0.1, -1e300, nan, 16_777_217.5],
+        ),
+    ];
+    for (ty, plane, want) in cases {
+        let img = ImageResult {
+            width: 2,
+            height: 2,
+            channels: 1,
+            slices: 1,
+            frames: 1,
+            pixel_type: ty,
+            planes: vec![plane],
+            channel_colors: Vec::new(),
+            metadata: None,
+            name: "wide".into(),
+        };
+        let doc = crate::plugins::to_stack(&img, None, false).expect("opens");
+        let mut host = host_of(&doc);
+        assert_eq!(
+            host.image().pixel_type,
+            PixelType::F32,
+            "{ty:?}: reported as it was"
+        );
+        let p = Plane::new(0, 0, 0);
+        assert_eq!(host.check_plane(p), Ok(4), "{ty:?}");
+        let mut exact = Vec::new();
+        host.read_plane_f64(p, &mut exact).unwrap();
+        let bits = |v: &[f64]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        assert_eq!(bits(&exact), bits(&want), "{ty:?}");
+        let mut rounded = Vec::new();
+        host.read_plane_f32(p, &mut rounded).unwrap();
+        assert!(
+            rounded
+                .iter()
+                .zip(&want)
+                .any(|(&r, &w)| !w.is_nan() && f64::from(r) != w),
+            "{ty:?}: nothing the f32 read would round"
+        );
+    }
+}
+
+/// The native read's wide lanes, which no stack reaches while
+/// `describe_image` reports none of their types, reached by reporting them
+/// by hand. A frame stored in the reported type is read as stored, bit for
+/// bit; any other is read as `f64` and narrowed by the contract's rule:
+/// rounded half away from zero, clamped, `NaN` to the bottom of the range.
+/// So an `i32` frame read as `U32` loses its negatives and a `u32` frame
+/// read as `I32` stops at `i32::MAX`; read as `F64`, either is exact, and an
+/// `f64` frame keeps a `NaN`'s payload.
+#[test]
+fn the_wide_lanes_of_the_native_read_are_as_stored_or_narrowed_from_f64() {
+    let nan = f64::from_bits(0x7ff8_0000_dead_beef);
+    let i32s = [16_777_217, i32::MIN, i32::MAX, -1];
+    let u32s = [u32::MAX, 16_777_217, 0, 1 << 31];
+    let f64s = [0.1, -1e300, nan, 16_777_217.5];
+    let bits = |v: [i32; 4]| PlaneData::U32(v.map(|x| x as u32).to_vec());
+    let cases = [
+        (PixelType::I32, bits(i32s), PixelType::I32, bits(i32s)),
+        (
+            PixelType::I32,
+            bits(i32s),
+            PixelType::U32,
+            PlaneData::U32(vec![16_777_217, 0, i32::MAX as u32, 0]),
+        ),
+        (
+            PixelType::I32,
+            bits(i32s),
+            PixelType::F64,
+            PlaneData::F64(i32s.map(f64::from).to_vec()),
+        ),
+        (
+            PixelType::U32,
+            PlaneData::U32(u32s.to_vec()),
+            PixelType::U32,
+            PlaneData::U32(u32s.to_vec()),
+        ),
+        (
+            PixelType::U32,
+            PlaneData::U32(u32s.to_vec()),
+            PixelType::I32,
+            bits([i32::MAX, 16_777_217, 0, i32::MAX]),
+        ),
+        (
+            PixelType::U32,
+            PlaneData::U32(u32s.to_vec()),
+            PixelType::F64,
+            PlaneData::F64(u32s.map(f64::from).to_vec()),
+        ),
+        (
+            PixelType::F64,
+            PlaneData::F64(f64s.to_vec()),
+            PixelType::F64,
+            PlaneData::F64(f64s.to_vec()),
+        ),
+        (
+            PixelType::F64,
+            PlaneData::F64(f64s.to_vec()),
+            PixelType::U32,
+            PlaneData::U32(vec![0, 0, 0, 16_777_218]),
+        ),
+        (
+            PixelType::F64,
+            PlaneData::F64(f64s.to_vec()),
+            PixelType::I32,
+            bits([0, i32::MIN, i32::MIN, 16_777_218]),
+        ),
+        (
+            PixelType::U16,
+            PlaneData::U16(vec![0, 1, 65535, 40000]),
+            PixelType::I32,
+            bits([0, 1, 65535, 40000]),
+        ),
+    ];
+    for (stored, plane, reported, want) in cases {
+        let img = ImageResult {
+            width: 2,
+            height: 2,
+            channels: 1,
+            slices: 1,
+            frames: 1,
+            pixel_type: stored,
+            planes: vec![plane],
+            channel_colors: Vec::new(),
+            metadata: None,
+            name: "wide".into(),
+        };
+        let doc = crate::plugins::to_stack(&img, None, false).expect("opens");
+        let mut host = host_of(&doc);
+        host.image.pixel_type = reported;
+        let mut buf = NativeBuf::new();
+        let got = host
+            .read_plane_native_buf(Plane::new(0, 0, 0), &mut buf)
+            .map(bytes_of)
+            .expect("read");
+        assert_eq!(
+            got,
+            bytes_of(want.as_plane_ref()),
+            "{stored:?} read as {reported:?}"
+        );
+    }
 }

@@ -99,6 +99,32 @@ unsafe extern "C" fn no_read_plane_native(
     FtStatus::Unsupported
 }
 
+/// Stands in for `read_plane_f64` on a host too old to have it:
+/// `Unsupported`, which the contract says a plugin answers by reading the
+/// plane as `f32` and widening it. `CHost` does. Writes nothing.
+unsafe extern "C" fn no_read_plane_f64(
+    _ctx: *mut core::ffi::c_void,
+    _c: u64,
+    _z: u64,
+    _t: u64,
+    _out: *mut f64,
+    _cap: u64,
+) -> FtStatus {
+    FtStatus::Unsupported
+}
+
+/// Stands in for `check_plane` on a host too old to have it: `Unsupported`,
+/// the host cannot tell, which leaves a plane the file cannot hold to be
+/// refused by the read.
+unsafe extern "C" fn no_check_plane(
+    _ctx: *mut core::ffi::c_void,
+    _c: u64,
+    _z: u64,
+    _t: u64,
+) -> FtStatus {
+    FtStatus::Unsupported
+}
+
 /// More regions than anyone draws, so a host answering nonsense cannot make a
 /// plugin allocate without bound before it has looked at a single one.
 const MAX_REGIONS: u64 = 4096;
@@ -151,12 +177,12 @@ pub unsafe fn host_of(host: *const FtHost) -> Result<FtHost, FtStatus> {
     //
     // Nothing at compile time ties this list to the table. An append has to
     // move the ABI crate's last-field assertion
-    // (`offset_of!(FtHost, read_plane_native) + p == size_of`) and bump
+    // (`offset_of!(FtHost, check_plane) + p == size_of`) and bump
     // `ABI_MINOR` beside it, which is the reminder to add a line here; what
     // catches a line forgotten is a Miri test of a host that ends before the
     // new field, as `a_host_ending_inside_its_last_field_is_stubbed` is for
-    // `read_plane_native`. Without the line, `assume_init` below reads the
-    // field uninitialised, which only Miri reports.
+    // `check_plane`. Without the line, `assume_init` below reads the field
+    // uninitialised, which only Miri reports.
     let p = buf.as_mut_ptr();
     if !crate::abi::ft_covers!(host, FtHost, stack_info) {
         core::ptr::addr_of_mut!((*p).stack_info).write(no_stack_info);
@@ -185,6 +211,12 @@ pub unsafe fn host_of(host: *const FtHost) -> Result<FtHost, FtStatus> {
     if !crate::abi::ft_covers!(host, FtHost, read_plane_native) {
         core::ptr::addr_of_mut!((*p).read_plane_native).write(no_read_plane_native);
     }
+    if !crate::abi::ft_covers!(host, FtHost, read_plane_f64) {
+        core::ptr::addr_of_mut!((*p).read_plane_f64).write(no_read_plane_f64);
+    }
+    if !crate::abi::ft_covers!(host, FtHost, check_plane) {
+        core::ptr::addr_of_mut!((*p).check_plane).write(no_check_plane);
+    }
     Ok(buf.assume_init())
 }
 
@@ -207,11 +239,22 @@ pub struct CHost {
     /// `read_plane_native`, which a host of minor 8 or older does not, and
     /// the stack's type is one this plugin knows.
     has_native: bool,
-    /// A plane as `f32`, for a native read the host cannot answer: read
-    /// here, then narrowed into the plugin's buffer. Kept for the run, so a
-    /// run over an older host allocates it once, not once a plane; empty
-    /// until the first such read.
+    /// Whether to ask the host for planes as `f64`: its table has
+    /// `read_plane_f64`, which a host of minor 9 or older does not.
+    has_f64: bool,
+    /// Whether to ask the host if a plane can be read before a buffer is
+    /// grown for it: its table has `check_plane`, which a host of minor 9
+    /// or older does not.
+    has_check: bool,
+    /// A plane as `f32`, for a read the host cannot answer in the type asked
+    /// for: read here, then narrowed into the plugin's buffer, or widened
+    /// into it for an `f64` read. Kept for the run, so a run over an older
+    /// host allocates it once, not once a plane; empty until the first such
+    /// read.
     narrowing: Vec<f32>,
+    /// A plane as `f64`, for a native read in a wide lane the host cannot
+    /// answer: read here, then narrowed. Kept for the run, like `narrowing`.
+    widened: Vec<f64>,
     /// Where a result goes while the run is still going: the sink the run
     /// was handed, which takes a plane at a time whenever it is pushed. `None`
     /// outside a run — a dialog has no result to stream.
@@ -274,8 +317,16 @@ impl CHost {
         let has_native = crate::abi::ft_covers!(&h as *const FtHost, FtHost, read_plane_native)
             && matches!(
                 ii.pixel_type,
-                FtPixelType::U8 | FtPixelType::U16 | FtPixelType::I16 | FtPixelType::F32
+                FtPixelType::U8
+                    | FtPixelType::U16
+                    | FtPixelType::I16
+                    | FtPixelType::F32
+                    | FtPixelType::U32
+                    | FtPixelType::I32
+                    | FtPixelType::F64
             );
+        let has_f64 = crate::abi::ft_covers!(&h as *const FtHost, FtHost, read_plane_f64);
+        let has_check = crate::abi::ft_covers!(&h as *const FtHost, FtHost, check_plane);
         let mut vp = core::mem::zeroed::<FtViewParams>();
         vp.struct_size = core::mem::size_of::<FtViewParams>() as u32;
         if (h.view_params)(h.ctx, &mut vp) != FtStatus::Ok {
@@ -425,7 +476,10 @@ impl CHost {
             pending,
             animating,
             has_native,
+            has_f64,
+            has_check,
             narrowing: Vec::new(),
+            widened: Vec::new(),
             sink: None,
             selection,
             image: ImageInfo {
@@ -435,10 +489,16 @@ impl CHost {
                 slices: ii.slices as usize,
                 frames: ii.frames as usize,
                 samples_per_pixel: ii.samples_per_pixel as u16,
+                // A type from a host newer than this plugin is read as
+                // `U16`, as it always was; `has_native` keeps such a stack
+                // from being asked for its own samples, which are not those.
                 pixel_type: match ii.pixel_type {
                     FtPixelType::U8 => PixelType::U8,
                     FtPixelType::I16 => PixelType::I16,
                     FtPixelType::F32 => PixelType::F32,
+                    FtPixelType::U32 => PixelType::U32,
+                    FtPixelType::I32 => PixelType::I32,
+                    FtPixelType::F64 => PixelType::F64,
                     _ => PixelType::U16,
                 },
             },
@@ -494,6 +554,12 @@ impl CHost {
     pub(crate) fn asks_natively(&self) -> bool {
         self.has_native
     }
+
+    /// Whether `f64` reads go to the host, likewise.
+    #[cfg(test)]
+    pub(crate) fn asks_for_f64(&self) -> bool {
+        self.has_f64
+    }
 }
 
 impl HostContext for CHost {
@@ -523,11 +589,46 @@ impl HostContext for CHost {
     // a `HostContextExt` read sizes it once per run rather than once per
     // plane.
     //
-    // `plane_len` is not overridden: the C table has no call that asks the
-    // host whether a plane can be read before a buffer is grown for it, so a
-    // `Vec` read sizes its buffer from `image()` — frame 0's header, as it
-    // always has — and the host's refusal of a plane the file cannot hold
-    // comes from the read itself.
+    // `check_plane` asks the host whether a plane can be read before a `Vec`
+    // read grows a buffer for it: a damaged header claiming billions of
+    // samples is refused there, and nothing is allocated. A host without the
+    // call (older than minor 10), or one answering `Unsupported`, cannot
+    // tell, and the answer is the provided `check_plane`'s: a plane outside
+    // `image()` is out of range, any other is frame 0's header's length, as
+    // it always was, with the refusal left to the read.
+    fn check_plane(&self, plane: Plane) -> Result<usize, PluginError> {
+        let n = self.image.plane_len();
+        let outside =
+            || PluginError::OutOfRange(format!("plane (c{}, z{}, t{})", plane.c, plane.z, plane.t));
+        let in_stack = || {
+            if self.image.contains(plane.c, plane.z, plane.t) {
+                Ok(n)
+            } else {
+                Err(outside())
+            }
+        };
+        if !self.has_check {
+            return in_stack();
+        }
+        // SAFETY: the host's callback, called with its own context.
+        let st = unsafe {
+            (self.host.check_plane)(
+                self.host.ctx,
+                plane.c as u64,
+                plane.z as u64,
+                plane.t as u64,
+            )
+        };
+        match st {
+            FtStatus::Ok => Ok(n),
+            FtStatus::Unsupported => in_stack(),
+            FtStatus::OutOfRange => Err(outside()),
+            other => Err(PluginError::failed(format!(
+                "the host cannot read plane (c{}, z{}, t{}) from this file: {other:?}",
+                plane.c, plane.z, plane.t
+            ))),
+        }
+    }
 
     fn read_plane_u16_into(&mut self, plane: Plane, out: &mut [u16]) -> Result<(), PluginError> {
         fits_plane(out.len(), self.image.plane_len(), plane)?;
@@ -564,12 +665,43 @@ impl HostContext for CHost {
         status_to_result(st, plane)
     }
 
-    // The plugin's slice goes to the host as it is, as for the two reads
-    // above; only its lane decides the sample size the host is told about.
-    // A host without the call — older than minor 9, so stubbed by `host_of`
-    // and known from `has_native` — or one answering `Unsupported` is read
-    // as `f32` and narrowed, into a buffer kept for the run: what the ABI
-    // says a plugin does then, and for the stack's own type the same values.
+    // The plugin's slice goes to the host as it is, as for the `f32` read. A
+    // host without the call — older than minor 10, so stubbed by `host_of`
+    // and known from `has_f64` — or one answering `Unsupported` is read as
+    // `f32` into the buffer kept for the run and widened: what the ABI says
+    // a plugin does then, and all such a host can give.
+    fn read_plane_f64_into(&mut self, plane: Plane, out: &mut [f64]) -> Result<(), PluginError> {
+        fits_plane(out.len(), self.image.plane_len(), plane)?;
+        if self.has_f64 {
+            // SAFETY: as above, for `f64`.
+            let st = unsafe {
+                (self.host.read_plane_f64)(
+                    self.host.ctx,
+                    plane.c as u64,
+                    plane.z as u64,
+                    plane.t as u64,
+                    out.as_mut_ptr(),
+                    out.len() as u64,
+                )
+            };
+            if st != FtStatus::Unsupported {
+                return status_to_result(st, plane);
+            }
+        }
+        let mut values = core::mem::take(&mut self.narrowing);
+        let read = self.read_widened(plane, &mut values, out);
+        self.narrowing = values;
+        read
+    }
+
+    // The plugin's slice goes to the host as it is, as for the reads above;
+    // only its lane decides the sample size the host is told about. A host
+    // without the call — older than minor 9, so stubbed by `host_of` and
+    // known from `has_native` — or one answering `Unsupported` is read in
+    // the file's units and narrowed, into a buffer kept for the run: as
+    // `f32`, or as `f64` for the wide lanes, which `f32` would round. That is
+    // what the ABI says a plugin does then, and for the stack's own type the
+    // same values.
     fn read_plane_native(
         &mut self,
         plane: Plane,
@@ -581,6 +713,8 @@ impl HostContext for CHost {
                 NativeMut::U8(s) => (s.as_mut_ptr().cast(), core::mem::size_of_val(&**s)),
                 NativeMut::U16(s) => (s.as_mut_ptr().cast(), core::mem::size_of_val(&**s)),
                 NativeMut::F32(s) => (s.as_mut_ptr().cast(), core::mem::size_of_val(&**s)),
+                NativeMut::U32(s) => (s.as_mut_ptr().cast(), core::mem::size_of_val(&**s)),
+                NativeMut::F64(s) => (s.as_mut_ptr().cast(), core::mem::size_of_val(&**s)),
             };
             // SAFETY: `at` starts a live slice of exactly the plane's
             // samples, in the lane of the stack's type (`fits` checked both),
@@ -601,6 +735,12 @@ impl HostContext for CHost {
             if st != FtStatus::Unsupported {
                 return status_to_result(st, plane);
             }
+        }
+        if out.is_wide() {
+            let mut values = core::mem::take(&mut self.widened);
+            let read = self.read_narrowed_f64(plane, &mut values, &mut out);
+            self.widened = values;
+            return read;
         }
         let mut values = core::mem::take(&mut self.narrowing);
         let read = self.read_narrowed(plane, &mut values, &mut out);
@@ -704,19 +844,54 @@ impl CHost {
         values: &mut Vec<f32>,
         out: &mut NativeMut<'_>,
     ) -> Result<(), PluginError> {
-        let n = self.image.plane_len();
-        if values.len() != n {
-            values.clear();
-            values.try_reserve_exact(n).map_err(|_| {
-                PluginError::failed(format!(
-                    "a plane of {n} samples is more than this process can allocate"
-                ))
-            })?;
-            values.resize(n, 0.0);
-        }
+        plane_sized(values, self.image.plane_len())?;
         self.read_plane_f32_into(plane, values)?;
         out.narrow_from(self.image.pixel_type, values)
     }
+
+    /// [`read_narrowed`](Self::read_narrowed) for a wide lane: `plane` as
+    /// `f64`, then narrowed into `out`.
+    fn read_narrowed_f64(
+        &mut self,
+        plane: Plane,
+        values: &mut Vec<f64>,
+        out: &mut NativeMut<'_>,
+    ) -> Result<(), PluginError> {
+        plane_sized(values, self.image.plane_len())?;
+        self.read_plane_f64_into(plane, values)?;
+        out.narrow_from_f64(self.image.pixel_type, values)
+    }
+
+    /// `plane` as `f32` into `values`, made a plane long if it is not, then
+    /// widened into `out`: an `f64` read for a host that cannot answer one.
+    fn read_widened(
+        &mut self,
+        plane: Plane,
+        values: &mut Vec<f32>,
+        out: &mut [f64],
+    ) -> Result<(), PluginError> {
+        plane_sized(values, self.image.plane_len())?;
+        self.read_plane_f32_into(plane, values)?;
+        for (o, &v) in out.iter_mut().zip(values.iter()) {
+            *o = f64::from(v);
+        }
+        Ok(())
+    }
+}
+
+/// Make `values` `n` long if it is not, growing it fallibly: a buffer kept
+/// for the run, so it is sized once.
+fn plane_sized<T: Copy + Default>(values: &mut Vec<T>, n: usize) -> Result<(), PluginError> {
+    if values.len() != n {
+        values.clear();
+        values.try_reserve_exact(n).map_err(|_| {
+            PluginError::failed(format!(
+                "a plane of {n} samples is more than this process can allocate"
+            ))
+        })?;
+        values.resize(n, T::default());
+    }
+    Ok(())
 }
 
 /// A refusal from the host's sink, as an error. The host keeps its own reason

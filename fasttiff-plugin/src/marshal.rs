@@ -22,7 +22,13 @@ use crate::{guard, status_of, CHost};
 // ---------------------------------------------------------------- registering
 
 /// Register one plugin type with the host.
+///
+/// Each of the three registrations writes [`ABI_MINOR`](crate::abi::ABI_MINOR)
+/// into `reg.plugin_abi_minor`, as [`registrar_of`] does into the host's own
+/// table: what this plugin was built against, so a host registering it in its
+/// own process, with no query function between, learns it too.
 pub fn register_plugin<T: Plugin + Default + 'static>(reg: &mut FtRegistrar) -> FtStatus {
+    reg.plugin_abi_minor = crate::abi::ABI_MINOR;
     let info = T::default().info();
     let vt = FtPluginVtable {
         struct_size: core::mem::size_of::<FtPluginVtable>() as u32,
@@ -49,6 +55,7 @@ pub fn register_plugin<T: Plugin + Default + 'static>(reg: &mut FtRegistrar) -> 
 
 /// Register one importer type with the host.
 pub fn register_importer<T: Importer + Default + 'static>(reg: &mut FtRegistrar) -> FtStatus {
+    reg.plugin_abi_minor = crate::abi::ABI_MINOR;
     let probe = T::default();
     let info = probe.info();
     let types = probe.file_types();
@@ -319,6 +326,7 @@ unsafe fn param_sink_of(sink: *const FtParamSink) -> Result<FtParamSink, FtStatu
 /// because one of the three has nowhere to go. The host says what it can take;
 /// this believes it.
 pub fn register_exporter<T: Exporter + Default + 'static>(reg: &mut FtRegistrar) -> FtStatus {
+    reg.plugin_abi_minor = crate::abi::ABI_MINOR;
     // SAFETY: `covers` reads only the four-byte prologue, which every version
     // of the registrar has. Copying the struct first to look at `struct_size`
     // would be the very over-read this is checking for.
@@ -1111,11 +1119,17 @@ pub(crate) unsafe fn declare_image(
     if st != FtStatus::Ok {
         return st;
     }
+    // A wide type on a host older than minor 10 is a value it does not know,
+    // which it refuses at `begin_image` with a message naming it, as it does
+    // any type it does not know: nothing past that is sent.
     let ty = match spec.pixel_type {
         PixelType::U8 => FtPixelType::U8,
         PixelType::U16 => FtPixelType::U16,
         PixelType::I16 => FtPixelType::I16,
         PixelType::F32 => FtPixelType::F32,
+        PixelType::U32 => FtPixelType::U32,
+        PixelType::I32 => FtPixelType::I32,
+        PixelType::F64 => FtPixelType::F64,
     };
     let st = (sink.begin_image)(
         sink.ctx,
@@ -1217,6 +1231,8 @@ pub(crate) unsafe fn push_plane(sink: &FtSink, plane: PlaneRef<'_>) -> FtStatus 
         PlaneRef::U8(v) => (v.as_ptr() as *const core::ffi::c_void, v.len() as u64),
         PlaneRef::U16(v) => (v.as_ptr() as *const core::ffi::c_void, v.len() as u64),
         PlaneRef::F32(v) => (v.as_ptr() as *const core::ffi::c_void, v.len() as u64),
+        PlaneRef::U32(v) => (v.as_ptr() as *const core::ffi::c_void, v.len() as u64),
+        PlaneRef::F64(v) => (v.as_ptr() as *const core::ffi::c_void, v.len() as u64),
     };
     (sink.push_plane)(sink.ctx, ptr, len)
 }

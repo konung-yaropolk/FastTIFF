@@ -220,8 +220,11 @@ impl HostContext for Probe {
         self.inner.read_plane_f32_into(p, &mut values)?;
         out.narrow_from(image.pixel_type, &values)
     }
-    fn plane_len(&self, p: Plane) -> Result<usize, PluginError> {
-        self.inner.plane_len(p)
+    fn read_plane_f64_into(&mut self, p: Plane, out: &mut [f64]) -> Result<(), PluginError> {
+        self.inner.read_plane_f64_into(p, out)
+    }
+    fn check_plane(&self, p: Plane) -> Result<usize, PluginError> {
+        self.inner.check_plane(p)
     }
     fn progress(&mut self, fraction: f32) -> bool {
         self.inner.progress(fraction)
@@ -343,19 +346,6 @@ fn digest_outcome(out: Result<Outcome, PluginError>, host: &mut StackHost) -> (u
     (h.0, made)
 }
 
-/// The tool `id`, to run without the boundary.
-fn direct(id: &str) -> Box<dyn Plugin> {
-    match id {
-        "dev.fasttiff.crop" => Box::new(builtin::Crop),
-        "dev.fasttiff.stacktools.keeper" => Box::new(builtin::SliceKeeper),
-        "dev.fasttiff.stacktools.remover" => Box::new(builtin::SliceRemover),
-        "dev.fasttiff.stacktools.order" => Box::new(builtin::SliceOrderInvert),
-        "dev.fasttiff.stacktools.split-channels" => Box::new(builtin::SplitChannels),
-        "dev.fasttiff.stacktools.split-stack" => Box::new(builtin::SplitStack),
-        other => panic!("{other} is not a tool here"),
-    }
-}
-
 /// The cases each file is run through: a tool, the values its dialog is
 /// given, and the rectangle drawn for a crop.
 fn cases(doc: &Document) -> Vec<(&'static str, &'static str, Params, Option<Roi>)> {
@@ -443,25 +433,22 @@ fn check_file(reg: &mut Registry, name: &str, bytes: &[u8], found: &mut Found) -
     };
     let source = StackHost::new(&doc, describe_view(&doc, 0, false, VIEW));
     let ty = format!("{:?}", source.image().pixel_type);
-    // Across the C table a plugin cannot ask how long a plane is before it
-    // reads it, so it grows its buffer to what the header claims first:
-    // gigabytes, for a fuzz input claiming a plane of billions of samples,
-    // which then takes seconds to be refused. Where the viewer's host
-    // refuses the first plane's header, the tools are run on it directly,
-    // which refuses before anything is allocated, as it did before.
-    let crossing = source.plane_len(Plane::new(0, 0, 0)).is_ok();
-    h.bytes(&[crossing as u8]);
+    // Whether the viewer's host refuses the first plane's header — a fuzz
+    // input claiming a plane of billions of samples over a few bytes. Such a
+    // file used to be run without the C table, which then had no call to ask
+    // this through, so a tool across it grew its buffer to gigabytes before
+    // the read refused. Now it asks `FtHost::check_plane` first, and every
+    // file crosses; the bit is still hashed, so the digests taken when that
+    // split was made still hold.
+    let readable = source.check_plane(Plane::new(0, 0, 0)).is_ok();
+    h.bytes(&[readable as u8]);
     for (label, id, params, rect) in cases(&doc) {
         let mut run = |native| {
             let mut host = Probe::new(&doc, native, rect);
-            let out = if crossing {
-                let index = reg
-                    .find(id)
-                    .unwrap_or_else(|| panic!("{id} is not installed"));
-                reg.get_mut(index).unwrap().plugin.run(&mut host, &params)
-            } else {
-                direct(id).run(&mut host, &params)
-            };
+            let index = reg
+                .find(id)
+                .unwrap_or_else(|| panic!("{id} is not installed"));
+            let out = reg.get_mut(index).unwrap().plugin.run(&mut host, &params);
             (digest_outcome(out, &mut host.inner), host.f32_reads)
         };
         let ((native, made), f32_reads) = run(true);

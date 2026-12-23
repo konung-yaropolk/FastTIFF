@@ -162,7 +162,19 @@ pub const ABI_MAJOR: u32 = 1;
 ///   float it narrows back. Appended to a table read with [`covers`]; on an
 ///   older host `fasttiff-plugin` reads float and narrows, which gives the
 ///   same values.
-pub const ABI_MINOR: u32 = 9;
+/// * **10** — wide samples. [`FtPixelType`] gains `U32`, `I32` and `F64`,
+///   new values of an open enum: an older host refuses a result declared in
+///   one at `begin_image`, as it does any type it does not know, and a host
+///   reports one only to a plugin that registered at this minor or later.
+///   [`FtHost::read_plane_f64`] reads a plane in the file's units as `f64`,
+///   which holds every 32-bit integer and every double exactly, where `f32`
+///   rounds past 2^24; on an older host `fasttiff-plugin` widens the `f32`
+///   read. And [`FtHost::check_plane`], which asks whether a plane can be
+///   read before the plugin allocates for it: a damaged header can claim a
+///   plane of billions of samples, and a plugin sizing its buffer from
+///   [`FtImageInfo`] alone would allocate them only for the read to refuse.
+///   Both appended to a table read with [`covers`].
+pub const ABI_MINOR: u32 = 10;
 
 /// The one symbol a plugin library must export, NUL-terminated for `dlsym`.
 ///
@@ -412,11 +424,21 @@ pub unsafe fn write_prefix<T: Copy>(out: *mut T, mut value: T) -> bool {
 
 open_enum! {
     /// Sample format of a plane, matching `fasttiff_plugin_api::PixelType`.
+    ///
+    /// Signed integers travel in the unsigned lane of their width as their
+    /// bits: an `I16` plane is pushed and read as `u16`s, an `I32` plane as
+    /// `u32`s, the declared type saying what they mean.
     FtPixelType {
         U8 = 0,
         U16 = 1,
         I16 = 2,
         F32 = 3,
+        /// Unsigned 32-bit integers. Added in minor 10.
+        U32 = 4,
+        /// Signed 32-bit integers, as their bits in `u32`s. Added in minor 10.
+        I32 = 5,
+        /// 64-bit floats. Added in minor 10.
+        F64 = 6,
     }
 }
 
@@ -747,19 +769,20 @@ pub struct FtHost {
     /// The samples are the file's values, the ones
     /// [`read_plane_f32`](Self::read_plane_f32) gives, held in that type
     /// rather than in float: `U8` one byte each, `U16` two, `I16` two
-    /// holding the signed value's bits, `F32` four, every sample in the
-    /// host's byte order. Nothing is rescaled or windowed. A value the type
-    /// holds arrives as it is, so a narrower sample reported in a wider type
-    /// is sign- or zero-extended — FastTIFF reports signed 8-bit stacks as
-    /// `I16`. A value it cannot hold, as in a frame stored in another sign or
-    /// format than the reported type, arrives as the fallback below gives
-    /// it: rounded and clamped. A plugin that moves samples rather than
-    /// computing with them — a crop, a subset of the slices, a split — reads
-    /// each plane once at its own width this way, where reading float and
-    /// narrowing back moves it three times.
+    /// holding the signed value's bits, `F32` four, and since minor 10 `U32`
+    /// four, `I32` four holding the signed value's bits and `F64` eight,
+    /// every sample in the host's byte order. Nothing is rescaled or
+    /// windowed. A value the type holds arrives as it is, so a narrower
+    /// sample reported in a wider type is sign- or zero-extended — FastTIFF
+    /// reports signed 8-bit stacks as `I16`. A value it cannot hold, as in a
+    /// frame stored in another sign or format than the reported type,
+    /// arrives as the fallback below gives it: rounded and clamped. A plugin
+    /// that moves samples rather than computing with them — a crop, a subset
+    /// of the slices, a split — reads each plane once at its own width this
+    /// way, where reading float and narrowing back moves it three times.
     ///
     /// `out` holds `cap_bytes` bytes. It must be non-null, aligned for the
-    /// type's sample (1, 2 or 4 bytes) and **initialised**, under the rules
+    /// type's sample (1, 2, 4 or 8 bytes) and **initialised**, under the rules
     /// of `read_plane_f32`, and `cap_bytes` must be at least
     /// `width * height` samples' worth. The host writes exactly that many
     /// bytes, never more, and never reads what `out` held. A null,
@@ -767,9 +790,11 @@ pub struct FtHost {
     /// any other failure what `out` holds is unspecified.
     ///
     /// A host that predates it does not have it, and `Unsupported` from one
-    /// that does means the same: read the plane as `f32` and narrow it —
-    /// round to the nearest whole sample, clamp into the type's range —
-    /// which for the stack's own type gives these values exactly.
+    /// that does means the same: read the plane as `f32` — as `f64`
+    /// ([`read_plane_f64`](Self::read_plane_f64)) for `U32`, `I32` and
+    /// `F64`, which `f32` would round — and narrow it, rounding to the
+    /// nearest whole sample and clamping into the type's range, which for
+    /// the stack's own type gives these values exactly.
     /// `fasttiff-plugin` does that itself, so a plugin built on it sees one
     /// read either way.
     pub read_plane_native: unsafe extern "C" fn(
@@ -780,6 +805,51 @@ pub struct FtHost {
         out: *mut c_void,
         cap_bytes: u64,
     ) -> FtStatus,
+
+    /// Decode one plane as `f64`, in the file's own units, into a buffer the
+    /// **plugin** owns. Appended in minor 10.
+    ///
+    /// The values [`read_plane_f32`](Self::read_plane_f32) gives, without its
+    /// rounding: every integer of 32 bits or fewer and every double arrives
+    /// exactly, where `f32` holds integers exactly only to 2^24. 64-bit
+    /// integers past 2^53 are rounded to the nearest double.
+    ///
+    /// `out` must be non-null, aligned for `f64` and point to `cap`
+    /// **initialised** `f64`s, under the rules of `read_plane_f32`, and `cap`
+    /// must be at least `width * height`; the host writes exactly that many,
+    /// never more, and never reads what `out` held. A null, misaligned or
+    /// short buffer is `BadArgument` with nothing written; on any other
+    /// failure what `out` holds is unspecified.
+    ///
+    /// A host that predates it does not have it, and `Unsupported` from one
+    /// that does means the same: read the plane as `f32` and widen it, which
+    /// is what such a host can give. `fasttiff-plugin` does that itself.
+    pub read_plane_f64: unsafe extern "C" fn(
+        ctx: *mut c_void,
+        c: u64,
+        z: u64,
+        t: u64,
+        out: *mut f64,
+        cap: u64,
+    ) -> FtStatus,
+
+    /// Whether plane `(c, z, t)` can be read, asked before a buffer is
+    /// allocated for it. Appended in minor 10.
+    ///
+    /// `Ok`: the plane is in the stack and the file holds it, `width *
+    /// height` samples like every plane. `OutOfRange`: it is not in the
+    /// stack. `Error`: the file cannot hold it — a header claiming more
+    /// pixels than the file has bytes for, which is what a damaged or hostile
+    /// file looks like — so a buffer for it would be allocated, and zeroed,
+    /// only for the read to refuse it. Nothing is read into anything.
+    ///
+    /// A host that predates it does not have it, and `Unsupported` from one
+    /// that does means the same: the host cannot tell, and the read itself
+    /// is where a plane the file cannot hold is refused. A host that can
+    /// tell a plane is in the stack but not whether the file holds it —
+    /// one built on `fasttiff-plugin-api`'s provided `check_plane` — answers
+    /// `Ok`, and there too the read decides.
+    pub check_plane: unsafe extern "C" fn(ctx: *mut c_void, c: u64, z: u64, t: u64) -> FtStatus,
 }
 
 /// One channel's colour table as [`FtHost::channel_lut`] writes it: 256
@@ -908,7 +978,9 @@ pub struct FtSink {
         name: FtStr,
     ) -> FtStatus,
     /// One plane, in `xyczt` order. `data` points at `len` *samples* of the
-    /// declared type; the host copies immediately.
+    /// declared type, aligned for it — a signed type's as its bits in the
+    /// unsigned type of its width — and the host copies immediately. A null
+    /// or misaligned `data` is `BadArgument`.
     pub push_plane:
         unsafe extern "C" fn(ctx: *mut c_void, data: *const c_void, len: u64) -> FtStatus,
     /// What to do with what was pushed.
@@ -1348,7 +1420,7 @@ const _: () = {
     assert!(size_of::<FtExporterVtable>() == 8 + 3 * p);
     assert!(size_of::<FtParamSink>() == 8 + 2 * p);
     assert!(size_of::<FtSink>() == 8 + 12 * p);
-    assert!(size_of::<FtHost>() == 8 + 19 * p);
+    assert!(size_of::<FtHost>() == 8 + 21 * p);
 
     // The append rule, pinned. `CORE` is what an older host declares, so it
     // has to end exactly where the appended field begins; and the appended
@@ -1358,7 +1430,7 @@ const _: () = {
     assert!(FtRegistrar::CORE == offset_of!(FtRegistrar, add_exporter));
     assert!(FtRegistrar::WITH_EXPORTERS == size_of::<FtRegistrar>());
 
-    // The same rule for the two tables minors 2 to 9 appended to. `CORE` still
+    // The same rule for the two tables minors 2 to 10 appended to. `CORE` still
     // ends where the first optional field begins, and the newest field is last
     // — which is what every `ft_covers!` check in the workspace assumes, and
     // what the stub-the-uncovered-tail code in `fasttiff-plugin` relies on.
@@ -1372,11 +1444,13 @@ const _: () = {
     assert!(offset_of!(FtHost, param_value) + p == offset_of!(FtHost, channel_lut));
     assert!(offset_of!(FtHost, channel_lut) + p == offset_of!(FtHost, animating));
     assert!(offset_of!(FtHost, animating) + p == offset_of!(FtHost, read_plane_native));
-    assert!(offset_of!(FtHost, read_plane_native) + p == size_of::<FtHost>());
+    assert!(offset_of!(FtHost, read_plane_native) + p == offset_of!(FtHost, read_plane_f64));
+    assert!(offset_of!(FtHost, read_plane_f64) + p == offset_of!(FtHost, check_plane));
+    assert!(offset_of!(FtHost, check_plane) + p == size_of::<FtHost>());
     assert!(FT_LUT_BYTES == 768);
     // The minor the newest field was appended in, beside the assertions an
     // append has to move: one that moves them without the bump fails here.
-    assert!(ABI_MINOR == 9);
+    assert!(ABI_MINOR == 10);
 
     // Carried by value into a plugin's own allocation, so its prologue is
     // where a shorter one is detected.
@@ -1408,6 +1482,9 @@ const _: () = {
     assert!(FtPixelType::U16.0 == 1);
     assert!(FtPixelType::I16.0 == 2);
     assert!(FtPixelType::F32.0 == 3);
+    assert!(FtPixelType::U32.0 == 4);
+    assert!(FtPixelType::I32.0 == 5);
+    assert!(FtPixelType::F64.0 == 6);
 
     assert!(FtParamKind::Int.0 == 0);
     assert!(FtParamKind::Float.0 == 1);

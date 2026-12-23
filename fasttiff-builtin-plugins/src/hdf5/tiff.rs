@@ -171,6 +171,10 @@ pub(super) fn read(
                         .collect(),
                 ),
                 PixelType::F32 => PlaneData::F32(read_plane(&frame, File, c, &mut scratch)?),
+                // Not chosen above: 32- and 64-bit samples are read as `F32`.
+                PixelType::U32 | PixelType::I32 | PixelType::F64 => {
+                    return Err(failed("Unsupported embedded TIFF sample format"));
+                }
             };
             planes.push(plane);
         }

@@ -144,7 +144,10 @@ impl Sums {
         let largest: Option<u32> = match pixel_type {
             PixelType::U8 => Some(255),
             PixelType::U16 | PixelType::I16 => Some(65_535),
-            PixelType::F32 => None,
+            // A 32-bit integer is past what a run of even two can add in
+            // `f32` exactly, so it is summed as a float is, straight into
+            // the `f64` total.
+            PixelType::F32 | PixelType::U32 | PixelType::I32 | PixelType::F64 => None,
         };
         let run_len = largest.map_or(1, |m| ((1u32 << 24) / m) as usize);
         let runs = run_len > 1;

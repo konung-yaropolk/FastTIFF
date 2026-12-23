@@ -131,35 +131,32 @@ pub struct ImageResult {
 
 /// One plane's samples, in whichever type the result declares.
 ///
-/// There is no `I16` arm, and that is not an oversight: signed 16-bit samples
-/// travel in [`PlaneData::U16`] as their raw bit pattern (`v as u16`), with the
-/// result declaring [`PixelType::I16`]. Two representations of the same sixteen
-/// bits would only invite one of them to be filled in wrongly, and the bits are
+/// There are no signed arms, and that is not an oversight: signed samples
+/// travel in the unsigned lane of their width as their raw bit pattern —
+/// 16-bit ones in [`PlaneData::U16`] (`v as u16`), the result declaring
+/// [`PixelType::I16`]; 32-bit ones in [`PlaneData::U32`] (`v as u32`), the
+/// result declaring [`PixelType::I32`]. Two representations of the same bits
+/// would only invite one of them to be filled in wrongly, and the bits are
 /// what gets written to the file either way.
 #[derive(Clone, Debug, PartialEq)]
 pub enum PlaneData {
     U8(Vec<u8>),
     U16(Vec<u16>),
     F32(Vec<f32>),
+    U32(Vec<u32>),
+    F64(Vec<f64>),
 }
 
 impl PlaneData {
     pub fn len(&self) -> usize {
-        match self {
-            PlaneData::U8(v) => v.len(),
-            PlaneData::U16(v) => v.len(),
-            PlaneData::F32(v) => v.len(),
-        }
+        self.as_plane_ref().len()
     }
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
+    /// The lane's own type: `U16` for an `I16` plane, `U32` for an `I32` one.
     pub fn pixel_type(&self) -> PixelType {
-        match self {
-            PlaneData::U8(_) => PixelType::U8,
-            PlaneData::U16(_) => PixelType::U16,
-            PlaneData::F32(_) => PixelType::F32,
-        }
+        self.as_plane_ref().pixel_type()
     }
 
     /// The same samples, borrowed: what a plane is pushed to the host as.
@@ -168,6 +165,8 @@ impl PlaneData {
             PlaneData::U8(v) => PlaneRef::U8(v),
             PlaneData::U16(v) => PlaneRef::U16(v),
             PlaneData::F32(v) => PlaneRef::F32(v),
+            PlaneData::U32(v) => PlaneRef::U32(v),
+            PlaneData::F64(v) => PlaneRef::F64(v),
         }
     }
 }
@@ -175,13 +174,16 @@ impl PlaneData {
 /// One plane's samples, borrowed: the [`PlaneData`] a plugin pushes without
 /// giving it up, so the buffer it filled can be filled again for the next one.
 ///
-/// The same three lanes, and the same rule for signed samples: they travel in
-/// [`PlaneRef::U16`] as their raw bits, the result declaring [`PixelType::I16`].
+/// The same lanes, and the same rule for signed samples: they travel in
+/// [`PlaneRef::U16`] or [`PlaneRef::U32`] as their raw bits, the result
+/// declaring [`PixelType::I16`] or [`PixelType::I32`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum PlaneRef<'a> {
     U8(&'a [u8]),
     U16(&'a [u16]),
     F32(&'a [f32]),
+    U32(&'a [u32]),
+    F64(&'a [f64]),
 }
 
 impl PlaneRef<'_> {
@@ -190,17 +192,32 @@ impl PlaneRef<'_> {
             PlaneRef::U8(v) => v.len(),
             PlaneRef::U16(v) => v.len(),
             PlaneRef::F32(v) => v.len(),
+            PlaneRef::U32(v) => v.len(),
+            PlaneRef::F64(v) => v.len(),
         }
     }
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
+    /// The lane's own type: `U16` for an `I16` plane, `U32` for an `I32` one.
     pub fn pixel_type(&self) -> PixelType {
         match self {
             PlaneRef::U8(_) => PixelType::U8,
             PlaneRef::U16(_) => PixelType::U16,
             PlaneRef::F32(_) => PixelType::F32,
+            PlaneRef::U32(_) => PixelType::U32,
+            PlaneRef::F64(_) => PixelType::F64,
         }
+    }
+    /// Whether this is the lane `pixel_type`'s samples travel in: its own, or
+    /// for a signed type the unsigned one of its width.
+    pub fn carries(&self, pixel_type: PixelType) -> bool {
+        let lane = match pixel_type {
+            PixelType::I16 => PixelType::U16,
+            PixelType::I32 => PixelType::U32,
+            other => other,
+        };
+        self.pixel_type() == lane
     }
     /// A copy of the samples, owned.
     pub fn to_plane_data(&self) -> PlaneData {
@@ -208,6 +225,8 @@ impl PlaneRef<'_> {
             PlaneRef::U8(v) => PlaneData::U8(v.to_vec()),
             PlaneRef::U16(v) => PlaneData::U16(v.to_vec()),
             PlaneRef::F32(v) => PlaneData::F32(v.to_vec()),
+            PlaneRef::U32(v) => PlaneData::U32(v.to_vec()),
+            PlaneRef::F64(v) => PlaneData::F64(v.to_vec()),
         }
     }
 }
@@ -297,11 +316,10 @@ impl ImageSpec {
                 self.height
             )));
         }
-        // `I16` is carried in the `U16` lane as raw bits — see `PlaneData` —
-        // so that pairing is the one mismatch that is not one.
-        let declared_ok = plane.pixel_type() == self.pixel_type
-            || (self.pixel_type == PixelType::I16 && plane.pixel_type() == PixelType::U16);
-        if !declared_ok {
+        // `I16` is carried in the `U16` lane as raw bits, and `I32` in the
+        // `U32` one — see `PlaneData` — so those pairings are the mismatches
+        // that are not ones.
+        if !plane.carries(self.pixel_type) {
             return Err(PluginError::failed(format!(
                 "result plane {index} is {:?} but the result declares {:?}",
                 plane.pixel_type(),

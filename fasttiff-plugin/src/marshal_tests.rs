@@ -269,6 +269,24 @@ unsafe extern "C" fn host_read_native(
 ) -> FtStatus {
     FtStatus::Unsupported
 }
+unsafe extern "C" fn host_read_f64(
+    _c: *mut core::ffi::c_void,
+    _a: u64,
+    _b: u64,
+    _d: u64,
+    _o: *mut f64,
+    _n: u64,
+) -> FtStatus {
+    FtStatus::Unsupported
+}
+unsafe extern "C" fn host_check_plane(
+    _c: *mut core::ffi::c_void,
+    _a: u64,
+    _b: u64,
+    _d: u64,
+) -> FtStatus {
+    FtStatus::Unsupported
+}
 unsafe extern "C" fn host_count(_c: *mut core::ffi::c_void) -> u64 {
     0
 }
@@ -307,6 +325,8 @@ fn host_table(size: usize) -> FtHost {
         channel_lut: host_no_lut,
         animating: host_not_animating,
         read_plane_native: host_read_native,
+        read_plane_f64: host_read_f64,
+        check_plane: host_check_plane,
     }
 }
 
@@ -1820,11 +1840,20 @@ struct Native {
     /// over every one of its `cap_bytes` bytes, as a host decoding into the
     /// buffer does. It writes nothing otherwise.
     writes: bool,
+    /// What `read_plane_f64` returns, having written [`NATIVE_F64`] when it
+    /// is `Ok`.
+    f64_answer: FtStatus,
+    /// What `check_plane` returns.
+    check_answer: FtStatus,
     native_calls: core::cell::Cell<usize>,
     native_at: core::cell::Cell<usize>,
     native_cap: core::cell::Cell<u64>,
     f32_calls: core::cell::Cell<usize>,
     f32_at: core::cell::Cell<usize>,
+    f64_calls: core::cell::Cell<usize>,
+    f64_at: core::cell::Cell<usize>,
+    f64_cap: core::cell::Cell<u64>,
+    check_calls: core::cell::Cell<usize>,
 }
 
 impl Native {
@@ -1833,13 +1862,95 @@ impl Native {
             pixel_type,
             answer,
             writes: false,
+            f64_answer: FtStatus::Ok,
+            check_answer: FtStatus::Ok,
             native_calls: Default::default(),
             native_at: Default::default(),
             native_cap: Default::default(),
             f32_calls: Default::default(),
             f32_at: Default::default(),
+            f64_calls: Default::default(),
+            f64_at: Default::default(),
+            f64_cap: Default::default(),
+            check_calls: Default::default(),
         }
     }
+}
+
+/// Every type this build knows, as the host states it.
+const ALL_TYPES: [FtPixelType; 7] = [
+    FtPixelType::U8,
+    FtPixelType::U16,
+    FtPixelType::I16,
+    FtPixelType::F32,
+    FtPixelType::U32,
+    FtPixelType::I32,
+    FtPixelType::F64,
+];
+
+/// `ty` as the plugin's side names it.
+fn api_type(ty: FtPixelType) -> crate::api::PixelType {
+    use crate::api::PixelType;
+    match ty {
+        FtPixelType::U8 => PixelType::U8,
+        FtPixelType::U16 => PixelType::U16,
+        FtPixelType::I16 => PixelType::I16,
+        FtPixelType::F32 => PixelType::F32,
+        FtPixelType::U32 => PixelType::U32,
+        FtPixelType::I32 => PixelType::I32,
+        FtPixelType::F64 => PixelType::F64,
+        other => panic!("not a type of this build: {other:?}"),
+    }
+}
+
+/// The plane the `f64` reader writes: values `f32` cannot hold — 2^24 + 1,
+/// the ends of the 32-bit integer ranges — and `NaN`, with a payload a copy
+/// keeps and a narrowing does not.
+const NATIVE_F64: [f64; 4] = [
+    16_777_217.0,
+    -2_147_483_648.0,
+    4_294_967_295.0,
+    f64::from_bits(0x7ff8_0000_dead_beef),
+];
+
+/// Writes [`NATIVE_F64`] when `Native::f64_answer` is `Ok`, as a host
+/// decoding a plane does, and says what it says.
+unsafe extern "C" fn native_f64(
+    ctx: *mut core::ffi::c_void,
+    _c: u64,
+    _z: u64,
+    _t: u64,
+    out: *mut f64,
+    cap: u64,
+) -> FtStatus {
+    // SAFETY: as above.
+    let seen = unsafe { native_of(ctx) };
+    seen.f64_calls.set(seen.f64_calls.get() + 1);
+    seen.f64_at.set(out as usize);
+    seen.f64_cap.set(cap);
+    if seen.f64_answer != FtStatus::Ok {
+        return seen.f64_answer;
+    }
+    if out.is_null() || cap < 4 || !out.is_aligned() {
+        return FtStatus::BadArgument;
+    }
+    // SAFETY: the plugin's buffer, checked non-null, aligned and four long.
+    // Writing through it is the point, as in `native_read`.
+    unsafe { core::slice::from_raw_parts_mut(out, 4) }.copy_from_slice(&NATIVE_F64);
+    FtStatus::Ok
+}
+
+/// Says what `Native::check_answer` says.
+unsafe extern "C" fn native_check(
+    ctx: *mut core::ffi::c_void,
+    _c: u64,
+    _z: u64,
+    _t: u64,
+) -> FtStatus {
+    // SAFETY: as above.
+    let seen = unsafe { native_of(ctx) };
+    seen.check_calls.set(seen.check_calls.get() + 1);
+    seen.check_answer
 }
 
 /// The plane the `f32` reader writes: a fraction, a negative, a value past
@@ -1938,19 +2049,57 @@ fn native_host(seen: &Native, size: usize) -> FtHost {
     t.image_info = native_image_info;
     t.read_plane_f32 = native_f32;
     t.read_plane_native = native_read;
+    t.read_plane_f64 = native_f64;
+    t.check_plane = native_check;
     t
+}
+
+/// The bits of `values`, so a `NaN`'s payload is compared too: for values
+/// copied, never computed, whose payload nothing may change.
+fn bits64(values: &[f64]) -> Vec<u64> {
+    values.iter().map(|v| v.to_bits()).collect()
+}
+
+/// Whether `got` is [`NATIVE_F32`] widened: each value as `f64::from` makes
+/// it, the `NaN` as any `NaN`. Not compared by bits: a conversion's `NaN` may
+/// carry any payload, and under Miri it does.
+fn is_native_f32_widened(got: &[f64]) -> bool {
+    got.len() == NATIVE_F32.len()
+        && got.iter().zip(NATIVE_F32).all(|(&g, w)| {
+            if w.is_nan() {
+                g.is_nan()
+            } else {
+                g.to_bits() == f64::from(w).to_bits()
+            }
+        })
 }
 
 /// [`NATIVE_F32`] stored as `ty`, as the contract narrows.
 fn narrowed_native(ty: crate::api::PixelType) -> String {
+    stored_as(ty, |out| out.narrow_from(ty, &NATIVE_F32))
+}
+
+/// [`NATIVE_F64`] stored as `ty`, as the contract narrows a double.
+fn narrowed_native_f64(ty: crate::api::PixelType) -> String {
+    stored_as(ty, |out| out.narrow_from_f64(ty, &NATIVE_F64))
+}
+
+/// What `store` writes into a four-sample buffer of `ty`'s lane.
+fn stored_as(
+    ty: crate::api::PixelType,
+    store: impl FnOnce(&mut crate::api::NativeMut<'_>) -> Result<(), crate::api::PluginError>,
+) -> String {
     use crate::api::{NativeMut, PixelType};
-    let (mut a, mut b, mut c) = ([0u8; 4], [0u16; 4], [0f32; 4]);
+    let (mut a, mut b, mut c, mut d, mut e) =
+        ([0u8; 4], [0u16; 4], [0f32; 4], [0u32; 4], [0f64; 4]);
     let mut out = match ty {
         PixelType::U8 => NativeMut::U8(&mut a),
         PixelType::U16 | PixelType::I16 => NativeMut::U16(&mut b),
         PixelType::F32 => NativeMut::F32(&mut c),
+        PixelType::U32 | PixelType::I32 => NativeMut::U32(&mut d),
+        PixelType::F64 => NativeMut::F64(&mut e),
     };
-    out.narrow_from(ty, &NATIVE_F32).unwrap();
+    store(&mut out).unwrap();
     format!("{:?}", out.as_plane_ref())
 }
 
@@ -2027,54 +2176,139 @@ fn a_minor_8_host_is_not_read_past_its_end_and_its_planes_are_narrowed() {
     );
 }
 
-/// A table that ends inside `read_plane_native` — a size no honest host
-/// declares — has a field that is neither there nor wholly absent. It is
+/// A table that ends inside one of the fields appended last —
+/// `read_plane_native`, `read_plane_f64`, `check_plane` — a size no honest
+/// host declares, has a field that is neither there nor wholly absent. It is
 /// stubbed, from the copy of what bytes there are, and read as a host without
-/// it.
+/// it. For `check_plane`, the table's last field, this is also the test that
+/// `host_of` writes every field: without its line, `assume_init` reads the
+/// half-copied pointer, which Miri reports.
 #[test]
 fn a_host_ending_inside_its_last_field_is_stubbed() {
-    use crate::api::{HostContextExt, NativeBuf, PixelType, Plane};
-    let seen = Native::new(FtPixelType::U8, FtStatus::Ok);
-    let declared =
-        core::mem::offset_of!(FtHost, read_plane_native) + core::mem::size_of::<*const ()>() / 2;
-    let short = Exactly::holding(&native_host(&seen, declared), declared);
+    use crate::api::{HostContext, HostContextExt, NativeBuf, PixelType, Plane};
+    let half = core::mem::size_of::<*const ()>() / 2;
+    for field in [
+        core::mem::offset_of!(FtHost, read_plane_native),
+        core::mem::offset_of!(FtHost, read_plane_f64),
+        core::mem::offset_of!(FtHost, check_plane),
+    ] {
+        let seen = Native::new(FtPixelType::U8, FtStatus::Ok);
+        let declared = field + half;
+        let short = Exactly::holding(&native_host(&seen, declared), declared);
 
-    // SAFETY: the block holds a prefix of an `FtHost` its `struct_size` names.
-    let copied = unsafe { crate::host::host_of(short.as_ptr()) }.expect("copied");
-    // SAFETY: the stub reads none of its arguments.
-    let st = unsafe { (copied.read_plane_native)(copied.ctx, 0, 0, 0, core::ptr::null_mut(), 0) };
-    assert_eq!(
-        st,
-        FtStatus::Unsupported,
-        "the half-copied field is not the stub"
-    );
+        // SAFETY: the block holds a prefix of an `FtHost` its `struct_size`
+        // names.
+        let copied = unsafe { crate::host::host_of(short.as_ptr()) }.expect("copied");
+        // SAFETY: each stub reads none of its arguments, and every field at
+        // or past the half-declared one is a stub.
+        let stubbed = unsafe {
+            [
+                (copied.read_plane_native)(copied.ctx, 0, 0, 0, core::ptr::null_mut(), 0),
+                (copied.read_plane_f64)(copied.ctx, 0, 0, 0, core::ptr::null_mut(), 0),
+                (copied.check_plane)(copied.ctx, 0, 0, 0),
+            ]
+        };
+        let from = [
+            core::mem::offset_of!(FtHost, read_plane_native),
+            core::mem::offset_of!(FtHost, read_plane_f64),
+            core::mem::offset_of!(FtHost, check_plane),
+        ]
+        .iter()
+        .position(|&f| f == field)
+        .unwrap();
+        assert!(
+            stubbed[from..]
+                .iter()
+                .all(|&st| st == FtStatus::Unsupported),
+            "{field}: a half-copied field is not the stub"
+        );
 
-    // SAFETY: as above.
-    let mut h = unsafe { crate::host::CHost::new(short.as_ptr()) }.expect("a host");
-    assert!(!h.asks_natively(), "a half-declared call is asked for");
-    let mut buf = NativeBuf::new();
-    let got = format!(
-        "{:?}",
-        h.read_plane_native_buf(Plane::new(0, 0, 0), &mut buf)
-            .unwrap()
-    );
-    assert_eq!(got, narrowed_native(PixelType::U8));
-    assert_eq!(seen.native_calls.get(), 0);
+        // SAFETY: as above.
+        let mut h = unsafe { crate::host::CHost::new(short.as_ptr()) }.expect("a host");
+        let mut buf = NativeBuf::new();
+        let got = format!(
+            "{:?}",
+            h.read_plane_native_buf(Plane::new(0, 0, 0), &mut buf)
+                .unwrap()
+        );
+        let mut wide = vec![0f64; 4];
+        h.read_plane_f64_into(Plane::new(0, 0, 0), &mut wide)
+            .unwrap();
+        assert_eq!(h.check_plane(Plane::new(0, 0, 0)), Ok(4));
+        if from == 0 {
+            assert!(!h.asks_natively(), "a half-declared call is asked for");
+            assert_eq!(got, narrowed_native(PixelType::U8));
+            assert_eq!(seen.native_calls.get(), 0);
+        }
+        assert_eq!(h.asks_for_f64(), from > 1, "{field}");
+        if from <= 1 {
+            assert!(
+                is_native_f32_widened(&wide),
+                "{field}: an f64 read was not the f32 read widened: {wide:?}"
+            );
+            assert_eq!(seen.f64_calls.get(), 0, "{field}");
+        }
+        assert_eq!(seen.check_calls.get(), 0, "{field}: check_plane was asked");
+    }
 }
 
-/// On a minor-9 host the plugin's own buffer is what the host is given — its
+/// Four samples of every lane, each filled with a byte pattern no reader
+/// writes, so a byte left alone shows as it was.
+struct Dirty {
+    a: [u8; 4],
+    b: [u16; 4],
+    c: [f32; 4],
+    d: [u32; 4],
+    e: [f64; 4],
+}
+
+impl Dirty {
+    fn new() -> Self {
+        Dirty {
+            a: [0xab; 4],
+            b: [0xabab; 4],
+            c: [f32::from_bits(AB); 4],
+            d: [AB; 4],
+            e: [f64::from_bits(u64::from(AB) << 32 | u64::from(AB)); 4],
+        }
+    }
+
+    /// The lane `ty` travels in, its address, and its size in bytes.
+    fn lane(&mut self, ty: FtPixelType) -> (usize, crate::api::NativeMut<'_>, u64) {
+        use crate::api::NativeMut;
+        match ty {
+            FtPixelType::U8 => (self.a.as_ptr() as usize, NativeMut::U8(&mut self.a), 4),
+            FtPixelType::U16 | FtPixelType::I16 => {
+                (self.b.as_ptr() as usize, NativeMut::U16(&mut self.b), 8)
+            }
+            FtPixelType::F32 => (self.c.as_ptr() as usize, NativeMut::F32(&mut self.c), 16),
+            FtPixelType::U32 | FtPixelType::I32 => {
+                (self.d.as_ptr() as usize, NativeMut::U32(&mut self.d), 16)
+            }
+            FtPixelType::F64 => (self.e.as_ptr() as usize, NativeMut::F64(&mut self.e), 32),
+            other => panic!("not a type of this build: {other:?}"),
+        }
+    }
+
+    /// Whether every byte is as `new` left it.
+    fn untouched(&self) -> bool {
+        let clean = Dirty::new();
+        self.a == clean.a
+            && self.b == clean.b
+            && self.c.map(f32::to_bits) == clean.c.map(f32::to_bits)
+            && self.d == clean.d
+            && self.e.map(f64::to_bits) == clean.e.map(f64::to_bits)
+    }
+}
+
+/// On a current host the plugin's own buffer is what the host is given — its
 /// address, and its size in bytes for the stack's type — and nothing on this
 /// side writes it first: a host that writes nothing leaves every byte as the
-/// plugin left it. No `f32` read is made.
+/// plugin left it. No `f32` or `f64` read is made.
 #[test]
 fn a_native_read_hands_the_host_the_plugins_buffer_and_its_bytes() {
-    use crate::api::{HostContext, NativeMut, Plane};
-    for ty in [
-        FtPixelType::U8,
-        FtPixelType::U16,
-        FtPixelType::I16,
-        FtPixelType::F32,
-    ] {
+    use crate::api::{HostContext, Plane};
+    for ty in ALL_TYPES {
         let seen = Native::new(ty, FtStatus::Ok);
         let table = native_host(&seen, core::mem::size_of::<FtHost>());
         let full = Exactly::holding(&table, core::mem::size_of::<FtHost>());
@@ -2083,12 +2317,8 @@ fn a_native_read_hands_the_host_the_plugins_buffer_and_its_bytes() {
         let mut h = unsafe { crate::host::CHost::new(full.as_ptr()) }.expect("a current host");
         assert!(h.asks_natively(), "{ty:?}: a current host is not asked");
         let p = Plane::new(0, 0, 0);
-        let (mut a, mut b, mut c) = ([0xabu8; 4], [0xababu16; 4], [f32::from_bits(AB); 4]);
-        let (out, at, bytes) = match ty {
-            FtPixelType::U8 => (a.as_mut_ptr() as usize, NativeMut::U8(&mut a), 4u64),
-            FtPixelType::F32 => (c.as_mut_ptr() as usize, NativeMut::F32(&mut c), 16),
-            _ => (b.as_mut_ptr() as usize, NativeMut::U16(&mut b), 8),
-        };
+        let mut dirty = Dirty::new();
+        let (out, at, bytes) = dirty.lane(ty);
         h.read_plane_native(p, at).expect("read");
         assert_eq!(seen.native_calls.get(), 1, "{ty:?}");
         assert_eq!(
@@ -2096,17 +2326,19 @@ fn a_native_read_hands_the_host_the_plugins_buffer_and_its_bytes() {
             (out, bytes),
             "{ty:?}"
         );
-        assert_eq!(seen.f32_calls.get(), 0, "{ty:?}: read as f32 as well");
-        assert_eq!(a, [0xab; 4]);
-        assert_eq!(b, [0xabab; 4]);
-        assert!(c.iter().all(|v| v.to_bits() == AB));
+        assert_eq!(
+            (seen.f32_calls.get(), seen.f64_calls.get()),
+            (0, 0),
+            "{ty:?}: read in the file's units as well"
+        );
+        assert!(dirty.untouched(), "{ty:?}: written on this side");
     }
 }
 
-/// What a minor-9 host writes through the pointer it is handed is what the
+/// What a current host writes through the pointer it is handed is what the
 /// plugin reads: every byte of the plane, in its own buffer, whether that is
 /// a slice of its own or a [`NativeBuf`](crate::api::NativeBuf) kept for the
-/// run, in each of the four types.
+/// run, in each of the types.
 ///
 /// The host writes all `cap_bytes` bytes, so under Miri this checks the
 /// pointer `CHost` hands over may be written through, for that many bytes: a
@@ -2114,21 +2346,19 @@ fn a_native_read_hands_the_host_the_plugins_buffer_and_its_bytes() {
 /// its end, fails here.
 #[test]
 fn a_host_writing_the_plane_writes_it_into_the_plugins_buffer() {
-    use crate::api::{HostContext, HostContextExt, NativeBuf, NativeMut, Plane, PlaneRef};
+    use crate::api::{HostContext, HostContextExt, NativeBuf, Plane, PlaneRef};
     /// A plane's bytes, as the plugin holds them.
     fn bytes_of(plane: PlaneRef<'_>) -> Vec<u8> {
         match plane {
             PlaneRef::U8(s) => s.to_vec(),
             PlaneRef::U16(s) => s.iter().flat_map(|v| v.to_ne_bytes()).collect(),
             PlaneRef::F32(s) => s.iter().flat_map(|v| v.to_ne_bytes()).collect(),
+            PlaneRef::U32(s) => s.iter().flat_map(|v| v.to_ne_bytes()).collect(),
+            PlaneRef::F64(s) => s.iter().flat_map(|v| v.to_ne_bytes()).collect(),
         }
     }
-    for (ty, size) in [
-        (FtPixelType::U8, 1),
-        (FtPixelType::U16, 2),
-        (FtPixelType::I16, 2),
-        (FtPixelType::F32, 4),
-    ] {
+    for ty in ALL_TYPES {
+        let size = api_type(ty).bytes();
         let seen = Native {
             writes: true,
             ..Native::new(ty, FtStatus::Ok)
@@ -2141,23 +2371,9 @@ fn a_host_writing_the_plane_writes_it_into_the_plugins_buffer() {
         let p = Plane::new(0, 0, 0);
         let want: Vec<u8> = (0..4 * size).map(native_byte).collect();
 
-        let (mut a, mut b, mut c) = ([0xabu8; 4], [0xababu16; 4], [f32::from_bits(AB); 4]);
-        let got = match ty {
-            FtPixelType::U8 => {
-                h.read_plane_native(p, NativeMut::U8(&mut a)).expect("read");
-                bytes_of(PlaneRef::U8(&a))
-            }
-            FtPixelType::F32 => {
-                h.read_plane_native(p, NativeMut::F32(&mut c))
-                    .expect("read");
-                bytes_of(PlaneRef::F32(&c))
-            }
-            _ => {
-                h.read_plane_native(p, NativeMut::U16(&mut b))
-                    .expect("read");
-                bytes_of(PlaneRef::U16(&b))
-            }
-        };
+        let mut dirty = Dirty::new();
+        h.read_plane_native(p, dirty.lane(ty).1).expect("read");
+        let got = bytes_of(dirty.lane(ty).1.as_plane_ref());
         assert_eq!(got, want, "{ty:?}, a slice");
 
         let mut buf = NativeBuf::new();
@@ -2173,7 +2389,8 @@ fn a_host_writing_the_plane_writes_it_into_the_plugins_buffer() {
 
 /// `Unsupported` from a host that has the call means what a host without it
 /// means: the plane is read as `f32` and narrowed, into the buffer kept for
-/// the run, and the plugin sees the narrowed values, not an error.
+/// the run, and the plugin sees the narrowed values, not an error. (The wide
+/// types are read as `f64`; see the test after this one.)
 #[test]
 fn a_host_answering_unsupported_is_read_as_f32_and_narrowed() {
     use crate::api::{HostContextExt, NativeBuf, PixelType, Plane};
@@ -2201,6 +2418,224 @@ fn a_host_answering_unsupported_is_read_as_f32_and_narrowed() {
             "{ty:?}"
         );
     }
+}
+
+/// A wide type's native read the host answers `Unsupported` is read as `f64`
+/// and narrowed, which keeps what `f32` would round: 16_777_217 and the ends
+/// of the 32-bit ranges arrive exactly, and a double's `NaN` with its
+/// payload.
+#[test]
+fn a_wide_native_read_answered_unsupported_is_read_as_f64_and_narrowed() {
+    use crate::api::{HostContextExt, NativeBuf, Plane, PlaneRef};
+    for ty in [FtPixelType::U32, FtPixelType::I32, FtPixelType::F64] {
+        let seen = Native::new(ty, FtStatus::Unsupported);
+        let table = native_host(&seen, core::mem::size_of::<FtHost>());
+        let full = Exactly::holding(&table, core::mem::size_of::<FtHost>());
+        // SAFETY: as above.
+        let mut h = unsafe { crate::host::CHost::new(full.as_ptr()) }.expect("a current host");
+        let mut buf = NativeBuf::new();
+        let plane = h
+            .read_plane_native_buf(Plane::new(0, 0, 0), &mut buf)
+            .unwrap();
+        assert_eq!(
+            format!("{plane:?}"),
+            narrowed_native_f64(api_type(ty)),
+            "{ty:?}"
+        );
+        match plane {
+            PlaneRef::U32(s) if ty == FtPixelType::I32 => {
+                assert_eq!(s[0] as i32, 16_777_217);
+                assert_eq!(s[1] as i32, i32::MIN);
+            }
+            PlaneRef::U32(s) => assert_eq!(&s[..3], &[16_777_217, 0, u32::MAX]),
+            PlaneRef::F64(s) => assert_eq!(bits64(s), bits64(&NATIVE_F64)),
+            other => panic!("{ty:?} travels in a wide lane: {other:?}"),
+        }
+        assert_eq!(
+            (
+                seen.native_calls.get(),
+                seen.f64_calls.get(),
+                seen.f32_calls.get()
+            ),
+            (1, 1, 0),
+            "{ty:?}"
+        );
+        // And the buffer it is read into is kept for the run.
+        let first = seen.f64_at.get();
+        h.read_plane_native_buf(Plane::new(0, 0, 0), &mut buf)
+            .unwrap();
+        assert_eq!(seen.f64_at.get(), first, "{ty:?}");
+    }
+}
+
+/// An `f64` read goes to a current host as the plugin's slice, its length in
+/// samples, and arrives exactly — `NaN` payload and all — whatever the
+/// stack's type; a host answering `Unsupported` is read as `f32` and widened
+/// instead, and any other refusal is the plugin's error.
+#[test]
+fn an_f64_read_is_the_hosts_or_the_f32_read_widened() {
+    use crate::api::{HostContext, HostContextExt, Plane, PluginError};
+    let p = Plane::new(0, 0, 0);
+    let seen = Native::new(FtPixelType::U16, FtStatus::Ok);
+    let table = native_host(&seen, core::mem::size_of::<FtHost>());
+    let full = Exactly::holding(&table, core::mem::size_of::<FtHost>());
+    // SAFETY: as above.
+    let mut h = unsafe { crate::host::CHost::new(full.as_ptr()) }.expect("a current host");
+    assert!(h.asks_for_f64());
+    let mut out = [f64::from_bits(1); 4];
+    h.read_plane_f64_into(p, &mut out).unwrap();
+    assert_eq!(bits64(&out), bits64(&NATIVE_F64));
+    assert_eq!(
+        (seen.f64_at.get(), seen.f64_cap.get(), seen.f32_calls.get()),
+        (out.as_ptr() as usize, 4, 0)
+    );
+
+    let seen = Native {
+        f64_answer: FtStatus::Unsupported,
+        ..Native::new(FtPixelType::U16, FtStatus::Ok)
+    };
+    let table = native_host(&seen, core::mem::size_of::<FtHost>());
+    let full = Exactly::holding(&table, core::mem::size_of::<FtHost>());
+    // SAFETY: as above.
+    let mut h = unsafe { crate::host::CHost::new(full.as_ptr()) }.expect("a current host");
+    let mut out = Vec::new();
+    h.read_plane_f64(p, &mut out).unwrap();
+    assert!(is_native_f32_widened(&out), "{out:?}");
+    assert_eq!((seen.f64_calls.get(), seen.f32_calls.get()), (1, 1));
+
+    for (answer, refusal) in [
+        (FtStatus::OutOfRange, "OutOfRange"),
+        (FtStatus::Error, "Failed"),
+    ] {
+        let seen = Native {
+            f64_answer: answer,
+            ..Native::new(FtPixelType::U16, FtStatus::Ok)
+        };
+        let table = native_host(&seen, core::mem::size_of::<FtHost>());
+        let full = Exactly::holding(&table, core::mem::size_of::<FtHost>());
+        // SAFETY: as above.
+        let mut h = unsafe { crate::host::CHost::new(full.as_ptr()) }.expect("a current host");
+        let r = h.read_plane_f64_into(p, &mut [0.0; 4]);
+        let got = match r {
+            Err(PluginError::OutOfRange(_)) => "OutOfRange",
+            Err(PluginError::Failed(_)) => "Failed",
+            other => panic!("{answer:?}: {other:?}"),
+        };
+        assert_eq!(got, refusal);
+        assert_eq!(seen.f32_calls.get(), 0, "{answer:?}: read as f32 anyway");
+    }
+
+    // A slice that is not a plane is not sent.
+    let mut short = [0.0f64; 3];
+    assert!(h.read_plane_f64_into(p, &mut short).is_err());
+}
+
+/// The host is asked whether a plane can be read before a `Vec` read grows a
+/// buffer for it, so a plane the file cannot hold — a damaged header claiming
+/// a size no file has — is refused with nothing allocated. A host that
+/// cannot tell, by `Unsupported` or by having no such call, leaves the read
+/// to refuse it.
+#[test]
+fn a_plane_the_host_says_it_cannot_read_is_not_allocated_for() {
+    use crate::api::{HostContext, HostContextExt, Plane, PluginError};
+    let p = Plane::new(0, 0, 0);
+    for (answer, want) in [
+        (FtStatus::Ok, Ok(4)),
+        (FtStatus::Unsupported, Ok(4)),
+        (FtStatus::OutOfRange, Err("OutOfRange")),
+        (FtStatus::Error, Err("Failed")),
+    ] {
+        let seen = Native {
+            check_answer: answer,
+            ..Native::new(FtPixelType::F32, FtStatus::Ok)
+        };
+        let table = native_host(&seen, core::mem::size_of::<FtHost>());
+        let full = Exactly::holding(&table, core::mem::size_of::<FtHost>());
+        // SAFETY: as above.
+        let mut h = unsafe { crate::host::CHost::new(full.as_ptr()) }.expect("a current host");
+        let got = h.check_plane(p).map_err(|e| match e {
+            PluginError::OutOfRange(_) => "OutOfRange",
+            PluginError::Failed(_) => "Failed",
+            other => panic!("{answer:?}: {other:?}"),
+        });
+        assert_eq!(got, want, "{answer:?}");
+        assert_eq!(seen.check_calls.get(), 1, "{answer:?}");
+
+        let mut buf: Vec<f32> = Vec::new();
+        let read = h.read_plane_f32(p, &mut buf);
+        assert_eq!(read.is_ok(), want.is_ok(), "{answer:?}: {read:?}");
+        if want.is_err() {
+            assert_eq!(buf.capacity(), 0, "{answer:?}: allocated for anyway");
+            assert_eq!(seen.f32_calls.get(), 0, "{answer:?}: read anyway");
+        }
+    }
+
+    // A host that cannot tell whether the file holds a plane has still said,
+    // in `image()`, which planes the stack has.
+    let seen = Native {
+        check_answer: FtStatus::Unsupported,
+        ..Native::new(FtPixelType::F32, FtStatus::Ok)
+    };
+    let table = native_host(&seen, core::mem::size_of::<FtHost>());
+    let full = Exactly::holding(&table, core::mem::size_of::<FtHost>());
+    // SAFETY: as above.
+    let h = unsafe { crate::host::CHost::new(full.as_ptr()) }.expect("a current host");
+    assert!(matches!(
+        h.check_plane(Plane::new(0, 1, 0)),
+        Err(PluginError::OutOfRange(_))
+    ));
+}
+
+/// A minor-9 host — `read_plane_native` but neither `read_plane_f64` nor
+/// `check_plane` — is not read past its end: under Miri a copy of the whole
+/// table fails as a read past the allocation, and a missing stub at
+/// `assume_init`. Its `f64` reads are its `f32` reads widened, a wide native
+/// read it refuses is narrowed from those, and its planes are not checked
+/// before they are allocated for.
+#[test]
+fn a_minor_9_host_is_not_read_past_its_end_and_its_f64_reads_are_widened() {
+    use crate::api::{HostContext, HostContextExt, NativeBuf, Plane};
+    let declared = core::mem::offset_of!(FtHost, read_plane_f64);
+    assert!(
+        declared > core::mem::offset_of!(FtHost, read_plane_native)
+            && declared < core::mem::size_of::<FtHost>(),
+        "the fixture must be a real minor-9 host"
+    );
+    let seen = Native::new(FtPixelType::I32, FtStatus::Unsupported);
+    let short = Exactly::holding(&native_host(&seen, declared), declared);
+
+    // SAFETY: the block holds a well-formed prefix of an `FtHost`, sized by
+    // its own `struct_size`, whose `ctx` outlives every use below.
+    let mut h = unsafe { crate::host::CHost::new(short.as_ptr()) }.expect("a minor-9 host");
+    assert!(h.asks_natively());
+    assert!(
+        !h.asks_for_f64(),
+        "the probe would ask a host that has no such call"
+    );
+    let p = Plane::new(0, 0, 0);
+    let mut wide = Vec::new();
+    h.read_plane_f64(p, &mut wide).unwrap();
+    assert!(is_native_f32_widened(&wide), "{wide:?}");
+    assert_eq!(h.check_plane(p), Ok(4));
+    // What `image()` alone shows is outside the stack is still out of range.
+    assert!(matches!(
+        h.check_plane(Plane::new(0, 0, 1)),
+        Err(crate::api::PluginError::OutOfRange(_))
+    ));
+
+    let mut buf = NativeBuf::new();
+    let got = format!("{:?}", h.read_plane_native_buf(p, &mut buf).unwrap());
+    let widened = NATIVE_F32.map(f64::from);
+    let want = stored_as(crate::api::PixelType::I32, |out| {
+        out.narrow_from_f64(crate::api::PixelType::I32, &widened)
+    });
+    assert_eq!(got, want);
+    assert_eq!(
+        (seen.f64_calls.get(), seen.check_calls.get()),
+        (0, 0),
+        "a call past the end of the host's table was reached"
+    );
+    assert_eq!(seen.native_calls.get(), 1);
 }
 
 /// A buffer in another lane than the stack's type, or not one plane long, is

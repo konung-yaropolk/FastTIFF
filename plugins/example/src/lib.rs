@@ -70,6 +70,10 @@ pub struct Invert;
 /// every stack can be read as. It does not follow that the *result* should be
 /// float: `f32` has a 24-bit mantissa, so every `u8` and `u16` survives the
 /// trip exactly and can be put back.
+///
+/// The 32-bit integer and double types do not: `f32` rounds 16 777 217 to
+/// 16 777 216. A result computed in `f32` from them is given back as `F32`,
+/// what it holds, rather than as rounded values in a type that looks exact.
 #[derive(Clone, Copy)]
 enum Store {
     U8,
@@ -84,7 +88,7 @@ impl Store {
             PixelType::U8 => Store::U8,
             PixelType::U16 => Store::U16,
             PixelType::I16 => Store::I16,
-            PixelType::F32 => Store::F32,
+            PixelType::F32 | PixelType::U32 | PixelType::I32 | PixelType::F64 => Store::F32,
         }
     }
 
@@ -537,6 +541,36 @@ fn decode_plane(chunk: &[u8], ty: PixelType, le: bool) -> PlaneData {
                         u16::from_le_bytes(b)
                     } else {
                         u16::from_be_bytes(b)
+                    }
+                })
+                .collect(),
+        ),
+        // The dialog offers none of these, but this is how they travel: a
+        // signed 32-bit sample as its bits in the `u32` lane, declared `I32`.
+        PixelType::U32 | PixelType::I32 => PlaneData::U32(
+            chunk
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&b| {
+                    if le {
+                        u32::from_le_bytes(b)
+                    } else {
+                        u32::from_be_bytes(b)
+                    }
+                })
+                .collect(),
+        ),
+        PixelType::F64 => PlaneData::F64(
+            chunk
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .map(|&b| {
+                    if le {
+                        f64::from_le_bytes(b)
+                    } else {
+                        f64::from_be_bytes(b)
                     }
                 })
                 .collect(),

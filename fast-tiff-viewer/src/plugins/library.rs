@@ -95,6 +95,8 @@ pub struct LoadedPlugin {
     /// The file it came from, so an error can name it. `None` for one
     /// registered in this process — a built-in.
     source: Option<PathBuf>,
+    /// The ABI minor it was built against, as its registration said.
+    plugin_abi_minor: u32,
 }
 
 /// An importer behind the C boundary.
@@ -103,6 +105,7 @@ pub struct LoadedImporter {
     file_types: Vec<FileType>,
     vtable: abi::FtImporterVtable,
     source: Option<PathBuf>,
+    plugin_abi_minor: u32,
 }
 
 /// An exporter behind the C boundary.
@@ -111,12 +114,23 @@ pub struct LoadedExporter {
     file_types: Vec<FileType>,
     vtable: abi::FtExporterVtable,
     source: Option<PathBuf>,
+    plugin_abi_minor: u32,
 }
 
 impl LoadedPlugin {
     /// The file this plugin was loaded from; `None` for a built-in.
     pub fn source(&self) -> Option<&Path> {
         self.source.as_deref()
+    }
+
+    /// The plugin ABI minor this plugin was built against: what its
+    /// registration wrote into `FtRegistrar::plugin_abi_minor`, `0` from a
+    /// library that wrote nothing there. What says whether it knows a type
+    /// or a call newer than that — a plugin of minor 9 knows no 32-bit or
+    /// double samples — for the host to hold back what it would not
+    /// understand.
+    pub fn plugin_abi_minor(&self) -> u32 {
+        self.plugin_abi_minor
     }
 }
 
@@ -125,12 +139,24 @@ impl LoadedImporter {
     pub fn source(&self) -> Option<&Path> {
         self.source.as_deref()
     }
+
+    /// The plugin ABI minor this importer was built against; see
+    /// [`LoadedPlugin::plugin_abi_minor`].
+    pub fn plugin_abi_minor(&self) -> u32 {
+        self.plugin_abi_minor
+    }
 }
 
 impl LoadedExporter {
     /// The file this exporter was loaded from; `None` for a built-in.
     pub fn source(&self) -> Option<&Path> {
         self.source.as_deref()
+    }
+
+    /// The plugin ABI minor this exporter was built against; see
+    /// [`LoadedPlugin::plugin_abi_minor`].
+    pub fn plugin_abi_minor(&self) -> u32 {
+        self.plugin_abi_minor
     }
 }
 
@@ -339,6 +365,18 @@ unsafe fn register_with(
             abi::ABI_MINOR
         );
     }
+    // Everything one registration added was built together, against the one
+    // minor it wrote; recorded on each, which is where the host asks.
+    let minor = reg.plugin_abi_minor;
+    for p in &mut collector.plugins {
+        p.plugin_abi_minor = minor;
+    }
+    for i in &mut collector.importers {
+        i.plugin_abi_minor = minor;
+    }
+    for e in &mut collector.exporters {
+        e.plugin_abi_minor = minor;
+    }
 
     Ok(Loaded {
         plugins: collector.plugins,
@@ -404,6 +442,8 @@ unsafe extern "C" fn add_plugin_cb(
         info,
         vtable: *vt,
         source: c.source.clone(),
+        // The registration's, set once it has returned.
+        plugin_abi_minor: 0,
     });
     abi::FtStatus::Ok
 }
@@ -459,6 +499,7 @@ unsafe extern "C" fn add_importer_cb(
         file_types,
         vtable: *vt,
         source: c.source.clone(),
+        plugin_abi_minor: 0,
     });
     abi::FtStatus::Ok
 }
@@ -514,6 +555,7 @@ unsafe extern "C" fn add_exporter_cb(
         file_types,
         vtable: *vt,
         source: c.source.clone(),
+        plugin_abi_minor: 0,
     });
     abi::FtStatus::Ok
 }
@@ -727,6 +769,9 @@ unsafe extern "C" fn cb_image_info(
                 PixelType::U16 => abi::FtPixelType::U16,
                 PixelType::I16 => abi::FtPixelType::I16,
                 PixelType::F32 => abi::FtPixelType::F32,
+                PixelType::U32 => abi::FtPixelType::U32,
+                PixelType::I32 => abi::FtPixelType::I32,
+                PixelType::F64 => abi::FtPixelType::F64,
             },
             _pad: 0,
         };
@@ -858,6 +903,53 @@ unsafe extern "C" fn cb_read_plane_u16(
     })
 }
 
+/// A plane as `f64`, in the file's units, into the plugin's buffer
+/// (`FtHost::read_plane_f64`): `cb_read_plane_f32` without `f32`'s rounding.
+unsafe extern "C" fn cb_read_plane_f64(
+    ctx: *mut std::ffi::c_void,
+    c: u64,
+    z: u64,
+    t: u64,
+    out: *mut f64,
+    cap: u64,
+) -> abi::FtStatus {
+    host_guard(|| {
+        let Some(mut cell) = enter::<HostCell>(ctx) else {
+            return abi::FtStatus::BadArgument;
+        };
+        // SAFETY: as in `cb_read_plane_f32`.
+        read_plane_for(&mut cell, (c, z, t), out, cap, |h, p, s| {
+            h.read_plane_f64_into(p, s)
+        })
+    })
+}
+
+/// Whether a plane can be read, before the plugin allocates for it
+/// (`FtHost::check_plane`): the run's host's `check_plane`, which refuses a
+/// plane the file cannot hold.
+unsafe extern "C" fn cb_check_plane(
+    ctx: *mut std::ffi::c_void,
+    c: u64,
+    z: u64,
+    t: u64,
+) -> abi::FtStatus {
+    host_guard(|| {
+        let Some(cell) = enter::<HostCell>(ctx) else {
+            return abi::FtStatus::BadArgument;
+        };
+        // As in `read_plane_for`: an index `usize` cannot hold names no plane.
+        let index = |i: u64| usize::try_from(i).ok();
+        let (Some(c), Some(z), Some(t)) = (index(c), index(z), index(t)) else {
+            return abi::FtStatus::OutOfRange;
+        };
+        match cell.inner.check_plane(Plane::new(c, z, t)) {
+            Ok(_) => abi::FtStatus::Ok,
+            Err(PluginError::OutOfRange(_)) => abi::FtStatus::OutOfRange,
+            Err(_) => abi::FtStatus::Error,
+        }
+    })
+}
+
 /// A plane in the stack's own sample type, into the plugin's buffer
 /// (`FtHost::read_plane_native`).
 ///
@@ -902,6 +994,20 @@ unsafe extern "C" fn cb_read_plane_native(
                 out.cast::<f32>(),
                 cap_bytes / 4,
                 |h, p, s| h.read_plane_native(p, NativeMut::F32(s)),
+            ),
+            PixelType::U32 | PixelType::I32 => read_plane_for(
+                &mut cell,
+                at,
+                out.cast::<u32>(),
+                cap_bytes / 4,
+                |h, p, s| h.read_plane_native(p, NativeMut::U32(s)),
+            ),
+            PixelType::F64 => read_plane_for(
+                &mut cell,
+                at,
+                out.cast::<f64>(),
+                cap_bytes / 8,
+                |h, p, s| h.read_plane_native(p, NativeMut::F64(s)),
             ),
         }
     })
@@ -973,6 +1079,22 @@ unsafe fn plugin_plane<'b, T>(out: *mut T, cap: u64, need: usize) -> Option<&'b 
     // most `cap`, which the caller vouches are initialised, the plugin's, and
     // not aliased for the callback; and `need` of them fit in `isize` bytes.
     Some(unsafe { std::slice::from_raw_parts_mut(out, need) })
+}
+
+/// The `n` samples a plugin pushed at `data` as a slice of `T`, or `None`
+/// when `data` is not aligned for `T` — which no Rust slice may be, whether
+/// or not it is read — checked as [`plugin_plane`] checks a buffer.
+///
+/// # Safety
+/// `data` must be non-null and point at `n` initialised `T`s, `n` of which
+/// fit in `isize` bytes, that the plugin does not write until the callback
+/// returns — the contract `FtSink::push_plane` states — and the slice must
+/// not outlive the callback.
+unsafe fn pushed<'b, T>(data: *const std::ffi::c_void, n: usize) -> Option<&'b [T]> {
+    let data = data.cast::<T>();
+    // SAFETY: aligned, checked first; the rest is the caller's.
+    data.is_aligned()
+        .then(|| unsafe { std::slice::from_raw_parts(data, n) })
 }
 
 unsafe extern "C" fn cb_stack_info(
@@ -1250,6 +1372,8 @@ fn host_table(cell: &Gated<HostCell>) -> abi::FtHost {
         channel_lut: cb_channel_lut,
         animating: cb_animating,
         read_plane_native: cb_read_plane_native,
+        read_plane_f64: cb_read_plane_f64,
+        check_plane: cb_check_plane,
     }
 }
 
@@ -1388,6 +1512,10 @@ unsafe extern "C" fn sink_begin(
             // reads the same sixteen bits as `u16`. The writer then emits them
             // as `SampleType::I16`, which is the same bit pattern again.
             abi::FtPixelType::I16 => PixelType::I16,
+            // And the same for 32 bits, in the `U32` lane.
+            abi::FtPixelType::U32 => PixelType::U32,
+            abi::FtPixelType::I32 => PixelType::I32,
+            abi::FtPixelType::F64 => PixelType::F64,
             other => {
                 s.problem = Some(format!(
                     "the plugin declared a sample format this version of \
@@ -1431,12 +1559,21 @@ unsafe extern "C" fn sink_push_plane(
         }
         let n = len as usize;
         // Borrowed for this call only: the plugin's memory is not the host's
-        // to hold on to. U16 and I16 are both sixteen bits in the `U16` lane;
-        // which of them they mean is what the declared `pixel_type` says.
+        // to hold on to. U16 and I16 are both sixteen bits in the `U16` lane,
+        // U32 and I32 thirty-two in `U32`; which of them they mean is what the
+        // declared `pixel_type` says.
         let plane = match ty {
-            PixelType::U8 => PlaneRef::U8(std::slice::from_raw_parts(data as *const u8, n)),
-            PixelType::F32 => PlaneRef::F32(std::slice::from_raw_parts(data as *const f32, n)),
-            _ => PlaneRef::U16(std::slice::from_raw_parts(data as *const u16, n)),
+            PixelType::U8 => pushed(data, n).map(PlaneRef::U8),
+            PixelType::U16 | PixelType::I16 => pushed(data, n).map(PlaneRef::U16),
+            PixelType::F32 => pushed(data, n).map(PlaneRef::F32),
+            PixelType::U32 | PixelType::I32 => pushed(data, n).map(PlaneRef::U32),
+            PixelType::F64 => pushed(data, n).map(PlaneRef::F64),
+        };
+        let Some(plane) = plane else {
+            s.problem = Some(format!(
+                "the plugin pushed a plane at an address not aligned for {ty:?} samples"
+            ));
+            return abi::FtStatus::BadArgument;
         };
         match s.stream {
             // Straight on to the host, which writes it and is done with it
@@ -2557,6 +2694,19 @@ impl HostContext for ImportOnly<'_> {
             "no stack is open during an import",
         ))
     }
+    fn read_plane_f64_into(&mut self, _p: Plane, _o: &mut [f64]) -> Result<(), PluginError> {
+        Err(PluginError::unsupported(
+            "no stack is open during an import",
+        ))
+    }
+    // No plane is in a stack that is not there. The default would find
+    // (0, 0, 0) in the zero-sized `image()` above, every count of which
+    // counts as one, and answer that it can be read.
+    fn check_plane(&self, _p: Plane) -> Result<usize, PluginError> {
+        Err(PluginError::OutOfRange(
+            "no stack is open during an import".into(),
+        ))
+    }
     fn progress(&mut self, fraction: f32) -> bool {
         self.0.progress(fraction)
     }
@@ -2612,6 +2762,13 @@ impl HostContext for ReadOnly<'_> {
     fn stack_info(&self) -> &StackInfo {
         self.0.stack_info()
     }
+    // Minor 10 put this on the table a dialog is declared through, so it is
+    // forwarded with the rest: the default answers only from `image()`, which
+    // would tell a dialog that a plane the host knows the file cannot hold is
+    // there to read.
+    fn check_plane(&self, plane: Plane) -> Result<usize, PluginError> {
+        self.0.check_plane(plane)
+    }
     fn read_plane_u16_into(&mut self, _p: Plane, _o: &mut [u16]) -> Result<(), PluginError> {
         Err(PluginError::failed(
             "pixels cannot be read while declaring a dialog",
@@ -2622,9 +2779,14 @@ impl HostContext for ReadOnly<'_> {
             "pixels cannot be read while declaring a dialog",
         ))
     }
-    // As the two above, and not left to the default, which would make a
+    // As the two above, and not left to the defaults, which would make a
     // plane's worth of `f32` before the read beneath it refused.
     fn read_plane_native(&mut self, _p: Plane, _o: NativeMut<'_>) -> Result<(), PluginError> {
+        Err(PluginError::failed(
+            "pixels cannot be read while declaring a dialog",
+        ))
+    }
+    fn read_plane_f64_into(&mut self, _p: Plane, _o: &mut [f64]) -> Result<(), PluginError> {
         Err(PluginError::failed(
             "pixels cannot be read while declaring a dialog",
         ))

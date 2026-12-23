@@ -92,6 +92,8 @@ fn cut_of(host: &Mock, p: Plane, width: usize, rect: (usize, usize, usize, usize
         PlaneData::U8(v) => PlaneData::U8(cut(&v, width, rect, &mut Vec::new()).to_vec()),
         PlaneData::U16(v) => PlaneData::U16(cut(&v, width, rect, &mut Vec::new()).to_vec()),
         PlaneData::F32(v) => PlaneData::F32(cut(&v, width, rect, &mut Vec::new()).to_vec()),
+        PlaneData::U32(v) => PlaneData::U32(cut(&v, width, rect, &mut Vec::new()).to_vec()),
+        PlaneData::F64(v) => PlaneData::F64(cut(&v, width, rect, &mut Vec::new()).to_vec()),
     }
 }
 
@@ -107,6 +109,9 @@ fn a_crop_moves_each_plane_as_read_and_never_reads_f32() {
         PixelType::U16,
         PixelType::I16,
         PixelType::F32,
+        PixelType::U32,
+        PixelType::I32,
+        PixelType::F64,
     ] {
         for streams in [false, true] {
             let mut host = Mock::new(ty, (9, 7), [2, 3, 2]).with_rect(2, 1, 5, 4);

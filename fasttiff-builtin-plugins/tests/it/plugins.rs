@@ -837,7 +837,7 @@ fn a_slice_that_is_not_one_plane_is_refused_with_nothing_written() {
 /// what frame 0's header says. The fuzz regressions claim planes of billions
 /// of samples over a few bytes; growing a buffer to that before the decode
 /// refused it would zero gigabytes, or end the process when the allocation
-/// failed. The host vets the frame first ([`HostContext::plane_len`]), as its
+/// failed. The host vets the frame first ([`HostContext::check_plane`]), as its
 /// own reads always have.
 #[test]
 fn a_plane_the_file_cannot_hold_is_refused_before_a_buffer_is_grown() {
@@ -856,7 +856,7 @@ fn a_plane_the_file_cannot_hold_is_refused_before_a_buffer_is_grown() {
         }
         claimed += 1;
         let p = Plane::new(0, 0, 0);
-        assert!(h.plane_len(p).is_err(), "{}", path.display());
+        assert!(h.check_plane(p).is_err(), "{}", path.display());
         let mut f: Vec<f32> = Vec::new();
         assert!(h.read_plane_f32(p, &mut f).is_err(), "{}", path.display());
         let mut u: Vec<u16> = Vec::new();

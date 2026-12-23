@@ -30,9 +30,51 @@ fn the_sample_width_survives() {
         (PixelType::U16, Store::U16),
         (PixelType::I16, Store::I16),
         (PixelType::F32, Store::F32),
+        (PixelType::U32, Store::U32),
+        (PixelType::I32, Store::I32),
+        (PixelType::F64, Store::F64),
     ] {
         assert_eq!(Store::of(src), want);
         assert_eq!(want.pixel_type(), src);
+    }
+}
+
+/// The wide widths store through the same narrowing, in their own lanes: a
+/// 32-bit signed sample as its bits in `U32`, clamped at the ends of its
+/// range and `NaN` at the bottom, and a double as the `f32` it was given.
+/// What `f32` rounded before the store saw it stays rounded — 2^24 + 1 is
+/// already 2^24 as an `f32` — which is why a tool keeping 32-bit samples
+/// exact moves them rather than computing them.
+#[test]
+fn the_wide_widths_store_in_their_own_lanes() {
+    let v = vec![-3e9, -2.5, 2.5, 3e9, f32::NAN, 16_777_217.0];
+    match Store::I32.plane(v.clone()) {
+        PlaneData::U32(back) => {
+            let signed: Vec<i32> = back.iter().map(|&x| x as i32).collect();
+            assert_eq!(
+                signed,
+                vec![i32::MIN, -3, 3, i32::MAX, i32::MIN, 16_777_216]
+            );
+        }
+        other => panic!("{:?}", other.pixel_type()),
+    }
+    match Store::U32.plane(v.clone()) {
+        PlaneData::U32(back) => assert_eq!(back, vec![0, 0, 3, 3_000_000_000, 0, 16_777_216]),
+        other => panic!("{:?}", other.pixel_type()),
+    }
+    match Store::F64.plane(vec![0.1, -0.0]) {
+        PlaneData::F64(back) => assert_eq!(
+            back.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+            vec![f64::from(0.1f32).to_bits(), (-0.0f64).to_bits()]
+        ),
+        other => panic!("{:?}", other.pixel_type()),
+    }
+    // And the kept buffer lends the same samples.
+    let mut kept = Stored::default();
+    for store in [Store::U32, Store::I32, Store::F64] {
+        let lent = format!("{:?}", store.encode(&v, &mut kept));
+        let owned = format!("{:?}", store.plane(v.clone()).as_plane_ref());
+        assert_eq!(lent, owned, "{store:?}");
     }
 }
 
@@ -132,11 +174,15 @@ fn only_float_has_no_range_of_its_own() {
     assert_eq!(Store::U8.range(), Some((0.0, 255.0)));
     assert_eq!(Store::U16.range(), Some((0.0, 65535.0)));
     assert_eq!(Store::I16.range(), Some((-32768.0, 32767.0)));
-    assert_eq!(
-        Store::F32.range(),
-        None,
-        "a float stack's range has to be measured, not assumed"
-    );
+    assert_eq!(Store::U32.range(), Some((0.0, u32::MAX as f32)));
+    assert_eq!(Store::I32.range(), Some((i32::MIN as f32, i32::MAX as f32)));
+    for float in [Store::F32, Store::F64] {
+        assert_eq!(
+            float.range(),
+            None,
+            "a float stack's range has to be measured, not assumed"
+        );
+    }
 }
 
 // ----------------------------------------------------------- where it goes

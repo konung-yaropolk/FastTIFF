@@ -175,7 +175,10 @@ pub(crate) fn target(params: &Params) -> StreamTarget {
 ///   through [`encode`](Self::encode) or [`plane`](Self::plane): rounded and
 ///   clamped by the plugin contract's one narrowing,
 ///   [`NativeMut::narrow_from`], the one a host narrows with as well, so a
-///   value is stored the same whoever stores it.
+///   value is stored the same whoever stores it. Into the 32-bit integer and
+///   double widths that is [`NativeMut::narrow_from_f64`] of the value
+///   widened, the same rule, exact for every value it is given; what an `f32`
+///   could not hold is lost before the store sees it.
 #[cfg(feature = "_shared-store")]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Store {
@@ -183,6 +186,9 @@ pub(crate) enum Store {
     U16,
     I16,
     F32,
+    U32,
+    I32,
+    F64,
 }
 
 #[cfg(feature = "_shared-store")]
@@ -193,6 +199,9 @@ impl Store {
             PixelType::U16 => Store::U16,
             PixelType::I16 => Store::I16,
             PixelType::F32 => Store::F32,
+            PixelType::U32 => Store::U32,
+            PixelType::I32 => Store::I32,
+            PixelType::F64 => Store::F64,
         }
     }
 
@@ -202,11 +211,16 @@ impl Store {
             Store::U16 => PixelType::U16,
             Store::I16 => PixelType::I16,
             Store::F32 => PixelType::F32,
+            Store::U32 => PixelType::U32,
+            Store::I32 => PixelType::I32,
+            Store::F64 => PixelType::F64,
         }
     }
 
     /// The range a sample of this width can hold, for the tools that need one.
-    /// `None` for float, which has no range of its own to invert about.
+    /// `None` for float, which has no range of its own to invert about. The
+    /// 32-bit integer ranges are the nearest `f32`s to their ends, the
+    /// tools that ask computing in `f32`.
     ///
     /// `Filters > Invert` is the only one that needs it, and can be compiled
     /// out — hence the conditional allow rather than a plain one, so that the
@@ -217,7 +231,9 @@ impl Store {
             Store::U8 => Some((0.0, 255.0)),
             Store::U16 => Some((0.0, 65535.0)),
             Store::I16 => Some((-32768.0, 32767.0)),
-            Store::F32 => None,
+            Store::U32 => Some((0.0, u32::MAX as f32)),
+            Store::I32 => Some((i32::MIN as f32, i32::MAX as f32)),
+            Store::F32 | Store::F64 => None,
         }
     }
 
@@ -226,11 +242,11 @@ impl Store {
     /// width's range, `NaN` to the bottom of it rather than to zero — which
     /// for a signed stack is mid-grey, data rather than nothing.
     ///
-    /// The signed arm is the one to be careful with: the contract has no
-    /// `PlaneData::I16`, so signed samples travel as the same sixteen bits in
-    /// the `U16` lane and are declared `PixelType::I16`. Getting that wrong
-    /// makes every negative sample read as a very bright one — a picture that
-    /// still looks like a picture.
+    /// The signed arms are the ones to be careful with: the contract has no
+    /// `PlaneData::I16` or `I32`, so signed samples travel as the same bits in
+    /// the `U16` or `U32` lane and are declared `PixelType::I16` or `I32`.
+    /// Getting that wrong makes every negative sample read as a very bright
+    /// one — a picture that still looks like a picture.
     #[cfg_attr(not(feature = "plugin-deconvolve"), allow(dead_code))]
     pub(crate) fn plane(self, v: Vec<f32>) -> PlaneData {
         match self {
@@ -245,6 +261,16 @@ impl Store {
                 PlaneData::U16(out)
             }
             Store::F32 => PlaneData::F32(v),
+            Store::U32 | Store::I32 => {
+                let mut out = vec![0; v.len()];
+                self.narrow(NativeMut::U32(&mut out), &v);
+                PlaneData::U32(out)
+            }
+            Store::F64 => {
+                let mut out = vec![0.0; v.len()];
+                self.narrow(NativeMut::F64(&mut out), &v);
+                PlaneData::F64(out)
+            }
         }
     }
 
@@ -266,13 +292,25 @@ impl Store {
                 PlaneRef::U16(&into.u16)
             }
             Store::F32 => PlaneRef::F32(v),
+            Store::U32 | Store::I32 => {
+                into.u32.resize(v.len(), 0);
+                self.narrow(NativeMut::U32(&mut into.u32), v);
+                PlaneRef::U32(&into.u32)
+            }
+            Store::F64 => {
+                into.f64.resize(v.len(), 0.0);
+                self.narrow(NativeMut::F64(&mut into.f64), v);
+                PlaneRef::F64(&into.f64)
+            }
         }
     }
 
     /// `v` into `out` as this width's samples, through the contract's
-    /// narrowing. `out` is always the lane this width travels in and as long
-    /// as `v` — [`plane`](Self::plane) and [`encode`](Self::encode) make it
-    /// so — which is all the narrowing refuses, so it cannot refuse here.
+    /// narrowing: [`NativeMut::narrow_from`], which into the 32-bit and
+    /// double lanes is [`NativeMut::narrow_from_f64`] of each value widened.
+    /// `out` is always the lane this width travels in and as long as `v` —
+    /// [`plane`](Self::plane) and [`encode`](Self::encode) make it so —
+    /// which is all the narrowing refuses, so it cannot refuse here.
     fn narrow(self, mut out: NativeMut<'_>, v: &[f32]) {
         out.narrow_from(self.pixel_type(), v)
             .expect("a store narrows into its own lane, one sample for each value");
@@ -323,6 +361,8 @@ impl Store {
 pub(crate) struct Stored {
     u8: Vec<u8>,
     u16: Vec<u16>,
+    u32: Vec<u32>,
+    f64: Vec<f64>,
 }
 
 // The tests are of the window and storage pieces, so they build with them.

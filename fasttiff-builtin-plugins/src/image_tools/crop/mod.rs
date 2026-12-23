@@ -163,11 +163,13 @@ struct Cuts {
     u8: Vec<u8>,
     u16: Vec<u16>,
     f32: Vec<f32>,
+    u32: Vec<u32>,
+    f64: Vec<f64>,
 }
 
 impl Cuts {
-    /// The rectangle of `plane`, in `plane`'s own lane: a signed 16-bit
-    /// sample is cut as the bits it travels as.
+    /// The rectangle of `plane`, in `plane`'s own lane: a signed sample is
+    /// cut as the bits it travels as.
     fn cut<'a>(
         &'a mut self,
         plane: PlaneRef<'_>,
@@ -178,6 +180,8 @@ impl Cuts {
             PlaneRef::U8(s) => PlaneRef::U8(cut(s, width, rect, &mut self.u8)),
             PlaneRef::U16(s) => PlaneRef::U16(cut(s, width, rect, &mut self.u16)),
             PlaneRef::F32(s) => PlaneRef::F32(cut(s, width, rect, &mut self.f32)),
+            PlaneRef::U32(s) => PlaneRef::U32(cut(s, width, rect, &mut self.u32)),
+            PlaneRef::F64(s) => PlaneRef::F64(cut(s, width, rect, &mut self.f64)),
         }
     }
 }

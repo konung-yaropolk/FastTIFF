@@ -15,7 +15,7 @@ use crate::dimensions::plane_index;
 use crate::display::Dims;
 use crate::document::{Document, SampleUnits, Window};
 use crate::snapshot::{span_floor, windowed};
-use fast_tiff_lib::units::{Display, File, Stored};
+use fast_tiff_lib::units::{Display, File, FileF64, Stored};
 use fast_tiff_lib::{ByteOrder, DecodeScratch, Frame, SampleFormat, TiffStack};
 use scivis_render::ChannelKind;
 use std::sync::Arc;
@@ -67,6 +67,11 @@ pub struct StackHost {
     /// its sign or format.) Kept for the run; empty unless such a plane is
     /// read.
     values: Vec<f32>,
+    /// `values` in `f64`, for a native read into a lane `f32` would round —
+    /// 32-bit integers and doubles — of a frame not of the reported type.
+    /// Kept for the run; empty unless such a plane is read, which no stack
+    /// can ask for while [`describe_image`] reports none of those types.
+    values64: Vec<f64>,
     /// The regions the user has drawn, if any. See
     /// [`HostContext::selection`](fasttiff_plugin_api::HostContext::selection).
     selection: Vec<fasttiff_plugin_api::Roi>,
@@ -109,6 +114,7 @@ impl StackHost {
             units: stack.display.settings().iter().map(|s| s.units).collect(),
             scratch: DecodeScratch::new(),
             values: Vec::new(),
+            values64: Vec::new(),
             selection: Vec::new(),
             pending: Default::default(),
             animating: false,
@@ -425,6 +431,22 @@ impl HostContext for StackHost {
             .map_err(|e| decoding_failed(plane, &e))
     }
 
+    // The values `read_plane_f32_into` gives without its rounding, straight
+    // into `out` too: fast-tiff-lib's `FileF64` units, exact for every
+    // integer of 32 bits or fewer and every double, where `f32` holds
+    // integers exactly only to 2^24. A 64-bit integer past 2^53 is the
+    // nearest double.
+    fn read_plane_f64_into(&mut self, plane: Plane, out: &mut [f64]) -> Result<(), PluginError> {
+        let (ifd, sample) = self.locate(plane)?;
+        fits_plane(&self.image, plane, out.len())?;
+        let failed = |e: fast_tiff_lib::Error| decoding_failed(plane, &anyhow::Error::from(e));
+        let frame = self.tiff.frame(ifd).map_err(failed)?;
+        frame
+            .read_into(FileF64, sample, &mut [out], &mut self.scratch)
+            .map(drop)
+            .map_err(failed)
+    }
+
     // Straight into `out` as well, and in one pass where the frame stores
     // its samples in the type `image()` reports, which is every frame of a
     // stack whose frames are frame 0's kind: read as stored, in this
@@ -435,7 +457,10 @@ impl HostContext for StackHost {
     // format than frame 0's is read in the file's units and narrowed, which
     // is what a plugin reading `f32` and narrowing got; a depth the `f32`
     // read refuses (8-bit floats) is refused here too rather than handed
-    // over as raw bits.
+    // over as raw bits. The wide lanes are read the same way — as stored
+    // when the frame is the reported type, otherwise in the file's units as
+    // `f64`, which they need, and narrowed — though no stack reports their
+    // types yet.
     fn read_plane_native(&mut self, plane: Plane, out: NativeMut<'_>) -> Result<(), PluginError> {
         let (ifd, sample) = self.locate(plane)?;
         out.fits(&self.image, plane)?;
@@ -459,6 +484,20 @@ impl HostContext for StackHost {
             (NativeMut::F32(o), PixelType::F32, _) => {
                 frame.read_into(File, sample, &mut [o], scratch)
             }
+            (NativeMut::U32(o), PixelType::U32, (32, UnsignedInt))
+            | (NativeMut::U32(o), PixelType::I32, (32, SignedInt)) => {
+                frame.read_into(stored, sample, &mut [bytemuck::cast_slice_mut(o)], scratch)
+            }
+            (NativeMut::F64(o), PixelType::F64, _) => {
+                frame.read_into(FileF64, sample, &mut [o], scratch)
+            }
+            (mut out, ty, _) if out.is_wide() => {
+                let values = plane_of_values(&mut self.values64, out.len())?;
+                frame
+                    .read_into(FileF64, sample, &mut [&mut *values], scratch)
+                    .map_err(failed)?;
+                return out.narrow_from_f64(ty, values);
+            }
             (mut out, ty, _) => {
                 let values = plane_of_values(&mut self.values, out.len())?;
                 frame
@@ -475,7 +514,7 @@ impl HostContext for StackHost {
     /// refused here rather than sized from. Asked in the file's units, then in
     /// the display's, so a depth only one of the reads takes is that read's to
     /// refuse; the length is the same in both.
-    fn plane_len(&self, plane: Plane) -> Result<usize, PluginError> {
+    fn check_plane(&self, plane: Plane) -> Result<usize, PluginError> {
         let (ifd, _) = self.locate(plane)?;
         let vetted = self.tiff.frame(ifd).and_then(|frame| {
             frame
@@ -618,7 +657,7 @@ fn read_i8_widened(
 
 /// `buf` as `n` samples to read a plane's values into, grown fallibly: the
 /// host keeps it from one plane to the next.
-fn plane_of_values(buf: &mut Vec<f32>, n: usize) -> Result<&mut [f32], PluginError> {
+fn plane_of_values<T: Copy + Default>(buf: &mut Vec<T>, n: usize) -> Result<&mut [T], PluginError> {
     if buf.len() != n {
         buf.clear();
         buf.try_reserve_exact(n).map_err(|_| {
@@ -626,7 +665,7 @@ fn plane_of_values(buf: &mut Vec<f32>, n: usize) -> Result<&mut [f32], PluginErr
                 "a plane of {n} samples is more than this process can allocate"
             ))
         })?;
-        buf.resize(n, 0.0);
+        buf.resize(n, T::default());
     }
     Ok(buf)
 }
@@ -666,8 +705,10 @@ fn decoding_failed(plane: Plane, e: &anyhow::Error) -> PluginError {
 /// The stack's shape in file terms — see [`ImageInfo`] on why this is not the
 /// display's channel count.
 ///
-/// The pixel type is frame 0's samples in the contract's four types, chosen
-/// so that every value fits and a tool keeping the type keeps the values:
+/// The pixel type is frame 0's samples in four of the contract's types,
+/// chosen so that every value fits and a tool keeping the type keeps the
+/// values (the contract's `U32`, `I32` and `F64` are not reported yet: a
+/// plugin built before them would not know them):
 ///
 /// - 4-bit palette indices are `U8`, the indices 0 to 15 one to a byte, which
 ///   is how every read gives them. They were `U16`, by the catch-all arm, so
