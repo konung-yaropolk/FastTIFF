@@ -34,8 +34,8 @@ use fast_tiff_viewer::Document;
 use fasttiff_builtin_plugins as builtin;
 use fasttiff_plugin_api::{
     HostContext, HostContextExt, ImageInfo, ImageSpec, Lut, NativeMut, Outcome, ParamValue, Params,
-    Plane, PlaneRef, Plugin, PluginError, Roi, Shape, StackInfo, StreamTarget, ViewParams,
-    VolumeMode, VolumeView,
+    Plane, PlaneRef, Plugin, PluginError, Roi, StackInfo, StreamTarget, ViewParams, VolumeMode,
+    VolumeView,
 };
 use std::path::{Path, PathBuf};
 
@@ -360,21 +360,18 @@ fn cases(doc: &Document) -> Vec<(&'static str, &'static str, Params, Option<Roi>
         params.clamp_to(&decls)
     };
     let (w, h) = (info.width, info.height);
-    let rect = Roi {
-        shape: Shape::Rect,
-        x: w / 4,
-        y: h / 4,
-        w: (w / 2).max(1),
-        h: (h / 2).max(1),
-    };
+    // The middle half. A damaged file can claim a plane wider than a region's
+    // coordinates reach, so it is drawn as a drag would be, cut to them.
+    let (x0, y0) = ((w / 4) as i64, (h / 4) as i64);
+    let rect = Roi::from_corners(
+        (x0, y0),
+        (x0 + (w / 2).max(1) as i64, y0 + (h / 2).max(1) as i64),
+        w,
+        h,
+    );
     let int = ParamValue::Int;
     vec![
-        (
-            "crop",
-            "dev.fasttiff.crop",
-            Params::new(),
-            (w > 0 && h > 0).then_some(rect),
-        ),
+        ("crop", "dev.fasttiff.crop", Params::new(), rect),
         (
             "keep every other from the second",
             "dev.fasttiff.stacktools.keeper",
@@ -444,7 +441,7 @@ fn check_file(reg: &mut Registry, name: &str, bytes: &[u8], found: &mut Found) -
     h.bytes(&[readable as u8]);
     for (label, id, params, rect) in cases(&doc) {
         let mut run = |native| {
-            let mut host = Probe::new(&doc, native, rect);
+            let mut host = Probe::new(&doc, native, rect.clone());
             let index = reg
                 .find(id)
                 .unwrap_or_else(|| panic!("{id} is not installed"));
@@ -738,13 +735,7 @@ fn crop_and_keep_slices_of_a_signed_stack_keep_its_negatives_bit_for_bit() {
         assert_eq!(source.len(), 2, "{name}: two planes");
         let info = StackHost::new(&doc, describe_view(&doc, 0, false, VIEW)).image();
         let (w, h) = (info.width as usize, info.height as usize);
-        let rect = Roi {
-            shape: Shape::Rect,
-            x: 1,
-            y: 1,
-            w: info.width - 2,
-            h: info.height - 1,
-        };
+        let rect = Roi::rect(1, 1, info.width - 2, info.height - 1).expect("a rectangle");
         let mut run = |id: &str, params: &Params, rect: Option<Roi>| {
             let mut host = Probe::new(&doc, true, rect);
             let index = reg.find(id).unwrap();

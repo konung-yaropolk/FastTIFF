@@ -16,7 +16,7 @@ use fast_tiff_viewer::plugins::Registry;
 use fasttiff_builtin_plugins as builtin;
 use fasttiff_plugin_api::{
     HostContext, ImageInfo, ImageSpec, Lut, NativeMut, ParamValue, Params, PixelType, Plane,
-    PlaneRef, Plugin, PluginError, Roi, Shape, StackInfo, ViewParams, VolumeMode, VolumeView,
+    PlaneRef, Plugin, PluginError, Roi, StackInfo, ViewParams, VolumeMode, VolumeView,
 };
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -110,13 +110,10 @@ impl Sink {
                 name: "movie.tif".into(),
                 ..StackInfo::default()
             },
-            selection: vec![Roi {
-                shape: Shape::Rect,
-                x: SIDE / 4,
-                y: SIDE / 4,
-                w: SIDE / 2,
-                h: SIDE / 2,
-            }],
+            selection: vec![
+                Roi::rect((SIDE / 4) as i32, (SIDE / 4) as i32, SIDE / 2, SIDE / 2)
+                    .expect("a rectangle"),
+            ],
             sum: 0,
         }
     }

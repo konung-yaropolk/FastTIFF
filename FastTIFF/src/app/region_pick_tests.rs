@@ -5,6 +5,12 @@
 use super::*;
 use egui::Pos2;
 
+/// Where a region is and how big, as `(x, y, w, h)` in pixels.
+fn xywh(r: &Roi) -> (i32, i32, u32, u32) {
+    let b = r.bounds();
+    (b.x0, b.y0, b.width(), b.height())
+}
+
 fn pick() -> RegionPick {
     RegionPick {
         plugin: 0,
@@ -61,7 +67,10 @@ fn stop(px: Option<(i64, i64)>) -> CanvasGesture {
 /// checking the status line says so.
 fn track(p: &mut RegionPick, g: CanvasGesture) -> Option<Roi> {
     let said = CanvasTool::track(p, &g, &XF, 0)?;
-    let roi = p.roi.expect("a status only once a rectangle is drawn");
+    let roi = p
+        .roi
+        .clone()
+        .expect("a status only once a rectangle is drawn");
     assert_eq!(said, ToolEvent::Status(p.drawn_message(&roi)));
     Some(roi)
 }
@@ -74,8 +83,8 @@ fn a_drag_draws_the_rectangle_it_covers() {
     assert!(p.drag.is_some(), "the drag in flight is drawn");
     let roi = track(&mut p, stop(Some((6, 5)))).expect("a rectangle");
     // Both corner pixels inside.
-    assert_eq!((roi.x, roi.y, roi.w, roi.h), (2, 3, 5, 3));
-    assert_eq!(roi.shape, Shape::Rect);
+    assert_eq!(xywh(&roi), (2, 3, 5, 3));
+    assert_eq!(roi.shape(), Shape::Rect);
     assert_eq!(p.roi, Some(roi));
     assert!(p.drag.is_none());
 }
@@ -89,7 +98,7 @@ fn a_new_drag_replaces_the_rectangle() {
     track(&mut p, start((10, 1), None));
     track(&mut p, moving((8, 4)));
     let roi = track(&mut p, stop(None)).unwrap();
-    assert_eq!((roi.x, roi.y, roi.w, roi.h), (8, 1, 3, 4));
+    assert_eq!(xywh(&roi), (8, 1, 3, 4));
     assert_eq!(p.roi, Some(roi));
 }
 
@@ -99,7 +108,7 @@ fn a_drag_is_clamped_to_the_image() {
     let mut p = pick();
     track(&mut p, start((-5, -5), None));
     let roi = track(&mut p, stop(Some((30, 4)))).unwrap();
-    assert_eq!((roi.x, roi.y, roi.w, roi.h), (0, 0, 20, 5));
+    assert_eq!(xywh(&roi), (0, 0, 20, 5));
 
     track(&mut p, start((40, 40), None));
     assert_eq!(track(&mut p, stop(Some((50, 50)))), None);
@@ -123,7 +132,7 @@ fn the_rectangle_starts_where_the_button_went_down() {
     let mut p = pick();
     track(&mut p, start((9, 9), Some((2, 3))));
     let roi = track(&mut p, stop(Some((9, 9)))).unwrap();
-    assert_eq!((roi.x, roi.y, roi.w, roi.h), (2, 3, 8, 7));
+    assert_eq!(xywh(&roi), (2, 3, 8, 7));
 }
 
 /// A drag whose press ended autoscroll, or was the navigator's, draws no

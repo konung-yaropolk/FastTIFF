@@ -185,16 +185,31 @@ pub(super) fn drag_region(
 ) -> Option<Roi> {
     let lo = (from.0.min(to.0), from.1.min(to.1));
     let hi = (from.0.max(to.0) + 1, from.1.max(to.1) + 1);
-    Roi::from_corners(lo, hi, width, height).map(|r| r.with_shape(shape))
+    let r = Roi::from_corners(lo, hi, width, height)?;
+    Some(match shape {
+        Shape::Ellipse => r.inscribed_ellipse(),
+        // A drag spans a box. The shapes made of vertices are traced one
+        // vertex at a time, which a drag does not do.
+        _ => r,
+    })
 }
 
 /// Outline one region.
 ///
 /// An ellipse is a closed polyline because egui has no ellipse primitive and
 /// `circle_stroke` cannot be squashed. Forty segments is past where the corners
-/// show at any zoom this view reaches.
-pub(super) fn stroke_roi(painter: &egui::Painter, rect: Rect, shape: Shape, stroke: Stroke) {
-    match shape {
+/// show at any zoom this view reaches. A polyline is drawn along its middle
+/// and points as small crosses on their pixels' centres: the outline of what
+/// either covers is pixels, which the picture under it already shows.
+pub(super) fn stroke_roi(painter: &egui::Painter, roi: &Roi, xf: &ImageXform, stroke: Stroke) {
+    let rect = xf.roi_rect(roi);
+    let corners = || -> Vec<Pos2> {
+        roi.vertices()
+            .iter()
+            .map(|&(x, y)| xf.screen_at((x as f32, y as f32)))
+            .collect()
+    };
+    match roi.shape() {
         Shape::Rect => {
             painter.rect_stroke(rect, 0.0, stroke, egui::StrokeKind::Middle);
         }
@@ -210,6 +225,20 @@ pub(super) fn stroke_roi(painter: &egui::Painter, rect: Rect, shape: Shape, stro
                 .collect();
             painter.add(egui::Shape::closed_line(pts, stroke));
         }
+        Shape::Polygon => {
+            painter.add(egui::Shape::closed_line(corners(), stroke));
+        }
+        Shape::Polyline { .. } => {
+            painter.add(egui::Shape::line(corners(), stroke));
+        }
+        Shape::Points => {
+            const ARM: f32 = 4.0;
+            for &(x, y) in roi.vertices() {
+                let c = xf.screen_at((x as f32 + 0.5, y as f32 + 0.5));
+                painter.line_segment([c - Vec2::X * ARM, c + Vec2::X * ARM], stroke);
+                painter.line_segment([c - Vec2::Y * ARM, c + Vec2::Y * ARM], stroke);
+            }
+        }
     }
 }
 
@@ -218,7 +247,7 @@ pub(super) fn draw_rois(painter: &egui::Painter, win: &PlotWindow, xf: &ImageXfo
     for (i, roi) in win.rois.iter().enumerate() {
         let rect = xf.roi_rect(roi);
         let color = palette(i);
-        stroke_roi(painter, rect, roi.shape, Stroke::new(1.5_f32, color));
+        stroke_roi(painter, roi, xf, Stroke::new(1.5_f32, color));
         // The number, so a line in the legend can be found on the picture.
         painter.text(
             rect.left_top() + Vec2::new(3.0, 1.0),
@@ -233,8 +262,8 @@ pub(super) fn draw_rois(painter: &egui::Painter, win: &PlotWindow, xf: &ImageXfo
         if let Some(preview) = drag_region(from, to, win.shape, xf.size.0, xf.size.1) {
             stroke_roi(
                 painter,
-                xf.roi_rect(&preview),
-                preview.shape,
+                &preview,
+                xf,
                 Stroke::new(1.0_f32, palette(win.rois.len())),
             );
         }

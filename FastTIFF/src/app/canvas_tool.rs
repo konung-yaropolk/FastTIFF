@@ -238,11 +238,12 @@ impl ImageXform {
         self.origin + Vec2::new(x * self.zoom, y * self.zoom)
     }
 
-    /// Where a region's pixels are on screen.
+    /// Where a region's bounding box is on screen.
     pub(super) fn roi_rect(&self, roi: &Roi) -> Rect {
+        let b = roi.bounds();
         Rect::from_min_size(
-            self.origin + Vec2::new(roi.x as f32 * self.zoom, roi.y as f32 * self.zoom),
-            Vec2::new(roi.w as f32 * self.zoom, roi.h as f32 * self.zoom),
+            self.screen_at((b.x0 as f32, b.y0 as f32)),
+            Vec2::new(b.width() as f32 * self.zoom, b.height() as f32 * self.zoom),
         )
     }
 }

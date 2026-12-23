@@ -101,6 +101,20 @@
 //! run of its own. See [`animation`]. A tool whose input is a region asks for
 //! one with [`Outcome::SelectRegion`] and is run again once it is drawn.
 //!
+//! **A measurement is the same number wherever it is made.** Which pixels a
+//! selection covers, and what their statistics are, is decided here rather
+//! than by each plugin: a [`Roi`] is rasterized to [`RowSpans`] by ImageJ's
+//! rules, [`RegionStats`] sums the samples under them exactly and in a fixed
+//! order, and a [`Table`] writes the results as CSV that reads back to the
+//! same bits. So the host's outline, one plugin's mean and another's agree
+//! with each other, and with ImageJ's on the same region — apart from two
+//! differences kept on purpose: a polyline with a vertex repeated covers the
+//! pixels of the same line without the repeat (see [`selection`]), and
+//! *RawIntDen* is the sum of the raw samples on every image, where ImageJ
+//! reports the sum of calibrated values for a 16-bit image with a value
+//! calibration (see [`Measurement::RawIntDen`]). See [`selection`],
+//! [`measure`] and [`table`].
+//!
 //! # Licence
 //!
 //! MPL-2.0 — deliberately weaker copyleft than the GPL-3.0 application, because
@@ -112,12 +126,15 @@ pub mod export;
 pub mod host;
 pub mod image;
 pub mod import;
+pub mod measure;
 pub mod meta;
 pub mod params;
 pub mod plot;
 pub mod plugin;
 pub mod selection;
+pub mod spans;
 pub mod stream;
+pub mod table;
 
 pub use animation::{Animation, AnimationOutput, MovieResolution, Pose};
 pub use export::{ExportRequest, Exporter};
@@ -126,6 +143,7 @@ pub use image::{
     ChannelView, ImageInfo, Lut, PixelType, Plane, ViewParams, VolumeMode, VolumeView,
 };
 pub use import::{Confidence, FileType, ImportHost, ImportRequest, ImportResult, Importer};
+pub use measure::{Calibration, Measurement, RegionStats, Sample, Summary};
 pub use meta::{DisplayMode, Spacing, StackInfo};
 pub use params::{ParamDecl, ParamKind, ParamValue, Params};
 pub use plot::{Plot, Selection, SelectionKind, Series};
@@ -133,8 +151,10 @@ pub use plugin::{
     DocumentResult, ImageResult, ImageSpec, Outcome, PlaneData, PlaneRef, Plugin, PluginError,
     PluginInfo, StreamTarget,
 };
-pub use selection::{Roi, Shape};
+pub use selection::{Bounds, Roi, Shape, Vertex};
+pub use spans::{RowSpans, Span};
 pub use stream::ImageStream;
+pub use table::{Column, ColumnData, Table};
 
 /// The contract's version.
 ///
@@ -163,4 +183,10 @@ pub const API_VERSION_MAJOR: u32 = 1;
 /// plane in the file's units without `f32`'s rounding, and
 /// [`HostContext::check_plane`], which was `plane_len`, is asked across the
 /// C table too. Carried by the C ABI's minor 10.
-pub const API_VERSION_MINOR: u32 = 7;
+/// 8: selections with vertices and the analysis vocabulary. [`Shape`] gains
+/// `Polygon`, `Polyline` and `Points`, and [`Roi`] carries the vertices and
+/// is no longer `Copy`; [`RowSpans`] says which pixels a region covers
+/// (ImageJ's rule), [`RegionStats`] measures them and [`Table`] holds
+/// results. No C ABI change: a host hands a vertex shape across it as the
+/// tight box of the pixels it covers.
+pub const API_VERSION_MINOR: u32 = 8;

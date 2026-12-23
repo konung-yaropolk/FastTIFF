@@ -8,19 +8,25 @@
 
 use super::*;
 
+/// Where a region is and how big, as `(x, y, w, h)` in pixels.
+fn xywh(r: &Roi) -> (i32, i32, u32, u32) {
+    let b = r.bounds();
+    (b.x0, b.y0, b.width(), b.height())
+}
+
 /// The smallest possible selection is one pixel. A drag that starts and ends
 /// inside the same pixel must select it, not nothing.
 #[test]
 fn a_drag_within_one_pixel_selects_that_pixel() {
     let r = drag_region((3, 4), (3, 4), Shape::Rect, 64, 64).expect("a region");
-    assert_eq!((r.x, r.y, r.w, r.h), (3, 4, 1, 1));
+    assert_eq!(xywh(&r), (3, 4, 1, 1));
 }
 
 #[test]
 fn a_drag_covers_both_end_pixels() {
     // From pixel 2 to pixel 5 inclusive is four pixels, not three.
     let r = drag_region((2, 0), (5, 0), Shape::Rect, 64, 64).expect("a region");
-    assert_eq!((r.x, r.w), (2, 4));
+    assert_eq!((r.bounds().x0, r.bounds().width()), (2, 4));
 }
 
 #[test]
@@ -33,7 +39,7 @@ fn a_backwards_drag_is_the_same_region() {
 #[test]
 fn a_drag_keeps_the_shape_it_was_started_with() {
     let e = drag_region((0, 0), (7, 7), Shape::Ellipse, 64, 64).expect("a region");
-    assert_eq!(e.shape, Shape::Ellipse);
+    assert_eq!(e.shape(), Shape::Ellipse);
     // And the ellipse rule really applies to it.
     assert!(!e.contains(0, 0));
     assert!(e.contains(4, 4));
@@ -42,7 +48,7 @@ fn a_drag_keeps_the_shape_it_was_started_with() {
 #[test]
 fn a_drag_is_clamped_to_the_image() {
     let r = drag_region((-10, -10), (3, 3), Shape::Rect, 8, 8).expect("a region");
-    assert_eq!((r.x, r.y, r.w, r.h), (0, 0, 4, 4));
+    assert_eq!(xywh(&r), (0, 0, 4, 4));
     // Entirely off the image is not a region.
     assert!(drag_region((50, 50), (60, 60), Shape::Rect, 8, 8).is_none());
 }
@@ -171,14 +177,14 @@ fn a_drag_replaces_the_regions_and_shift_adds_one() {
     drag(&mut win, (1, 1), (2, 2), false);
     drag(&mut win, (5, 5), (9, 7), false);
     let replaced = Roi::from_corners((5, 5), (10, 8), 40, 20).unwrap();
-    assert_eq!(win.rois, vec![replaced]);
+    assert_eq!(win.rois, vec![replaced.clone()]);
     assert!(win.stale);
     win.stale = false;
     win.shape = Shape::Ellipse;
     drag(&mut win, (20, 10), (24, 14), true);
     let added = Roi::from_corners((20, 10), (25, 15), 40, 20)
         .unwrap()
-        .with_shape(Shape::Ellipse);
+        .inscribed_ellipse();
     assert_eq!(win.rois, vec![replaced, added]);
     assert!(win.stale);
 }

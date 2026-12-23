@@ -35,7 +35,7 @@ use fast_tiff_viewer::plugins::{self, library, Origin, Registry};
 use fasttiff_plugin_api::{
     Confidence, ExportRequest, Exporter, HostContextExt, ImageResult, ImportHost, ImportRequest,
     Importer, Outcome, ParamKind, ParamValue, Params, PixelType, Plane, PlaneData, Plugin, Roi,
-    SelectionKind, Shape, StackInfo, VolumeMode, VolumeView,
+    SelectionKind, StackInfo, VolumeMode, VolumeView,
 };
 use std::path::{Path, PathBuf};
 
@@ -1141,21 +1141,9 @@ fn the_regions_the_user_drew_reach_a_library_plugin() {
     let s = stack(1, frames);
     // The fixture is 5x4. Two regions that share no pixel, so a swap or a
     // dropped offset cannot land on the same numbers.
-    let a = Roi {
-        shape: Shape::Rect,
-        x: 0,
-        y: 0,
-        w: 2,
-        h: 2,
-    };
-    let b = Roi {
-        shape: Shape::Rect,
-        x: 3,
-        y: 2,
-        w: 2,
-        h: 2,
-    };
-    let plot = run_plot(&s, vec![a, b]);
+    let a = Roi::rect(0, 0, 2, 2).expect("a rectangle");
+    let b = Roi::rect(3, 2, 2, 2).expect("a rectangle");
+    let plot = run_plot(&s, vec![a.clone(), b.clone()]);
 
     assert_eq!(plot.series.len(), 2, "one trace per region");
     assert_eq!(plot.series[0].label, "Region 1");
@@ -1207,14 +1195,8 @@ fn an_ellipse_crosses_as_an_ellipse() {
         (idx.iter().map(|&i| curved(t, i)).sum::<f64>() / idx.len() as f64) as f32
     };
 
-    let rect = Roi {
-        shape: Shape::Rect,
-        x: 0,
-        y: 0,
-        w: 4,
-        h: 4,
-    };
-    let ellipse = rect.with_shape(Shape::Ellipse);
+    let rect = Roi::rect(0, 0, 4, 4).expect("a rectangle");
+    let ellipse = rect.inscribed_ellipse();
     let (ri, ei) = (rect.indices(w, h), ellipse.indices(w, h));
 
     // The premise, asserted rather than assumed: if the two shapes agreed here
@@ -1231,6 +1213,50 @@ fn an_ellipse_crosses_as_an_ellipse() {
         plot.series[0].values[0] != mean(0, &ri),
         "the shape was dropped and the bounding box measured instead"
     );
+}
+
+/// A region the version-1 record has no words for crosses as the tight box of
+/// the pixels it covers on the image, a rectangle: a polygon, a polyline (not
+/// the room its bounds leave around the stroke), and an ellipse reaching above
+/// and left of the image, where the record's unsigned corner cannot go. One
+/// with no pixel on the image still crosses, as a box that covers none, so it
+/// is a gap and every region keeps the number the host gives it.
+#[test]
+fn a_region_the_record_cannot_carry_crosses_as_its_bounding_box() {
+    let frames = 2;
+    let s = stack(1, frames);
+    // The fixture is 5x4.
+    let triangle = Roi::polygon(vec![(1, 0), (4, 3), (1, 3)]).expect("a polygon");
+    let gone = Roi::rect(-6, -5, 2, 2).expect("a rectangle");
+    let corner = Roi::ellipse(-2, -1, 4, 3).expect("an ellipse");
+    // Along corner row 2 from corner 1 to corner 4: pixels 1 to 4 of row 2.
+    let line = Roi::polyline(vec![(1, 2), (4, 2)], 1).expect("a polyline");
+    assert_eq!(line.spans(5, 4).bounds(), Some((1, 2, 4, 1)));
+    assert_eq!(
+        line.bounds().clip(5, 4),
+        Some((0, 0, 5, 4)),
+        "the loose box"
+    );
+    let plot = run_plot(&s, vec![triangle, gone, corner, line]);
+
+    let labels: Vec<&str> = plot.series.iter().map(|s| s.label.as_str()).collect();
+    assert_eq!(
+        labels,
+        ["Region 1", "Region 2", "Region 3", "Region 4"],
+        "one trace per region, numbered as the host numbers its outlines"
+    );
+    assert!(
+        plot.series[1].values.iter().all(|v| v.is_nan()),
+        "the region off the image is a gap: {:?}",
+        plot.series[1].values
+    );
+    let boxed = Roi::rect(1, 0, 3, 3).expect("a rectangle").indices(5, 4);
+    let clipped = Roi::rect(0, 0, 2, 2).expect("a rectangle").indices(5, 4);
+    let row = Roi::rect(1, 2, 4, 1).expect("a rectangle").indices(5, 4);
+    for (i, idx) in [(0, boxed), (2, clipped), (3, row)] {
+        let want: Vec<f32> = (0..frames).map(|t| expected_mean(t, &idx)).collect();
+        assert_eq!(plot.series[i].values, want, "{}", plot.series[i].label);
+    }
 }
 
 /// A stated frame interval makes the axis seconds, and the interval itself
@@ -1281,13 +1307,7 @@ fn a_calibrated_time_axis_crosses_as_seconds() {
 fn a_region_that_covers_no_pixels_becomes_a_gap() {
     let s = stack(1, 2);
     // Inside the coordinate space but past the 5x4 image.
-    let away = Roi {
-        shape: Shape::Rect,
-        x: 40,
-        y: 40,
-        w: 2,
-        h: 2,
-    };
+    let away = Roi::rect(40, 40, 2, 2).expect("a rectangle");
     let plot = run_plot(&s, vec![away]);
 
     assert_eq!(plot.series.len(), 1);

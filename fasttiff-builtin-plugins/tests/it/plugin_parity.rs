@@ -284,15 +284,9 @@ fn every_built_in_filter_answers_the_same_through_the_boundary() {
 /// slice and frame kept, cut to the rectangle.
 #[cfg(feature = "plugin-image-tools")]
 fn crop_same_both_ways(s: &Document) {
-    use fasttiff_plugin_api::{Roi, Shape};
-    let roi = Roi {
-        shape: Shape::Rect,
-        x: 3,
-        y: 5,
-        w: 10,
-        h: 7,
-    };
-    let picked = || host(s).with_selection(vec![roi]);
+    use fasttiff_plugin_api::Roi;
+    let roi = Roi::rect(3, 5, 10, 7).expect("a rectangle");
+    let picked = || host(s).with_selection(vec![roi.clone()]);
     let mut reg = Registry::empty();
     assert!(reg.add::<builtin::Crop>(Origin::BuiltIn));
     let entry = reg.get_mut(0).expect("installed");

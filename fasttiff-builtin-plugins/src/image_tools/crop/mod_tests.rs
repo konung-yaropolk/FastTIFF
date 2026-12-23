@@ -2,16 +2,9 @@
 //! plugin boundary, is in `tests/it/plugin_parity.rs`.
 
 use super::*;
-use fasttiff_plugin_api::Shape;
 
-fn rect(x: u32, y: u32, w: u32, h: u32) -> Roi {
-    Roi {
-        shape: Shape::Rect,
-        x,
-        y,
-        w,
-        h,
-    }
+fn rect(x: i32, y: i32, w: u32, h: u32) -> Roi {
+    Roi::rect(x, y, w, h).expect("a rectangle")
 }
 
 #[test]
@@ -23,18 +16,53 @@ fn a_rectangle_inside_the_image_is_kept_as_drawn() {
 
 /// A selection the host clamped to another image: refused, not cut short.
 #[test]
-fn a_rectangle_past_the_edge_or_empty_is_refused() {
+fn a_rectangle_past_the_edge_is_refused() {
     assert_eq!(bounds(&rect(8, 0, 3, 1), 10, 10), None);
     assert_eq!(bounds(&rect(0, 9, 1, 2), 10, 10), None);
-    assert_eq!(bounds(&rect(0, 0, 0, 1), 10, 10), None);
-    assert_eq!(bounds(&rect(u32::MAX, 0, 2, 1), 10, 10), None);
+    assert_eq!(bounds(&rect(-1, 0, 2, 1), 10, 10), None);
+    assert_eq!(bounds(&rect(0, -3, 2, 4), 10, 10), None);
+    assert_eq!(bounds(&rect(i32::MAX - 1, 0, 1, 1), 10, 10), None);
 }
 
-/// An ellipse keeps its bounding box: the image is rectangular.
+/// An ellipse keeps its box: the image is rectangular.
 #[test]
-fn an_ellipse_keeps_its_bounding_box() {
-    let e = rect(2, 1, 4, 3).with_shape(Shape::Ellipse);
+fn an_ellipse_keeps_its_box() {
+    let e = rect(2, 1, 4, 3).inscribed_ellipse();
     assert_eq!(bounds(&e, 10, 10), Some((2, 1, 4, 3)));
+    assert_eq!(bounds(&rect(8, 0, 4, 3).inscribed_ellipse(), 10, 10), None);
+}
+
+/// A polygon, a polyline or points keep the tight box of the pixels they
+/// cover, which is not their bounds: a polygon's vertex at (6, 2) holds no
+/// pixel centre to its left, and a polyline's bounds leave room for its
+/// stroke — reaching past the image for one along its edge, which is still a
+/// selection on this image.
+#[test]
+fn a_shape_with_vertices_keeps_the_box_of_its_pixels() {
+    let p = Roi::polygon(vec![(2, 1), (6, 2), (3, 4)]).expect("a polygon");
+    assert_eq!(p.bounds().width(), 4);
+    assert_eq!(bounds(&p, 10, 10), Some((2, 1, 3, 3)));
+
+    let line = Roi::polyline(vec![(10, 10), (20, 10)], 1).expect("a polyline");
+    let tight = line.spans(32, 32).bounds().expect("covers pixels");
+    assert_eq!(tight.3, 1, "one row");
+    assert_eq!(bounds(&line, 32, 32), Some(tight_usize(tight)));
+    assert!(line.bounds().height() > 1, "the loose box is taller");
+
+    let edge = Roi::polyline(vec![(0, 5), (10, 5)], 1).expect("a polyline");
+    assert!(edge.bounds().x0 < 0, "the loose box reaches past the image");
+    let tight = edge.spans(32, 32).bounds().expect("covers pixels");
+    assert_eq!(bounds(&edge, 32, 32), Some(tight_usize(tight)));
+
+    let pts = Roi::points(vec![(3, 3), (5, 7)]).expect("points");
+    assert_eq!(bounds(&pts, 10, 10), Some((3, 3, 3, 5)));
+    // Off the image, nothing to keep.
+    let away = Roi::polygon(vec![(20, 20), (30, 20), (25, 30)]).expect("a polygon");
+    assert_eq!(bounds(&away, 10, 10), None);
+}
+
+fn tight_usize((x, y, w, h): (u32, u32, u32, u32)) -> (usize, usize, usize, usize) {
+    (x as usize, y as usize, w as usize, h as usize)
 }
 
 #[test]

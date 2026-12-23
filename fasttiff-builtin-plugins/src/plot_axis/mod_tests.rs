@@ -4,7 +4,6 @@
 //! every expectation here is derived independently of the code under test.
 
 use super::*;
-use fasttiff_plugin_api::Shape;
 
 fn info(channels: usize, slices: usize, frames: usize) -> ImageInfo {
     ImageInfo {
@@ -101,13 +100,7 @@ fn a_large_bright_plane_does_not_lose_counts() {
 fn an_ellipse_averages_only_the_pixels_it_covers() {
     let (w, h) = (8u32, 8u32);
     let plane: Vec<f32> = (0..w * h).map(|i| (i % w) as f32).collect();
-    let e = Roi {
-        shape: Shape::Ellipse,
-        x: 0,
-        y: 0,
-        w,
-        h,
-    };
+    let e = Roi::ellipse(0, 0, w, h).expect("an ellipse");
     let got = mean_of(&plane, Some(&e.indices(w, h)));
 
     // Worked out independently by the stated rule: the column index, over the

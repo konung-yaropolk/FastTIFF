@@ -1,0 +1,522 @@
+# ImageJ 1.54p masks, written by Goldens.java; do not edit.
+# image W H, then per case: case NAME KIND LINE_WIDTH X,Y..., its spans
+# (span Y X0 X1, X1 exclusive) and end. Vertices are pixel corners.
+image 48 40
+case triangle_45 polygon 0 2,2 20,2 2,20
+span 2 2 20
+span 3 2 19
+span 4 2 18
+span 5 2 17
+span 6 2 16
+span 7 2 15
+span 8 2 14
+span 9 2 13
+span 10 2 12
+span 11 2 11
+span 12 2 10
+span 13 2 9
+span 14 2 8
+span 15 2 7
+span 16 2 6
+span 17 2 5
+span 18 2 4
+span 19 2 3
+end
+case concave polygon 0 5,5 30,8 18,14 33,30 4,26 12,15
+span 5 5 9
+span 6 6 18
+span 7 7 26
+span 8 7 29
+span 9 8 27
+span 10 9 25
+span 11 10 23
+span 12 10 21
+span 13 11 19
+span 14 12 18
+span 15 12 19
+span 16 11 20
+span 17 10 21
+span 18 9 22
+span 19 9 23
+span 20 8 24
+span 21 7 25
+span 22 7 26
+span 23 6 27
+span 24 5 28
+span 25 4 29
+span 26 8 30
+span 27 15 31
+span 28 22 32
+span 29 29 33
+end
+case pentagram polygon 0 24,2 31,24 12,10 36,10 17,24
+span 4 23 25
+span 5 23 25
+span 6 23 25
+span 7 22 26
+span 8 22 26
+span 9 22 26
+span 10 13 21
+span 10 27 35
+span 11 14 21
+span 11 27 34
+span 12 15 21
+span 12 27 33
+span 13 17 20
+span 13 28 31
+span 14 18 20
+span 14 28 30
+span 15 19 20
+span 15 28 29
+span 16 19 21
+span 16 27 29
+span 17 19 22
+span 17 26 29
+span 18 19 29
+span 19 18 23
+span 19 25 30
+span 20 18 22
+span 20 26 30
+span 21 18 20
+span 21 28 30
+span 22 17 19
+span 22 29 31
+span 23 17 18
+span 23 30 31
+end
+case shallow polygon 0 1,30 46,33 40,39 3,38
+span 30 1 9
+span 31 1 24
+span 32 2 39
+span 33 2 46
+span 34 2 45
+span 35 2 44
+span 36 3 43
+span 37 3 42
+span 38 22 41
+end
+case clipped polygon 0 -5,-3 10,-2 8,9 -4,12
+span 0 0 10
+span 1 0 9
+span 2 0 9
+span 3 0 9
+span 4 0 9
+span 5 0 9
+span 6 0 8
+span 7 0 8
+span 8 0 8
+span 9 0 6
+span 10 0 2
+end
+case rectilinear polygon 0 30,12 44,12 44,26 38,26 38,18 30,18
+span 12 30 44
+span 13 30 44
+span 14 30 44
+span 15 30 44
+span 16 30 44
+span 17 30 44
+span 18 38 44
+span 19 38 44
+span 20 38 44
+span 21 38 44
+span 22 38 44
+span 23 38 44
+span 24 38 44
+span 25 38 44
+end
+case sliver polygon 0 6,33 41,34 6,35
+span 33 6 24
+span 34 6 24
+end
+case past_far_edges polygon 0 40,30 60,31 50,50 38,45
+span 30 40 48
+span 31 40 48
+span 32 40 48
+span 33 40 48
+span 34 39 48
+span 35 39 48
+span 36 39 48
+span 37 39 48
+span 38 39 48
+span 39 39 48
+end
+case thin_diagonal polyline 1 3,3 20,10
+span 3 3 6
+span 4 5 8
+span 5 8 10
+span 6 10 13
+span 7 13 15
+span 8 15 18
+span 9 17 20
+end
+case thin_on_a_corner_row polyline 1 5,20 30,20
+span 20 5 31
+end
+case zigzag polyline 3 4,35 15,22 30,30 44,5
+span 4 43 44
+span 5 42 45
+span 6 41 45
+span 7 41 44
+span 8 40 44
+span 9 40 43
+span 10 39 43
+span 11 39 42
+span 12 38 42
+span 13 38 41
+span 14 37 40
+span 15 36 40
+span 16 36 39
+span 17 35 39
+span 18 35 38
+span 19 34 38
+span 20 34 37
+span 21 13 17
+span 21 33 36
+span 22 13 19
+span 22 32 36
+span 23 12 21
+span 23 32 35
+span 24 11 15
+span 24 16 23
+span 24 31 35
+span 25 10 14
+span 25 18 25
+span 25 31 34
+span 26 9 13
+span 26 20 27
+span 26 30 34
+span 27 8 12
+span 27 22 29
+span 27 30 33
+span 28 8 11
+span 28 24 33
+span 29 7 11
+span 29 26 32
+span 30 6 10
+span 30 28 31
+span 31 5 9
+span 32 4 8
+span 33 3 7
+span 34 3 6
+span 35 4 6
+end
+case vertical_even polyline 2 10,5 10,30
+span 5 9 11
+span 6 9 11
+span 7 9 11
+span 8 9 11
+span 9 9 11
+span 10 9 11
+span 11 9 11
+span 12 9 11
+span 13 9 11
+span 14 9 11
+span 15 9 11
+span 16 9 11
+span 17 9 11
+span 18 9 11
+span 19 9 11
+span 20 9 11
+span 21 9 11
+span 22 9 11
+span 23 9 11
+span 24 9 11
+span 25 9 11
+span 26 9 11
+span 27 9 11
+span 28 9 11
+span 29 9 11
+span 30 9 11
+end
+case right_angle polyline 5 20,15 35,15 35,30
+span 13 20 36
+span 14 20 37
+span 15 20 38
+span 16 20 38
+span 17 20 38
+span 18 33 38
+span 19 33 38
+span 20 33 38
+span 21 33 38
+span 22 33 38
+span 23 33 38
+span 24 33 38
+span 25 33 38
+span 26 33 38
+span 27 33 38
+span 28 33 38
+span 29 33 38
+span 30 33 38
+end
+case steep_turns polyline 4 8,8 14,30 22,9 27,28 33,12
+span 7 8 10
+span 8 6 10
+span 8 20 24
+span 9 6 10
+span 9 20 24
+span 10 7 11
+span 10 19 24
+span 11 7 11
+span 11 19 25
+span 11 31 33
+span 12 7 11
+span 12 19 25
+span 12 31 35
+span 13 7 12
+span 13 18 25
+span 13 30 35
+span 14 8 12
+span 14 18 26
+span 14 30 34
+span 15 8 12
+span 15 17 26
+span 15 30 34
+span 16 8 12
+span 16 17 21
+span 16 22 26
+span 16 29 33
+span 17 9 13
+span 17 17 21
+span 17 22 26
+span 17 29 33
+span 18 9 13
+span 18 16 21
+span 18 22 27
+span 18 28 33
+span 19 9 13
+span 19 16 20
+span 19 23 27
+span 19 28 32
+span 20 9 13
+span 20 15 20
+span 20 23 27
+span 20 28 32
+span 21 10 14
+span 21 15 19
+span 21 23 32
+span 22 10 14
+span 22 15 19
+span 22 23 31
+span 23 10 19
+span 23 24 31
+span 24 10 18
+span 24 24 30
+span 25 11 18
+span 25 24 30
+span 26 11 17
+span 26 25 30
+span 27 11 17
+span 27 25 29
+span 28 12 17
+span 28 25 29
+span 29 12 16
+span 30 12 16
+end
+case odd_width_diagonal polyline 7 6,6 40,31
+span 3 7 9
+span 4 6 10
+span 5 6 11
+span 6 5 13
+span 7 4 14
+span 8 4 15
+span 9 5 17
+span 10 6 18
+span 11 8 19
+span 12 9 21
+span 13 10 22
+span 14 12 23
+span 15 13 25
+span 16 14 26
+span 17 16 28
+span 18 17 29
+span 19 18 30
+span 20 20 32
+span 21 21 33
+span 22 23 34
+span 23 24 36
+span 24 25 37
+span 25 27 38
+span 26 28 40
+span 27 29 41
+span 28 31 42
+span 29 32 42
+span 30 33 41
+span 31 35 40
+span 32 36 40
+span 33 37 39
+end
+case off_the_edge polyline 4 0,0 12,6 2,16
+span 0 0 5
+span 1 0 7
+span 2 1 9
+span 3 3 11
+span 4 5 13
+span 5 7 13
+span 6 9 13
+span 7 8 13
+span 8 7 12
+span 9 6 11
+span 10 5 10
+span 11 4 9
+span 12 3 8
+span 13 2 7
+span 14 1 6
+span 15 1 5
+span 16 2 4
+end
+case points points 0 3,4 3,4 40,2 0,0 47,39 20,21
+span 0 0 1
+span 2 40 41
+span 4 3 4
+span 21 20 21
+span 39 47 48
+end
+case ellipse_odd ellipse 0 2,3 11,10
+span 3 4 9
+span 4 3 10
+span 5 2 11
+span 6 2 11
+span 7 2 11
+span 8 3 10
+span 9 4 9
+end
+case ellipse_thin ellipse 0 10,10 11,15
+span 10 10 11
+span 11 10 11
+span 12 10 11
+span 13 10 11
+span 14 10 11
+end
+case ellipse_wide ellipse 0 5,20 25,35
+span 20 11 19
+span 21 9 21
+span 22 8 22
+span 23 7 23
+span 24 6 24
+span 25 5 25
+span 26 5 25
+span 27 5 25
+span 28 5 25
+span 29 5 25
+span 30 6 24
+span 31 7 23
+span 32 8 22
+span 33 9 21
+span 34 11 19
+end
+case circle_even ellipse 0 30,2 42,14
+span 2 34 38
+span 3 32 40
+span 4 31 41
+span 5 31 41
+span 6 30 42
+span 7 30 42
+span 8 30 42
+span 9 30 42
+span 10 31 41
+span 11 31 41
+span 12 32 40
+span 13 34 38
+end
+case circle_odd ellipse 0 31,22 44,35
+span 22 35 40
+span 23 33 42
+span 24 32 43
+span 25 32 43
+span 26 31 44
+span 27 31 44
+span 28 31 44
+span 29 31 44
+span 30 31 44
+span 31 32 43
+span 32 32 43
+span 33 33 42
+span 34 35 40
+end
+case ellipse_whole ellipse 0 0,0 48,40
+span 0 19 29
+span 1 15 33
+span 2 12 36
+span 3 10 38
+span 4 9 39
+span 5 7 41
+span 6 6 42
+span 7 5 43
+span 8 4 44
+span 9 4 44
+span 10 3 45
+span 11 2 46
+span 12 2 46
+span 13 1 47
+span 14 1 47
+span 15 1 47
+span 16 0 48
+span 17 0 48
+span 18 0 48
+span 19 0 48
+span 20 0 48
+span 21 0 48
+span 22 0 48
+span 23 0 48
+span 24 1 47
+span 25 1 47
+span 26 1 47
+span 27 2 46
+span 28 2 46
+span 29 3 45
+span 30 4 44
+span 31 4 44
+span 32 5 43
+span 33 6 42
+span 34 7 41
+span 35 9 39
+span 36 10 38
+span 37 12 36
+span 38 15 33
+span 39 19 29
+end
+case repeat_at_end polyline 3 6,30 26,35 26,35
+span 29 6 10
+span 30 5 14
+span 31 6 18
+span 32 10 22
+span 33 14 26
+span 34 18 26
+span 35 22 26
+end
+case repeat_in_the_middle polyline 5 8,8 24,8 24,8 30,24
+span 6 8 24
+span 7 8 24
+span 7 25 26
+span 8 8 27
+span 9 8 27
+span 10 8 28
+span 11 23 28
+span 12 23 28
+span 13 23 29
+span 14 24 29
+span 15 24 29
+span 16 25 30
+span 17 25 30
+span 18 25 31
+span 19 26 31
+span 20 26 31
+span 21 26 32
+span 22 27 32
+span 23 27 32
+span 24 28 30
+end
+case repeat_at_the_start polyline 3 30,30 30,30 44,20
+span 19 42 44
+span 20 41 45
+span 21 39 44
+span 22 38 43
+span 23 37 42
+span 24 35 40
+span 25 34 39
+span 26 32 37
+span 27 31 36
+span 28 30 35
+span 29 30 33
+span 30 30 32
+end

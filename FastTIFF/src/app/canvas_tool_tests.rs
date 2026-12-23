@@ -22,7 +22,7 @@
 use super::*;
 use egui::PointerButton::{Middle, Primary};
 use fast_tiff_viewer::point_counter::PointCounter;
-use fasttiff_plugin_api::{Plot, SelectionKind, Shape};
+use fasttiff_plugin_api::{Plot, SelectionKind};
 
 // ------------------------------------------------------------ the arbitration
 
@@ -365,9 +365,10 @@ fn old_screen_at((x, y): (f32, f32), origin: Pos2, zoom: f32) -> Pos2 {
 
 /// `plot::roi_rect`, as it was.
 fn old_roi_rect(roi: &Roi, origin: Pos2, zoom: f32) -> Rect {
+    let (x, y, w, h) = xywh(roi);
     Rect::from_min_size(
-        origin + Vec2::new(roi.x as f32 * zoom, roi.y as f32 * zoom),
-        Vec2::new(roi.w as f32 * zoom, roi.h as f32 * zoom),
+        origin + Vec2::new(x as f32 * zoom, y as f32 * zoom),
+        Vec2::new(w as f32 * zoom, h as f32 * zoom),
     )
 }
 
@@ -406,7 +407,7 @@ fn the_transform_places_points_and_regions_as_the_old_functions_did() {
         Roi::from_corners((3, 4), (17, 9), 20, 20).unwrap(),
         Roi::from_corners((0, 0), (20, 20), 20, 20)
             .unwrap()
-            .with_shape(Shape::Ellipse),
+            .inscribed_ellipse(),
     ];
     for origin in ORIGINS {
         for zoom in ZOOMS {
@@ -663,10 +664,10 @@ fn feed(
         };
         assert_eq!(gesture.hover, response.hover_pos());
 
-        let drawn = out.pick.roi;
+        let drawn = out.pick.roi.clone();
         match CanvasTool::track(&mut out.pick, &gesture, &XF, 0) {
             Some(said) => {
-                let roi = out.pick.roi.expect("it said it drew one");
+                let roi = out.pick.roi.clone().expect("it said it drew one");
                 let status = ToolEvent::Status(out.pick.drawn_message(&roi));
                 assert_eq!(said, status, "frame {n}");
             }
@@ -708,7 +709,8 @@ const NONE: egui::Modifiers = egui::Modifiers::NONE;
 type Xywh = (u32, u32, u32, u32);
 
 fn xywh(roi: &Roi) -> Xywh {
-    (roi.x, roi.y, roi.w, roi.h)
+    let b = roi.bounds();
+    (b.x0 as u32, b.y0 as u32, b.width(), b.height())
 }
 
 /// The rectangle and the plot's regions, as `(x, y, w, h)`.

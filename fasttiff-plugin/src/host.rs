@@ -4,8 +4,8 @@
 use crate::abi::*;
 use crate::api::{
     ChannelView, DisplayMode, HostContext, ImageInfo, ImageSpec, NativeMut, Params, PixelType,
-    Plane, PlaneRef, PluginError, Roi, Selection, Shape, Spacing, StackInfo, ViewParams,
-    VolumeMode, VolumeView,
+    Plane, PlaneRef, PluginError, Roi, Selection, Spacing, StackInfo, ViewParams, VolumeMode,
+    VolumeView,
 };
 
 /// Stands in for `stack_info` on a host too old to have it.
@@ -426,24 +426,21 @@ impl CHost {
                 if (h.selection_roi)(h.ctx, i, &mut r) != FtStatus::Ok {
                     break;
                 }
-                // A region covering nothing has no mean, and the api promises
-                // it cannot be constructed; dropping it here keeps that true
-                // on this side of the boundary too.
-                if r.w == 0 || r.h == 0 {
+                // A record of no extent, or one past the `i32` coordinate
+                // range, is not a region the api can build, so it is dropped
+                // here. FastTIFF sends no record of no extent: a region with
+                // no pixel on the image comes as a 1x1 box past the image's
+                // corner, so the regions keep the host's numbering.
+                let (Ok(x), Ok(y)) = (i32::try_from(r.x), i32::try_from(r.y)) else {
                     continue;
-                }
-                selection.push(Roi {
-                    // A shape from a newer host: its bounding box is the only
-                    // thing this plugin can honestly use, and that is a rect.
-                    shape: match r.shape {
-                        1 => Shape::Ellipse,
-                        _ => Shape::Rect,
-                    },
-                    x: r.x,
-                    y: r.y,
-                    w: r.w,
-                    h: r.h,
-                });
+                };
+                // A shape from a newer host: its bounding box is the only
+                // thing this plugin can honestly use, and that is a rect.
+                let roi = match r.shape {
+                    1 => Roi::ellipse(x, y, r.w, r.h),
+                    _ => Roi::rect(x, y, r.w, r.h),
+                };
+                selection.extend(roi);
             }
         }
 

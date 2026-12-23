@@ -945,20 +945,8 @@ fn plot_third_axis_replaces_the_whole_frame_with_the_regions() {
     // Two single-pixel regions whose values are known exactly: pixel (0,0) is
     // index 0, and pixel (7,3) is index 31 of an 8-wide plane.
     let rois = vec![
-        fasttiff_plugin_api::Roi {
-            shape: fasttiff_plugin_api::Shape::Rect,
-            x: 0,
-            y: 0,
-            w: 1,
-            h: 1,
-        },
-        fasttiff_plugin_api::Roi {
-            shape: fasttiff_plugin_api::Shape::Rect,
-            x: 7,
-            y: 3,
-            w: 1,
-            h: 1,
-        },
+        fasttiff_plugin_api::Roi::rect(0, 0, 1, 1).expect("a rectangle"),
+        fasttiff_plugin_api::Roi::rect(7, 3, 1, 1).expect("a rectangle"),
     ];
     let mut h = StackHost::new(&s, describe_view(&s, 0, false, view())).with_selection(rois);
 

@@ -16,8 +16,9 @@
 //! # A rectangle, whatever was drawn
 //!
 //! The host's tool can draw ellipses for a plot, and an image is rectangular,
-//! so a crop keeps a selection's bounding box. Only the first selection
-//! counts: a crop has one answer.
+//! so a crop keeps a selection's bounding box: a rectangle's or an ellipse's
+//! own box, and for a polygon, a polyline or points the tight box of the
+//! pixels it covers. Only the first selection counts: a crop has one answer.
 //!
 //! # The samples as they are
 //!
@@ -29,7 +30,7 @@
 
 use fasttiff_plugin_api::{
     HostContext, HostContextExt, ImageSpec, ImageStream, NativeBuf, Outcome, ParamDecl, Params,
-    Plane, PlaneRef, Plugin, PluginError, PluginInfo, Roi, StreamTarget,
+    Plane, PlaneRef, Plugin, PluginError, PluginInfo, Roi, Shape, StreamTarget,
 };
 
 /// What the status line says while the rectangle is being drawn.
@@ -66,16 +67,28 @@ impl Plugin for Crop {
         if info.plane_len() == 0 {
             return Err(PluginError::unsupported("the stack has no pixels"));
         }
-        let Some(roi) = host.selection().first().copied() else {
+        let Some(roi) = host.selection().first().cloned() else {
             return Ok(Outcome::SelectRegion {
                 prompt: PROMPT.to_string(),
             });
         };
         let (x0, y0, w, h) = bounds(&roi, info.width, info.height).ok_or_else(|| {
-            PluginError::unsupported(format!(
-                "the rectangle ({} x {} at {}, {}) is not inside the {} x {} image",
-                roi.w, roi.h, roi.x, roi.y, info.width, info.height
-            ))
+            let b = roi.bounds();
+            PluginError::unsupported(match roi.shape() {
+                Shape::Rect | Shape::Ellipse => format!(
+                    "the rectangle ({} x {} at {}, {}) is not inside the {} x {} image",
+                    b.width(),
+                    b.height(),
+                    b.x0,
+                    b.y0,
+                    info.width,
+                    info.height
+                ),
+                _ => format!(
+                    "the selection covers no pixel of the {} x {} image",
+                    info.width, info.height
+                ),
+            })
         })?;
 
         let channels = info.channels.max(1);
@@ -121,20 +134,32 @@ impl Plugin for Crop {
     }
 }
 
-/// The rectangle to keep, as `(x, y, width, height)` in pixels: the bounding
-/// box of `roi`. `None` when it is empty or does not fit a `width` x `height`
-/// image. The host clamps what is drawn to the image, so that is a selection
-/// made for a different image.
+/// The rectangle to keep, as `(x, y, width, height)` in pixels.
+///
+/// For a rectangle or an ellipse, its box; `None` when that does not fit a
+/// `width` x `height` image. The host clamps what is dragged to the image, so
+/// that is a selection made for a different image.
+///
+/// For a polygon, a polyline or points, the tight box of the pixels it covers
+/// on the image; `None` when it covers none. Not [`Roi::bounds`]: around a
+/// polyline that leaves room for the stroke on every side, a few pixels it
+/// does not cover, and reaches past the image for a line drawn along its
+/// edge.
 pub(crate) fn bounds(roi: &Roi, width: u32, height: u32) -> Option<(usize, usize, usize, usize)> {
-    let fits = roi.w > 0
-        && roi.h > 0
-        && roi.x.checked_add(roi.w).is_some_and(|r| r <= width)
-        && roi.y.checked_add(roi.h).is_some_and(|b| b <= height);
+    if !matches!(roi.shape(), Shape::Rect | Shape::Ellipse) {
+        let (x, y, w, h) = roi.spans(width, height).bounds()?;
+        return Some((x as usize, y as usize, w as usize, h as usize));
+    }
+    let b = roi.bounds();
+    let fits = b.x0 >= 0
+        && b.y0 >= 0
+        && i64::from(b.x1) <= i64::from(width)
+        && i64::from(b.y1) <= i64::from(height);
     fits.then_some((
-        roi.x as usize,
-        roi.y as usize,
-        roi.w as usize,
-        roi.h as usize,
+        b.x0 as usize,
+        b.y0 as usize,
+        b.width() as usize,
+        b.height() as usize,
     ))
 }
 

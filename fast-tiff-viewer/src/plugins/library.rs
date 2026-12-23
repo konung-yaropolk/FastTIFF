@@ -1169,8 +1169,52 @@ unsafe extern "C" fn cb_stack_string(
     s.map(abi::FtStr::from_str).unwrap_or(abi::FtStr::EMPTY)
 }
 
+/// A region as the version-1 region record carries it, for a
+/// `width`x`height` image.
+///
+/// A rectangle or an ellipse whose box starts on the image, or past its right
+/// or bottom edge, goes as itself. Anything the record has no words for — a
+/// polygon, a polyline, points, or a box reaching above or left of the image,
+/// where the record's unsigned corner cannot go — goes as the tight box of
+/// the pixels it covers on the image, a rectangle: the only thing a reader
+/// that does not know the shape can honestly use, and for a polyline without
+/// the room its bounds leave around the stroke.
+///
+/// One that covers no pixel of the image goes as a 1x1 box just past its
+/// bottom-right corner, which covers none either. The record's extent cannot
+/// be zero, and leaving the region out would number every region after it
+/// one lower in the plugin than in the host's outlines.
+fn selection_record(roi: &fasttiff_plugin_api::Roi, width: u32, height: u32) -> abi::FtRoi {
+    use fasttiff_plugin_api::Shape;
+    let b = roi.bounds();
+    let (shape, x, y, w, h) = match roi.shape() {
+        Shape::Rect | Shape::Ellipse if b.x0 >= 0 && b.y0 >= 0 => (
+            u32::from(roi.shape() == Shape::Ellipse),
+            b.x0 as u32,
+            b.y0 as u32,
+            b.width(),
+            b.height(),
+        ),
+        _ => match roi.spans(width, height).bounds() {
+            Some((x, y, w, h)) => (0, x, y, w, h),
+            None => (0, width, height, 1, 1),
+        },
+    };
+    abi::FtRoi {
+        // Overwritten by `write_prefix` with the plugin's own, which is what
+        // describes the allocation being written into.
+        struct_size: 0,
+        shape,
+        x,
+        y,
+        w,
+        h,
+    }
+}
+
 unsafe extern "C" fn cb_selection_count(ctx: *mut std::ffi::c_void) -> u64 {
     match enter::<HostCell>(ctx) {
+        // Every region crosses, so the plugin's numbering is the host's.
         Some(c) => c.inner.selection().len() as u64,
         // Zero is the honest answer for a context that is not there, and it is
         // also the harmless one: the api reads no regions as "the whole frame".
@@ -1195,22 +1239,14 @@ unsafe extern "C" fn cb_selection_roi(
         if out.is_null() {
             return abi::FtStatus::BadArgument;
         }
-        let Some(r) = c.inner.selection().get(index as usize).copied() else {
+        let Some(roi) = usize::try_from(index)
+            .ok()
+            .and_then(|i| c.inner.selection().get(i))
+        else {
             return abi::FtStatus::OutOfRange;
         };
-        let filled = abi::FtRoi {
-            // Overwritten by `write_prefix` with the plugin's own, which is
-            // what describes the allocation being written into.
-            struct_size: 0,
-            shape: match r.shape {
-                fasttiff_plugin_api::Shape::Ellipse => 1,
-                fasttiff_plugin_api::Shape::Rect => 0,
-            },
-            x: r.x,
-            y: r.y,
-            w: r.w,
-            h: r.h,
-        };
+        let image = c.inner.image();
+        let filled = selection_record(roi, image.width, image.height);
         if abi::write_prefix(out, filled) {
             abi::FtStatus::Ok
         } else {

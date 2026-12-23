@@ -296,9 +296,49 @@ names, which an older host simply does not send.
 
 What changed in the code a plugin, or a host written for one, is made of,
 newest first. The minor above says what a host can do; this says what to
-change in yours. The first entry is `fasttiff-plugin-api` 1.7, the other
-two 1.6 (`API_VERSION_MINOR`).
+change in yours. The first entry is `fasttiff-plugin-api` 1.8, the second
+1.7, the last two 1.6 (`API_VERSION_MINOR`).
 
+* **Selections with vertices; row spans, region statistics and tables (no
+  ABI change).**
+  `Shape` gains `Polygon`, `Polyline { width }` and `Points`, so a `match` on
+  it needs arms for them, or a `_` arm that uses `Roi::bounding_rect`. `Roi`
+  carries the vertices, as pixel corners shared behind an `Arc`, and is no
+  longer `Copy`: clone it where it was copied. Its fields are private. Build
+  one with `Roi::rect`, `ellipse`, `polygon`, `polyline`, `points` or
+  `from_corners`, each `None` for what is not a shape (a box of no extent, a
+  polygon of fewer than three vertices), and read it with `shape()`,
+  `bounds()` and `vertices()`. A region can still cover no pixel, off the
+  image or as a polygon too thin to hold a pixel centre, so expect empty
+  spans. `bounds()` is in `i32` pixel corners, so a region may reach above or
+  left of the image, and around a polyline it leaves room for the stroke:
+  crop to or read `spans(w, h).bounds()`, the tight box.
+  `with_shape(Shape::Ellipse)` is now `inscribed_ellipse()`. Which pixels a
+  region covers is ImageJ's rule: a pixel is inside when its centre is,
+  polygons fill even-odd, a point covers its own pixel, and a polyline covers
+  its stroke, `width` pixels wide (ImageJ's polyline *Line to Area*; a vertex
+  repeating the one before it is dropped, where ImageJ loses a cap or a bevel
+  there). `Roi::spans(w, h)` answers it as a `RowSpans` of per-row runs, and
+  `indices` reads the same spans. `contains` is for one pixel: a loop asks
+  `spans` once. Lay a region on the whole image and offset its spans to read
+  part of it; never move the region, because a polyline moved by whole pixels
+  can cover slightly different pixels, as in ImageJ. `pixel_count()` and
+  `pixels()` are now `spans(w, h).pixel_count()` and `spans(w, h).spans()`.
+  `RegionStats` measures the samples under the spans in any sample type, with
+  exact sums for every integer type and an exact spread up to 32 bits: a
+  `u32` mean near 2^31 is right to the last bit, where reading through `f32`
+  is off by up to 128. `add_box` measures from a region read of any box
+  holding the spans. Its `Summary` is ImageJ's *Measure* (`Area`, `Mean`,
+  `StdDev`, `Min`, `Max`, `X`, `Y`, `IntDen`, `RawIntDen`), calibrated by
+  `Calibration::of(stack_info)`; `RawIntDen` is the raw sum on every image,
+  where ImageJ gives a calibrated 16-bit image's calibrated sum. A `Table` of
+  named, typed columns writes RFC 4180 CSV whose numbers read back to the
+  same bits. Nothing changed
+  across the C table: FastTIFF hands a plugin built against it a polygon, a
+  polyline or points as the tight box of the pixels it covers on the image, a
+  rectangle, until the ABI carries vertices. A region with no pixel on the
+  image still crosses, as a 1x1 box just past the image's bottom-right corner,
+  so the plugin's regions keep the host's numbering.
 * **32-bit integer and double samples (ABI minor 10).** `PixelType` gains
   `U32`, `I32` and `F64`, and `PlaneData`, `PlaneRef`, `NativeMut` and
   `NativeBuf` gain the `U32` and `F64` lanes they travel in, an `I32`'s
@@ -316,7 +356,6 @@ two 1.6 (`API_VERSION_MINOR`).
   plugin across it allocates for it. Its provided body now refuses a plane
   outside `image()` as `OutOfRange`, where it answered the plane's length
   for any plane. Pushing a plane misaligned for its type is refused.
-
 * **Planes in the stack's own type (ABI minor 9).** `HostContext` gains
   `read_plane_native`, which writes a plane in the stack's `pixel_type` into
   a `NativeMut` — the `U8`, `U16` or `F32` lane, an `I16` stack's samples as

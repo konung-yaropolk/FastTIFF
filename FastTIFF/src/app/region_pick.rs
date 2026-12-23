@@ -41,7 +41,11 @@ impl RegionPick {
         format!(
             "{}: {} x {} pixels from ({}, {}). Press Enter to apply, Esc to cancel, \
              or drag again",
-            self.name, roi.w, roi.h, roi.x, roi.y
+            self.name,
+            roi.bounds().width(),
+            roi.bounds().height(),
+            roi.bounds().x0,
+            roi.bounds().y0
         )
     }
 }
@@ -50,14 +54,14 @@ impl RegionPick {
 pub(super) fn draw(painter: &egui::Painter, pick: &RegionPick, xf: &ImageXform) {
     let stroke = egui::Stroke::new(1.5_f32, plot::palette(0));
     if let Some(roi) = &pick.roi {
-        plot::stroke_roi(painter, xf.roi_rect(roi), roi.shape, stroke);
+        plot::stroke_roi(painter, roi, xf, stroke);
     }
     if let Some((from, to)) = pick.drag {
         if let Some(preview) = plot::drag_region(from, to, Shape::Rect, xf.size.0, xf.size.1) {
             plot::stroke_roi(
                 painter,
-                xf.roi_rect(&preview),
-                preview.shape,
+                &preview,
+                xf,
                 egui::Stroke::new(1.0_f32, plot::palette(0)),
             );
         }
@@ -82,8 +86,9 @@ impl CanvasTool for RegionPick {
     fn track(&mut self, g: &CanvasGesture, xf: &ImageXform, _frame: usize) -> Option<ToolEvent> {
         let (from, to) = plot::track_drag(&mut self.drag, g, xf)?;
         let roi = plot::drag_region(from, to, Shape::Rect, xf.size.0, xf.size.1)?;
+        let message = self.drawn_message(&roi);
         self.roi = Some(roi);
-        Some(ToolEvent::Status(self.drawn_message(&roi)))
+        Some(ToolEvent::Status(message))
     }
 
     fn draw(&self, painter: &egui::Painter, xf: &ImageXform, _frame: usize) {
@@ -110,7 +115,7 @@ impl CanvasTool for RegionPick {
         if escape {
             Some(cancelled())
         } else if enter {
-            let Some(roi) = self.roi else {
+            let Some(roi) = self.roi.clone() else {
                 return Some(ToolEvent::Status(format!(
                     "{}: drag a rectangle on the image first, then press Enter (Esc cancels)",
                     self.name

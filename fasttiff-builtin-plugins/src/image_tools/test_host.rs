@@ -11,7 +11,7 @@
 
 use fasttiff_plugin_api::{
     HostContext, ImageInfo, ImageSpec, NativeMut, Outcome, Params, PixelType, Plane, PlaneData,
-    PlaneRef, PluginError, Roi, Shape, StackInfo, ViewParams, VolumeMode, VolumeView,
+    PlaneRef, PluginError, Roi, StackInfo, ViewParams, VolumeMode, VolumeView,
 };
 
 /// How many reads of each kind a [`Mock`] was asked for.
@@ -84,14 +84,8 @@ impl Mock {
     }
 
     /// The same, with a rectangle drawn on it.
-    pub fn with_rect(mut self, x: u32, y: u32, w: u32, h: u32) -> Self {
-        self.selection = vec![Roi {
-            shape: Shape::Rect,
-            x,
-            y,
-            w,
-            h,
-        }];
+    pub fn with_rect(mut self, x: i32, y: i32, w: u32, h: u32) -> Self {
+        self.selection = Roi::rect(x, y, w, h).into_iter().collect();
         self
     }
 

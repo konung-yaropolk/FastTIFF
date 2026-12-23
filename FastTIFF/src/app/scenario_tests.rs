@@ -392,9 +392,10 @@ fn a_rectangle_a_plugin_asks_for_takes_the_drag_until_escape() {
         .as_ref()
         .unwrap()
         .roi
+        .clone()
         .expect("drawn");
     assert_eq!(
-        (roi.w, roi.h),
+        (roi.bounds().width(), roi.bounds().height()),
         (61, 41),
         "from the pixel pressed to the one released, both in"
     );
