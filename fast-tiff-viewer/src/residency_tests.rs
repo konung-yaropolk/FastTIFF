@@ -210,6 +210,44 @@ fn a_dimension_override_drops_everything_uploaded() {
     );
 }
 
+/// A volume build under way on the sync's own thread (a browser's) is of the
+/// layout it was planned under: reassigning the axes drops it, half-written
+/// volume and all, and forgets which timepoint's build failed, as it drops
+/// the build in flight on a worker. A channel toggle, which the volume does
+/// not depend on (it holds every channel), keeps both.
+#[test]
+fn an_override_drops_the_build_under_way_and_a_toggle_keeps_it() {
+    use crate::volume::{Step, StepBudget, VolumeBuild};
+    use crate::worker::CancelToken;
+    let mut stack = movie();
+    let mut r = filled(&stack);
+    let caps = scivis_render::VolumeCaps {
+        max_3d_size: 2048,
+        unorm16: true,
+        float32: true,
+        half_floats: false,
+    };
+    let plan = crate::sync::plan_volume(&stack, caps, 0, (1, 1, 1));
+    let mut build = VolumeBuild::new(&stack.tiff, &plan).expect("a volume");
+    let step = build.step(&stack.tiff, &CancelToken::never(), StepBudget::Units(1));
+    assert!(matches!(step, Ok(Step::Working)));
+    r.volume.inline = Some(InlineBuild {
+        key: (r.volume.generation, 0),
+        build,
+    });
+    r.volume.failed = Some(1);
+
+    assert!(stack.display.set_enabled(1, false));
+    r.reconcile(&stack.display, stack.frame());
+    assert!(r.volume.inline.is_some(), "a toggle keeps the build");
+    assert_eq!(r.volume.failed, Some(1));
+
+    crate::dimensions::apply_dimension_override(&mut stack, 3, 1, 2);
+    r.reconcile(&stack.display, stack.frame());
+    assert!(r.volume.inline.is_none(), "an override drops the build");
+    assert_eq!(r.volume.failed, None, "and what failed under the old axes");
+}
+
 /// A LUT picked marks the renderer's copy of the LUTs, and only that: nothing
 /// decoded depends on a LUT. Picking the LUT already shown changes nothing.
 #[test]

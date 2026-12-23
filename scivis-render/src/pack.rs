@@ -28,7 +28,10 @@
 //! the CPU's own conversion instructions where it has them. A builder that
 //! writes level 0 a slice at a time can fold the brick maxima as it goes
 //! ([`BrickMaxima::fold_row`], [`PackedVolume::finish_with`]) and save a
-//! pass over the whole volume.
+//! pass over the whole volume. One with no thread to spare, which must not
+//! hold its caller for as long as a level takes, builds the mip chain a slab
+//! of slices at a time instead ([`PackedVolume::mip_step`]), to the same
+//! bytes.
 
 use crate::{VolumeKind, VolumeRender, MAX_CHANNELS};
 
@@ -796,24 +799,157 @@ impl PackedVolume {
     /// as `+0.0`, as `finish` stores them, so a builder whose threads fold
     /// rows in whatever order they get them still ends with the same bits.
     pub fn finish_with(&mut self, bricks: BrickMaxima) {
-        debug_assert_eq!(bricks.dims, BrickMaxima::grid(self.layout.dims));
         self.build_mips();
+        self.set_bricks(bricks);
+    }
+
+    /// Take `bricks` as the brick maxima, as [`finish_with`](Self::finish_with)
+    /// does, without building the mip chain: for a builder that builds it a
+    /// slab at a time after ([`mip_step`](Self::mip_step)).
+    pub fn set_bricks(&mut self, bricks: BrickMaxima) {
+        debug_assert_eq!(bricks.dims, BrickMaxima::grid(self.layout.dims));
         self.bricks = bricks.positive_zeros();
     }
 
+    /// The whole mip chain: every level of every texture, each a step of
+    /// its own, and so built across threads, a level at a time.
     fn build_mips(&mut self) {
-        let layout = &self.layout;
-        for (t, tex) in layout.textures.iter().enumerate() {
-            let levels = &mut self.levels[t];
-            levels.truncate(1);
-            for level in 1..layout.levels {
-                let src_dims = layout.level_dims(level - 1);
-                let dst_dims = layout.level_dims(level);
-                let src = &levels[level as usize - 1];
-                let next = with_texel!(layout.format, T => {
-                    max_reduce::<T>(src, src_dims, dst_dims, tex.components)
-                });
-                levels.push(next);
+        let mut at = MipCursor::default();
+        while !at.done(&self.layout) {
+            self.mip_step(&mut at, None);
+        }
+    }
+
+    /// Build the next slab of the mip chain from `at`, and move `at` past
+    /// it; how many components of the level above the slab read, `0` when
+    /// the chain was already complete. A slab is z-slices of one level of one
+    /// texture, made from the level above it, which earlier steps built: as
+    /// many slices as read no more than `components` components of that
+    /// level, and at least one ([`MipCursor::next_reads`] says what that one
+    /// reads), or with `None` the rest of the level.
+    ///
+    /// The chain is the same bytes however it is cut into slabs, so a caller
+    /// that cannot spend the time a whole level takes in one go — a builder
+    /// on a browser's only thread — spreads it across calls, and
+    /// [`finish`](Self::finish) is these steps a level at a time. A slab is
+    /// built across threads with the `rayon` feature. Level 0 must be
+    /// complete before the first step.
+    pub fn mip_step(&mut self, at: &mut MipCursor, components: Option<u64>) -> u64 {
+        let PackedVolume { layout, levels, .. } = self;
+        if at.settle(layout) {
+            return 0;
+        }
+        let (t, level) = (at.texture, at.level);
+        let tex_components = layout.textures[t].components;
+        let src_dims = layout.level_dims(level - 1);
+        let dst_dims = layout.level_dims(level);
+        let levels = &mut levels[t];
+        let level_bytes = layout.level_bytes(t, level);
+        if at.z == 0 {
+            // The level starts here: whatever an earlier finish left of it,
+            // or of the levels below it, is replaced. Built whole, it is
+            // zeroed by the allocator, which natively costs nothing until a
+            // page is written; built a slab at a time, it is reserved and
+            // grown a slab at a time below, as the slabs are written. In a
+            // browser memory the allocator has used before is cleared before
+            // it is handed over zeroed: a level 1 of 64 MiB, zeroed at once,
+            // took the step that started it from 20 ms to 33.
+            levels.truncate(level as usize);
+            levels.push(match components {
+                None => vec![0u8; level_bytes],
+                Some(_) => Vec::with_capacity(level_bytes),
+            });
+        }
+        let slice_bytes = level_bytes / dst_dims.2 as usize;
+        let left = dst_dims.2 - at.z;
+        let per_slice = slice_reads(src_dims, tex_components);
+        let slices = match components {
+            None => left,
+            Some(n) => (n / per_slice).clamp(1, left as u64) as u32,
+        };
+        let (above, this) = levels.split_at_mut(level as usize);
+        let src = &above[level as usize - 1];
+        let from = at.z as usize * slice_bytes;
+        let to = from + slices as usize * slice_bytes;
+        let dst = &mut this[0];
+        if dst.len() < to {
+            dst.resize(to, 0);
+        }
+        let out = &mut dst[from..to];
+        with_texel!(layout.format, T => {
+            max_reduce_into::<T>(src, src_dims, dst_dims, tex_components, at.z, out)
+        });
+        at.z += slices;
+        slices as u64 * per_slice
+    }
+}
+
+/// What a slice of a mip level reads of the level above it, `src_dims`
+/// large, whose texels have `components` components: two of its slices,
+/// every component of every texel. (The last slice of a level made from an
+/// odd number reads three; a cost, not a count, needs no more.)
+fn slice_reads(src_dims: (u32, u32, u32), components: usize) -> u64 {
+    2 * src_dims.0 as u64 * src_dims.1 as u64 * components as u64
+}
+
+/// Where a mip chain built a slab at a time has got to
+/// ([`PackedVolume::mip_step`]): the texture, the level of it being built,
+/// and the first of that level's z-slices still to build. The default is
+/// the start: the first slice of level 1 of the first texture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MipCursor {
+    texture: usize,
+    level: u32,
+    z: u32,
+}
+
+impl Default for MipCursor {
+    fn default() -> Self {
+        MipCursor {
+            texture: 0,
+            level: 1,
+            z: 0,
+        }
+    }
+}
+
+impl MipCursor {
+    /// Whether the mip chain of a volume of `layout` is complete up to here:
+    /// every level of every texture built.
+    pub fn done(&self, layout: &VolumeLayout) -> bool {
+        self.next_reads(layout) == 0
+    }
+
+    /// How many components of the level above the next slice of the mip
+    /// chain of a volume of `layout` reads: the least a
+    /// [`mip_step`](PackedVolume::mip_step) from here reads. `0` when the
+    /// chain is complete.
+    pub fn next_reads(&self, layout: &VolumeLayout) -> u64 {
+        let mut at = *self;
+        if at.settle(layout) {
+            return 0;
+        }
+        let components = layout.textures[at.texture].components;
+        slice_reads(layout.level_dims(at.level - 1), components)
+    }
+
+    /// Move past a level all of whose slices are built, and past a texture
+    /// all of whose levels are; whether that leaves nothing to build.
+    fn settle(&mut self, layout: &VolumeLayout) -> bool {
+        loop {
+            if self.texture >= layout.textures.len() {
+                return true;
+            }
+            if self.level < layout.levels {
+                if self.z < layout.level_dims(self.level).2 {
+                    return false;
+                }
+                self.level += 1;
+                self.z = 0;
+            } else {
+                self.texture += 1;
+                self.level = 1;
+                self.z = 0;
             }
         }
     }
@@ -847,26 +983,32 @@ fn cover(i: u32, dst: u32, src: u32) -> std::ops::Range<u32> {
     lo..hi.max(lo + 1)
 }
 
-/// The next mip level down: each texel the maximum of the ones it covers,
-/// component by component. NaN never wins; a texel over nothing but NaN and
-/// minus infinity holds [`TexelFormat::lowest`].
+/// Z-slices `first..` of the next mip level down, into `out`, whole slices
+/// of the level from `first` on: each texel the maximum of the ones it
+/// covers, component by component. NaN never wins; a texel over nothing but
+/// NaN and minus infinity holds [`TexelFormat::lowest`].
+///
+/// Each slice is worked out from the level above alone, so a level built a
+/// slab of slices at a time ([`PackedVolume::mip_step`]) is the same bytes
+/// as one built whole, whatever the slabs.
 ///
 /// A row at a time: each source row the output row covers is decoded once,
 /// all its components, then folded into the output row's maxima, which are
 /// encoded together. Each output component still compares the components it
 /// covers in the order it always did — source z, then y, then x — so even a
 /// tie between `0.0` and `-0.0` keeps the same one.
-fn max_reduce<T: Texel>(
+fn max_reduce_into<T: Texel>(
     src: &[u8],
     src_dims: (u32, u32, u32),
     dst_dims: (u32, u32, u32),
     components: usize,
-) -> Vec<u8> {
+    first: u32,
+    out: &mut [u8],
+) {
     let (sw, sh, sd) = src_dims;
     let (dw, dh, dd) = dst_dims;
     let src_line = sw as usize * components * T::BYTES;
     let dst_line = dw as usize * components * T::BYTES;
-    let mut out = vec![0u8; dst_line * dh as usize * dd as usize];
     let slab = dst_line * dh as usize;
     // `row` is one source row decoded, `best` the output row's maxima: kept
     // from one output slice to the next a thread builds.
@@ -905,17 +1047,16 @@ fn max_reduce<T: Texel>(
         out.par_chunks_mut(slab)
             .enumerate()
             .for_each_init(Default::default, |scratch, (z, dst)| {
-                fill(scratch, z as u32, dst)
+                fill(scratch, first + z as u32, dst)
             });
     }
     #[cfg(not(feature = "rayon"))]
     {
         let mut scratch = Default::default();
         for (z, dst) in out.chunks_mut(slab).enumerate() {
-            fill(&mut scratch, z as u32, dst);
+            fill(&mut scratch, first + z as u32, dst);
         }
     }
-    out
 }
 
 /// Fold a decoded source row into `best`, the maxima of the output row it

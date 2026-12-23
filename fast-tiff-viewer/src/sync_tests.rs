@@ -416,7 +416,8 @@ fn channel(min: f32, max: f32, on: bool) -> ChannelParams {
 
 /// Sync until `done` says so, and every call made on the way: a volume is
 /// built on a thread of its own where there are threads, and lands a few
-/// frames later. Without them it is built in the first sync.
+/// frames later. Without them it is built a share a sync, and lands as many
+/// syncs later as its share says.
 fn sync_until(
     viewer: &mut Viewer,
     r: &mut Recorder,
@@ -1226,6 +1227,360 @@ fn a_volume_that_never_fits_is_not_retried_every_frame() {
         viewer.sync(&mut r, &inputs);
         assert!(volume_uploads(&r.take()).is_empty());
     }
+}
+
+/// A `W` x `H` 16-bit LZW stack of `slices` by `frames` planes, the strips
+/// of its plane `garbled` made garbage: it opens (the contrast is found in
+/// plane 0) and shows in 2D, but no volume through that plane can be built.
+fn garbled_lzw(slices: u32, frames: u32, garbled: usize) -> Vec<u8> {
+    let mut opts =
+        WriterOptions::new(W, H, SampleType::U16).compression(fast_tiff_lib::Compression::Lzw);
+    if slices > 1 {
+        opts = opts.metadata(StackMetaWrite::new(1, slices as usize));
+    }
+    let mut w = TiffWriter::new(std::io::Cursor::new(Vec::new()), opts).unwrap();
+    for f in 0..slices * frames {
+        let plane: Vec<u16> = (0..W * H).map(|i| (f * 1000 + i) as u16).collect();
+        w.write_frame_u16(&plane).unwrap();
+    }
+    let mut bytes = w.finish().unwrap().into_inner();
+    let clean = fast_tiff_lib::TiffStack::from_bytes(bytes.clone()).unwrap();
+    let f = &clean.frames[garbled];
+    for s in 0..f.strip_offsets.len() {
+        let at = f.strip_offsets[s] as usize;
+        bytes[at..at + f.strip_byte_counts[s] as usize].fill(0xFF);
+    }
+    bytes
+}
+
+/// A volume whose build fails is said to have failed, with the reason, and
+/// is not taken for built: the 3D view shows no volume it does not have, and
+/// it is not asked for again on every frame either. Marking it built after
+/// any outcome, as the build without threads did, told the frontend there
+/// was a volume to draw, and said nothing.
+#[test]
+fn a_volume_that_fails_to_build_is_said_and_not_taken_for_built() {
+    let mut viewer = Viewer::new();
+    viewer
+        .load_bytes(garbled_lzw(1, 4, 2), "garbled.tif".into())
+        .unwrap();
+    viewer.view_mode = ViewMode::Volume;
+    let mut r = Recorder::default();
+    let inputs = FrameInputs::default();
+    let calls = sync_until(&mut viewer, &mut r, &inputs, |v, _| {
+        v.residency.volume.requested.is_none()
+    });
+    assert!(volume_uploads(&calls).is_empty(), "nothing to upload");
+    assert!(
+        matches!(&volume_notes(&viewer)[..], [VolumeNote::Failed(why)] if why.contains("LZW")),
+        "{:?}",
+        volume_notes(&viewer)
+    );
+    assert!(!viewer.volume_built());
+    assert!(!viewer.volume_building());
+    for _ in 0..3 {
+        let outcome = viewer.sync(&mut r, &inputs);
+        assert!(!outcome.needs_repaint, "nothing more to wait for");
+        assert!(volume_uploads(&r.take()).is_empty());
+        assert!(!viewer.volume_building(), "not asked for again");
+    }
+}
+
+/// A failure is of the timepoint it was on show for. A timepoint of a 4D
+/// stack whose planes do not decode is said to have failed, in place of the
+/// note that the volume is subsampled, and is not asked for again while it
+/// is on show; the next timepoint is built and lands as usual, and the note
+/// that it is subsampled is said again with it, rather than lost to the
+/// failure the upload cleared; and the failed timepoint, back on show, is
+/// tried again, as any timepoint come back to is built again, and is said to
+/// have failed again.
+#[test]
+fn a_timepoint_that_fails_leaves_the_others_and_their_note_as_they_were() {
+    // One channel, four slices, three timepoints; timepoint 1's second
+    // slice garbled.
+    let mut viewer = Viewer::new();
+    viewer
+        .load_bytes(garbled_lzw(4, 3, 4 + 1), "garbled.tif".into())
+        .unwrap();
+    viewer.view_mode = ViewMode::Volume;
+    // 32 x 16 x 4 at 16 bits: some 4.6 KB with the mips, against the VRAM
+    // limit's 95% of 4 KB.
+    let mut r = Recorder {
+        free: Some(4096),
+        ..Recorder::default()
+    };
+    let inputs = FrameInputs::default();
+    sync_until(&mut viewer, &mut r, &inputs, |v, calls| {
+        v.volume_built() && uploaded_a_volume(v, calls)
+    });
+    let reduction = viewer.volume_reduction().expect("planned");
+    assert_eq!(reduction.cause, crate::ReductionCause::Budget);
+    let subsampled = [VolumeNote::Subsampled(reduction)];
+    assert_eq!(volume_notes(&viewer), subsampled);
+    let failed = |v: &Viewer| matches!(&volume_notes(v)[..], [VolumeNote::Failed(why)] if why.contains("LZW"));
+
+    viewer.document_mut().unwrap().set_frame(1);
+    let calls = sync_until(&mut viewer, &mut r, &inputs, |v, _| v.volume_failed());
+    assert!(volume_uploads(&calls).is_empty());
+    assert!(failed(&viewer), "{:?}", volume_notes(&viewer));
+    for _ in 0..3 {
+        viewer.sync(&mut r, &inputs);
+        assert!(!viewer.volume_building(), "not asked for again");
+        assert!(viewer.volume_failed());
+    }
+
+    viewer.document_mut().unwrap().set_frame(2);
+    assert!(!viewer.volume_failed(), "of timepoint 1 alone");
+    let calls = sync_until(&mut viewer, &mut r, &inputs, uploaded_a_volume);
+    let (dims, ..) = the_volume(&calls);
+    assert_eq!(dims, reduction.dims);
+    assert_eq!(volume_notes(&viewer), subsampled, "said again");
+
+    viewer.document_mut().unwrap().set_frame(1);
+    viewer.sync(&mut r, &inputs);
+    assert!(
+        viewer.volume_building() || viewer.volume_failed(),
+        "tried again"
+    );
+    sync_until(&mut viewer, &mut r, &inputs, |v, _| v.volume_failed());
+    assert!(failed(&viewer), "{:?}", volume_notes(&viewer));
+}
+
+/// Without threads the volume is built on the frontend's own thread, and a
+/// sync builds only a share of it, so that entering 3D is a run of short
+/// frames rather than one that holds the page until the volume is done: no
+/// sync reads more planes than its work units pay for, every one before the
+/// volume lands asks for another frame and uploads nothing, and the volume
+/// lands, once, as soon as the units of all its planes and of its mip chain
+/// are spent. Built in the first sync, as it was, entering 3D in a browser
+/// froze the page for as long as the whole build took.
+#[cfg(not(feature = "threads"))]
+#[test]
+fn without_threads_a_volume_is_built_a_share_a_sync() {
+    // 200 planes of 32 x 16, a unit each; at full size four levels, so three
+    // slabs of mip chain, a level each at this size.
+    const PLANES: u64 = 200;
+    const MIPS: u64 = 3;
+    for units in [1u32, 7, crate::BUILD_UNITS_PER_SYNC] {
+        let mut viewer = opened_as(SampleType::U16, 1, 1, PLANES as u32);
+        viewer.view_mode = ViewMode::Volume;
+        let mut r = Recorder::default();
+        let mut inputs = FrameInputs::default();
+        inputs.volume.build_units = units;
+        let reads = |v: &Viewer| {
+            v.residency
+                .volume
+                .inline
+                .as_ref()
+                .map_or(0, |b| b.build.stats().ifd_reads)
+        };
+        let mut syncs = 0u64;
+        let mut read = Vec::new();
+        loop {
+            let before = reads(&viewer);
+            let outcome = viewer.sync(&mut r, &inputs);
+            syncs += 1;
+            let uploads = volume_uploads(&r.take());
+            if viewer.volume_built() {
+                assert_eq!(uploads.len(), 1, "{units} units: landed once");
+                read.push(PLANES - before);
+                break;
+            }
+            assert!(uploads.is_empty(), "{units} units: sync {syncs}");
+            assert!(outcome.needs_repaint, "{units} units: sync {syncs}");
+            assert!(viewer.volume_building());
+            read.push(reads(&viewer) - before);
+            assert!(syncs < 10_000, "never landed");
+        }
+        assert!(
+            read.iter().all(|&n| n <= units as u64),
+            "{units} units: {read:?}"
+        );
+        assert_eq!(read.iter().sum::<u64>(), PLANES);
+        assert_eq!(
+            syncs,
+            (PLANES + MIPS).div_ceil(units as u64),
+            "{units} units"
+        );
+        assert!(!viewer.volume_building());
+        assert!(viewer.residency.volume.inline.is_none(), "let go of");
+        // And then it is up: nothing more to build.
+        assert!(!viewer.sync(&mut r, &inputs).needs_repaint);
+    }
+}
+
+/// Without threads, a step through time while a timepoint's volume is being
+/// built leaves it, half built, for the new one, as the background builder
+/// does: the volume that lands is the timepoint on screen's.
+#[cfg(not(feature = "threads"))]
+#[test]
+fn without_threads_a_step_through_time_builds_the_new_timepoint() {
+    // One channel, four slices, three timepoints.
+    let mut viewer = opened_as(SampleType::U16, 1, 4, 3);
+    viewer.view_mode = ViewMode::Volume;
+    let mut r = Recorder::default();
+    let mut inputs = FrameInputs::default();
+    inputs.volume.build_units = 1;
+    viewer.sync(&mut r, &inputs);
+    let key = |v: &Viewer| v.residency.volume.inline.as_ref().map(|b| b.key.1);
+    assert_eq!(key(&viewer), Some(0));
+    viewer.document_mut().unwrap().set_frame(2);
+    viewer.sync(&mut r, &inputs);
+    assert_eq!(key(&viewer), Some(2), "the new timepoint's");
+    let calls = sync_until(&mut viewer, &mut r, &inputs, uploaded_a_volume);
+    let (dims, _, _, origin) = the_volume(&calls);
+    assert_eq!(dims, (W, H, 4));
+    assert_near(&origin, &[(sample(8) / 65535.0) as f32], "timepoint 2");
+}
+
+/// Without threads, a 4D movie playing in the 3D view moves the volume
+/// through time, though a timepoint takes more syncs to build than the clock
+/// leaves it on show: the build under way is finished, and lands as the
+/// timepoint it is of, before the one then on show is started. Replaced at
+/// every step of the clock, as when the frame is moved by hand, no build
+/// finished: the view stayed on the timepoint up when the movie started,
+/// or on "Loading 3D..." if there was none, while the frame counter ran on.
+#[cfg(not(feature = "threads"))]
+#[test]
+fn without_threads_playback_moves_the_volume_through_time() {
+    // One channel, four slices, three timepoints. At a unit a sync a build
+    // is seven syncs (four planes and three slabs of mip chain), and the
+    // clock moves on every third.
+    let mut viewer = opened_as(SampleType::U16, 1, 4, 3);
+    viewer.view_mode = ViewMode::Volume;
+    viewer.playback.play();
+    let mut r = Recorder::default();
+    let mut inputs = FrameInputs::default();
+    inputs.volume.build_units = 1;
+    let mut landed = Vec::new();
+    for sync in 1..=120 {
+        if sync % 3 == 0 {
+            let mut doc = viewer.document_mut().unwrap();
+            let next = (doc.frame() + 1) % 3;
+            doc.set_frame(next);
+        }
+        let outcome = viewer.sync(&mut r, &inputs);
+        let calls = r.take();
+        if !volume_uploads(&calls).is_empty() {
+            let (dims, _, _, origin) = the_volume(&calls);
+            assert_eq!(dims, (W, H, 4));
+            let t = viewer.residency.volume.built_frame.expect("marked built");
+            let first = (sample(4 * t as u32) / 65535.0) as f32;
+            assert_near(&origin, &[first], "the timepoint it is marked as");
+            landed.push(t);
+        }
+        let shown = viewer.document().unwrap().frame();
+        if viewer.residency.volume.built_frame != Some(shown) {
+            assert!(outcome.needs_repaint, "sync {sync}: still to build");
+        }
+    }
+    // Ten in fact: seven syncs a build, and a build paused while the clock
+    // is on the timepoint already up. Replaced at every tick, none.
+    assert!(landed.len() >= 8, "{landed:?}");
+    assert!((0..3).all(|t| landed.contains(&t)), "{landed:?}");
+}
+
+/// Back on the timepoint that is up before the build of the one left for it
+/// lands, no build is waited for: the view has its volume, and a frontend
+/// waiting for builds to end (an animation) goes on. The request for the
+/// timepoint left used to stay, so the viewer said it was building for ever,
+/// and without threads the half-built volume was kept with it. While the
+/// movie plays, the half-built volume is kept, and goes on from where it
+/// stopped once the clock has moved off the timepoint that is up, or
+/// playing through three timepoints would throw away every build that the
+/// clock came back round on.
+#[test]
+fn back_on_the_timepoint_up_no_build_is_waited_for() {
+    let mut viewer = opened_as(SampleType::U16, 1, 4, 3);
+    viewer.view_mode = ViewMode::Volume;
+    let mut r = Recorder::default();
+    let mut inputs = FrameInputs::default();
+    inputs.volume.build_units = 1;
+    sync_until(&mut viewer, &mut r, &inputs, |v, _| {
+        v.volume_built() && !v.volume_building()
+    });
+    r.take();
+    viewer.document_mut().unwrap().set_frame(1);
+    viewer.sync(&mut r, &inputs);
+    assert!(viewer.volume_building(), "timepoint 1 asked for");
+    viewer.document_mut().unwrap().set_frame(0);
+    for _ in 0..3 {
+        let outcome = viewer.sync(&mut r, &inputs);
+        assert!(!viewer.volume_building());
+        assert!(!outcome.needs_repaint, "nothing to wait for");
+        assert!(viewer.residency.volume.inline.is_none(), "let go of");
+        assert!(volume_uploads(&r.take()).is_empty(), "timepoint 0 is up");
+    }
+
+    #[cfg(not(feature = "threads"))]
+    {
+        let reads = |v: &Viewer| {
+            let inline = v.residency.volume.inline.as_ref();
+            inline.map(|b| (b.key.1, b.build.stats().ifd_reads))
+        };
+        viewer.playback.play();
+        viewer.document_mut().unwrap().set_frame(1);
+        viewer.sync(&mut r, &inputs);
+        viewer.sync(&mut r, &inputs);
+        assert_eq!(reads(&viewer), Some((1, 2)));
+        viewer.document_mut().unwrap().set_frame(0);
+        for _ in 0..3 {
+            viewer.sync(&mut r, &inputs);
+            assert!(!viewer.volume_building());
+            assert_eq!(reads(&viewer), Some((1, 2)), "kept, and not built on");
+        }
+        viewer.document_mut().unwrap().set_frame(2);
+        viewer.sync(&mut r, &inputs);
+        assert!(viewer.volume_building());
+        assert_eq!(reads(&viewer), Some((1, 3)), "timepoint 1's, gone on");
+    }
+}
+
+/// A change of the VRAM limit that plans the volume being built keeps the
+/// build under way: without threads that is every sync it has had, some
+/// seconds of them in a browser, and it was thrown away and started again
+/// for the same volume. A limit that plans a smaller volume still starts
+/// it again, at the smaller size.
+#[test]
+fn a_vram_limit_that_plans_the_same_volume_keeps_the_build_under_way() {
+    // 40 planes of 32 x 16 at 16 bits, some 47 KB with the mips: within
+    // half of 100 KB, not a quarter.
+    let mut viewer = opened_as(SampleType::U16, 1, 1, 40);
+    viewer.view_mode = ViewMode::Volume;
+    let mut r = Recorder {
+        free: Some(100_000),
+        ..Recorder::default()
+    };
+    let mut inputs = FrameInputs::default();
+    inputs.volume.build_units = 1;
+    let reads = |v: &Viewer| {
+        let inline = v.residency.volume.inline.as_ref();
+        inline.map(|b| b.build.stats().ifd_reads)
+    };
+    let threads = cfg!(feature = "threads");
+    // On the thread, asked for and not yet taken; here, half read.
+    for _ in 0..if threads { 1 } else { 20 } {
+        viewer.sync(&mut r, &inputs);
+    }
+    assert!(viewer.volume_building() && !viewer.volume_built());
+    let generation = viewer.residency.volume.generation;
+
+    viewer.vram_share = VramShare::Percent50;
+    viewer.sync(&mut r, &inputs);
+    assert_eq!(viewer.residency.volume.generation, generation, "kept");
+    assert_eq!(reads(&viewer), (!threads).then_some(21), "gone on");
+    let calls = sync_until(&mut viewer, &mut r, &inputs, uploaded_a_volume);
+    assert_eq!(the_volume(&calls).0, (W, H, 40));
+
+    // Up, and then not wanted at that size: the next is built afresh.
+    viewer.vram_share = VramShare::Percent25;
+    viewer.sync(&mut r, &inputs);
+    assert_ne!(viewer.residency.volume.generation, generation);
+    assert_eq!(reads(&viewer), (!threads).then_some(1), "started again");
+    let calls = sync_until(&mut viewer, &mut r, &inputs, uploaded_a_volume);
+    let dims = the_volume(&calls).0;
+    assert_eq!(Some(dims), viewer.volume_reduction().map(|r| r.dims));
+    assert_ne!(dims, (W, H, 40));
 }
 
 /// While the renderer has not heard whether there was room for the volume,

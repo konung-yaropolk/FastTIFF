@@ -68,7 +68,9 @@ pub fn build_volume(
     let view = crate::VolumeSettings::default();
     let reduction = crate::sync::plan_reduction(doc, caps, budget, &view, &inputs);
     let plan = crate::sync::plan_volume(doc, caps, time, reduction.strides);
-    crate::volume::build_volume(&doc.tiff, &plan, &crate::worker::CancelToken::never()).ok()?
+    crate::volume::build_volume(&doc.tiff, &plan, &crate::worker::CancelToken::never())
+        .ok()?
+        .ok()
 }
 
 /// A save of `source` into nothing: the file a save writes, thrown away as it

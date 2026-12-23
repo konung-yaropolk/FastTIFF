@@ -46,6 +46,19 @@
 //! finished volume is posted into a result slot the UI thread polls, and used
 //! only on an exact `(generation, time)` match, so a stale build can cost work
 //! but never show wrong data.
+//!
+//! # Without threads
+//!
+//! A browser has no thread to build on, so there the view builds the volume
+//! itself, a share of it a frame: the build is a [`VolumeBuild`], whose
+//! [`step`](VolumeBuild::step) reads a few source planes, or builds a slab of
+//! the mip chain, and leaves the rest for the next sync, so that entering 3D
+//! is a run of short frames rather than one that holds the page for the
+//! whole build. A share is counted in work units ([`StepBudget`]), not time:
+//! the viewer has no clock, and a browser's `std::time::Instant` panics. The
+//! background builder runs the same [`VolumeBuild`], all of it in one step,
+//! its slices across cores, and a volume is the same to the bit whichever way
+//! it was built.
 
 use crate::prefetch::{decode_jobs, ChannelBufs, ChannelJob, ReadScratch, Samples};
 use crate::units::SampleUnits;
@@ -307,234 +320,596 @@ pub(crate) fn fits_a_voxel(budget: usize, channels: usize, format: TexelFormat) 
     budget >= VolumeLayout::new((1, 1, 1), channels, format).total_bytes()
 }
 
-/// Build the 3D volume for `plan`, packed for upload, with what the build
-/// read and where its time went ([`BuildStats`]). The depth axis is the whole
-/// frame axis in the ordinary case, or (4D, `slices > 1`) the Z axis at
-/// timepoint `plan.time`. All channels share the same reduction, the plan's
-/// strides (see [`choose_strides`]). `Ok(None)` when there's no volume to
-/// build (or a decode failed).
+/// A source plane read costs a work unit ([`StepBudget::Units`]) per this
+/// many samples it reads, every channel's at that depth, and one at least: a
+/// 1024 x 1024 plane is four.
+pub(crate) const UNIT_SAMPLES: u64 = 1 << 18;
+
+/// A slab of the mip chain costs a work unit per this many components of
+/// the level above it that it reads ([`PackedVolume::mip_step`]), and one at
+/// least. More than a plane's unit: a component of the mip chain is decoded
+/// and compared, where a sample of a source plane is read out of the file,
+/// decoded, and averaged or encoded.
+pub(crate) const MIP_UNIT_COMPONENTS: u64 = 1 << 20;
+
+/// What a slab of the mip chain that reads `components` components of the
+/// level above it costs, in work units.
+fn mip_cost(components: u64) -> u64 {
+    components.div_ceil(MIP_UNIT_COMPONENTS).max(1)
+}
+
+/// How much of a volume build one [`VolumeBuild::step`] may do.
 ///
-/// `cancel` is asked before each source plane is read — once per output slice,
-/// and per plane of the several a reduced slice averages — and before the mip
-/// chain is built. Once it says stop, every task still running finishes the
-/// plane it is on, the half-built volume is dropped, and the result is
-/// [`Cancelled`]. Inline callers pass [`CancelToken::never`].
-pub(crate) fn build_volume(
-    tiff: &TiffStack,
-    plan: &VolumePlan,
-    cancel: &CancelToken,
-) -> Result<Option<BuiltVolume>, Cancelled> {
-    let Some(f0) = tiff.frames.first() else {
-        return Ok(None);
-    };
-    let (w, h) = (f0.width, f0.height);
-    let slices = plan.slices.max(1);
-    let channels = plan.channels.max(1);
-    let is_4d = slices > 1;
-    // Depth axis: Z at the current timepoint (4D) or the whole frame axis.
-    let depth = if is_4d {
-        slices as u32
-    } else {
-        plan.frames.max(1) as u32
-    };
-    let time = if is_4d { plan.time } else { 0 };
-    let n = plan.units.len().min(MAX_CHANNELS);
-    if w == 0 || h == 0 || depth < 2 || n == 0 {
-        return Ok(None);
-    }
-    let ckinds: Vec<ChannelKind> = plan.units[..n].iter().map(|u| u.kind()).collect();
-    let affines: Vec<(f32, f32)> = plan.units[..n].iter().map(|u| u.volume_affine()).collect();
-    let limits: Vec<Option<f32>> = plan.units[..n]
-        .iter()
-        .map(|u| u.volume_limit(plan.format))
-        .collect();
+/// Work, not time: the viewer has no clock of its own, and in a browser,
+/// where a build is stepped, `std::time::Instant` is not there to read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StepBudget {
+    /// The rest of the build, in this call, across cores where there are
+    /// threads: the background builder's.
+    All,
+    /// About this many work units: a source plane read costs one per
+    /// [`UNIT_SAMPLES`] samples, a slab of the mip chain one per
+    /// [`MIP_UNIT_COMPONENTS`] components it reads. A step does at least one
+    /// plane or one slice of the mip chain whatever it costs, so it always
+    /// moves the build on, and stops before one that would take it past the
+    /// budget.
+    Units(u32),
+}
 
-    let (sx, sy, sz) = plan.strides;
-    let (sx, sy, sz) = (sx.max(1), sy.max(1), sz.max(1));
-    let out = |n: u32, s: u32| n.div_ceil(s);
-    let (ow, oh, od) = (out(w, sx), out(h, sy), out(depth, sz));
-    let layout = VolumeLayout::new((ow, oh, od), n, plan.format);
-    let mut packed = PackedVolume::new(layout.clone());
+/// Where a [`VolumeBuild::step`] left the build.
+pub(crate) enum Step {
+    /// There is more to do: step it again.
+    Working,
+    /// Built: the volume, and what building it took.
+    Ready(BuiltVolume),
+    /// It cannot be built, for the reason given — a plane that does not
+    /// decode, or a stack with no volume in it. Stepping it again changes
+    /// nothing.
+    Failed(String),
+}
 
-    // Parallel across output slices: hand each task its slab of every packed
-    // texture — disjoint `chunks_mut` of level 0.
-    let mut slab_iters: Vec<_> = packed
-        .level0_mut()
-        .into_iter()
-        .enumerate()
-        .map(|(t, level)| level.chunks_mut(layout.slice_bytes(t)))
-        .collect();
-    let mut tasks: Vec<(u32, Vec<&mut [u8]>)> = Vec::with_capacity(od as usize);
-    for oz in 0..od {
-        tasks.push((
-            oz,
-            slab_iters
-                .iter_mut()
-                .map(|it| it.next().expect("slab per slice"))
-                .collect(),
-        ));
-    }
-    drop(slab_iters);
+/// A volume being built: [`build_volume`]'s work, resumable.
+///
+/// Level 0 is written an output slice at a time, each the average of the
+/// source planes behind it, then the mip chain is built from it a level at
+/// a time. [`step`](Self::step) does as much of that as its [`StepBudget`]
+/// allows and says where it got to. Given [`StepBudget::All`] it is the
+/// parallel pass the background builder runs, the slices shared out across
+/// cores; given [`StepBudget::Units`] it reads a few source planes on the
+/// calling thread, one after the other, and leaves the rest for the next
+/// call, which is how a browser, with no thread to build on, builds a volume
+/// a frame's share at a time instead of holding the page until it is done.
+/// The volume is the same to the bit however it was stepped: each output
+/// slice is made from its own source planes alone, in the same order, and
+/// so is each slice of the mip chain from the level above it.
+pub(crate) struct VolumeBuild {
+    shape: Shape,
+    /// The volume being written; `None` once it has been handed over, or
+    /// given up on.
+    packed: Option<PackedVolume>,
+    stage: Stage,
+    /// The brick maxima folded by the slices' workers, merged as each is
+    /// done with ([`SliceWork::bricks`]).
+    bricks: BrickMaxima,
+    /// What the workers done with counted.
+    tally: Tally,
+    /// Time spent on the mip chain and on merging the maxima.
+    finish: std::time::Duration,
+}
 
-    // Nothing to average at full size: samples go straight into the slab,
-    // without a slice of sums per channel.
-    let direct = (sx, sy, sz) == (1, 1, 1);
-    let summed = if direct { 0 } else { n };
-    let new_work = || SliceWork {
-        bufs: ChannelBufs::default(),
-        scratch: ReadScratch::default(),
-        jobs: Vec::with_capacity(n),
-        boxes: SliceBoxes::new(summed, (w, h), (sx, sy), (ow, oh)),
-        row: Vec::with_capacity(ow as usize),
-        bricks: BrickMaxima::empty(layout.dims, n),
-        tally: Tally::default(),
-    };
-    let slice =
-        |work: &mut SliceWork, (oz, mut slabs): (u32, Vec<&mut [u8]>)| -> anyhow::Result<()> {
-            // Every source slice this output slice averages over.
-            let z_from = oz * sz;
-            let z_to = (z_from + sz).min(depth);
-            let SliceWork {
-                bufs,
-                scratch,
-                jobs,
-                boxes,
-                row,
-                bricks,
-                tally,
-            } = work;
-            let mut out = SliceOut {
-                layout: &layout,
-                slabs: &mut slabs,
-                z: oz,
-                row,
-                bricks,
-                limits: &limits,
-            };
-            // Read once at each change of phase: before and after each
-            // plane's decode, and after the slice is written.
-            let mut lap = Lap::start();
-            boxes.clear();
-            tally.reduce_encode += lap.lap();
-            for k in z_from..z_to {
-                // The step a superseded build still costs: one plane's decode per
-                // task running. `try_for_each` stops handing out slices at the
-                // first `Err`.
-                cancel.check()?;
-                // Depth index → (time, z): in 4D the depth is Z at the fixed
-                // timepoint; otherwise the depth index *is* the frame (time = k,
-                // z = 0). The IFD layout is time-major, then Z, then channel.
-                let (t, z) = if is_4d {
-                    (time, k as usize)
-                } else {
-                    (k as usize, 0)
-                };
-                jobs.clear();
-                jobs.extend((0..n).map(|c| {
-                    let (ifd_idx, plane) = crate::dimensions::plane_index(
-                        crate::display::Dims {
-                            channels,
-                            slices,
-                            frames: plan.frames.max(1),
-                        },
-                        plan.rgb,
-                        c,
-                        z,
-                        t,
-                    );
-                    ChannelJob {
-                        channel: c,
-                        ifd_idx,
-                        plane,
-                        kind: ckinds[c],
-                        rgb: plan.rgb,
-                        width: w,
-                        height: h,
-                    }
-                }));
-                // A plane the file already holds as its texture wants it is read
-                // where it lies — in the mapping, for a file on disk — and the
-                // rest are decoded into this worker's buffers, which the slices
-                // before left the right size. A borrowed plane is not touched
-                // until it is encoded or averaged below, so the file's pages
-                // behind it are read in that lap, not this one.
-                let planes = decode_jobs(tiff, jobs, None, bufs, scratch)?;
-                tally.decode += lap.lap();
-                tally.ifd_reads += ifds(jobs);
-                tally.bytes_decoded += planes.decoded_bytes(bufs) as u64;
-                tally.bytes_borrowed += planes.borrowed_bytes() as u64;
-                for (c, samples) in planes.views(bufs).enumerate() {
-                    if direct {
-                        encode_slice(&mut out, c, samples, affines[c]);
-                    } else {
-                        boxes.add(c, samples);
-                    }
-                }
-                tally.reduce_encode += lap.lap();
-            }
-            if !direct {
-                boxes.write(&mut out, z_to - z_from, &affines);
-                tally.reduce_encode += lap.lap();
-            }
-            Ok(())
+/// Where a [`VolumeBuild`] has got to.
+enum Stage {
+    /// Level 0 is being written: output slice `oz` is next, `read` of its
+    /// source planes already added into `work`'s sums by an earlier step.
+    /// `work` is what a build stepped on one thread keeps from step to step;
+    /// `None` until such a step needs one. Boxed: its buffers' handles and
+    /// brick grid are some hundreds of bytes, which the other stages need not
+    /// carry.
+    Slices {
+        oz: u32,
+        read: u32,
+        work: Option<Box<SliceWork>>,
+    },
+    /// Level 0 is written and its brick maxima taken: the mip chain, from
+    /// where the cursor says.
+    Mips(pack::MipCursor),
+    /// Handed over, failed or cancelled: nothing more to do.
+    Over,
+}
+
+/// What a [`VolumeBuild`] makes of its [`VolumePlan`]: which source planes
+/// each output slice averages, and how their samples become texels.
+struct Shape {
+    layout: VolumeLayout,
+    /// A source plane's width and height.
+    src: (u32, u32),
+    /// Source planes along the volume's depth.
+    depth: u32,
+    strides: (u32, u32, u32),
+    /// At full size: samples go straight into the slab, with no sums.
+    direct: bool,
+    /// The timepoint whose Z range is the depth, in 4D; `None` when the
+    /// depth is the frame axis.
+    time: Option<usize>,
+    dims: crate::display::Dims,
+    rgb: bool,
+    kinds: Vec<ChannelKind>,
+    affines: Vec<(f32, f32)>,
+    /// Per channel, the magnitude its stored values saturate at
+    /// ([`SampleUnits::volume_limit`]).
+    limits: Vec<Option<f32>>,
+    /// What reading the planes of one depth, every channel's, costs in
+    /// work units.
+    read_cost: u64,
+}
+
+impl VolumeBuild {
+    /// A build of `plan`'s volume of `tiff`, nothing of it done yet: no
+    /// plane is read, and no memory taken for the volume, until
+    /// [`step`](Self::step). `Err` with the reason when the stack has no
+    /// volume to build: no planes, no channels, or fewer than two planes
+    /// deep.
+    ///
+    /// The first step gives level 0 its memory, the way that step writes
+    /// it. Across cores ([`StepBudget::All`]) the slices are written in any
+    /// order, so all of it at once, zeroed by the allocator: pages the system
+    /// hands over zeroed, and touched only as they are written. A step at a
+    /// time ([`StepBudget::Units`]) writes the slices in order, so it is
+    /// reserved, and zeroed a slice at a time as the slices are reached: in
+    /// a browser, memory the allocator had already used must be cleared
+    /// before it is handed over zeroed, which for a volume of half a
+    /// gigabyte held the first step for a tenth of a second.
+    pub(crate) fn new(tiff: &TiffStack, plan: &VolumePlan) -> Result<Self, String> {
+        let Some(f0) = tiff.frames.first() else {
+            return Err("the stack has no planes".into());
         };
-    // A `SliceWork` lent to each rayon split for every output slice it
-    // builds and given back when it ends, so the build keeps one per thread
-    // running however finely rayon splits the slices — which for a cheap
-    // build is a split per slice, and so a `SliceWork` per slice if each
-    // split made its own. One in all without threads, where the same closure
-    // runs sequentially: identical output, just one core.
-    #[cfg(feature = "threads")]
-    let (result, works) = {
-        let idle = std::sync::Mutex::new(Vec::new());
-        let result = tasks.into_par_iter().try_for_each_init(
-            || Lent::from(&idle, new_work),
-            |work, task| slice(work, task),
-        );
-        // Every split has ended and given its `SliceWork` back.
-        (result, idle.into_inner().unwrap_or_else(|e| e.into_inner()))
-    };
-    #[cfg(not(feature = "threads"))]
-    let (result, works) = {
-        let mut work = new_work();
-        let result = tasks
-            .into_iter()
-            .try_for_each(|task| slice(&mut work, task));
-        (result, [work])
-    };
-    if let Err(e) = result {
-        if e.is::<Cancelled>() {
-            return Err(Cancelled);
+        let (w, h) = (f0.width, f0.height);
+        let slices = plan.slices.max(1);
+        let channels = plan.channels.max(1);
+        let is_4d = slices > 1;
+        // Depth axis: Z at the current timepoint (4D) or the whole frame axis.
+        let depth = if is_4d {
+            slices as u32
+        } else {
+            plan.frames.max(1) as u32
+        };
+        let n = plan.units.len().min(MAX_CHANNELS);
+        if w == 0 || h == 0 || n == 0 {
+            return Err("the stack has no samples to build a volume of".into());
         }
-        log::warn!("volume build failed: {e:#}");
-        return Ok(None);
+        if depth < 2 {
+            return Err("a volume needs at least two planes of depth".into());
+        }
+        let (sx, sy, sz) = plan.strides;
+        let strides = (sx.max(1), sy.max(1), sz.max(1));
+        let out = |n: u32, s: u32| n.div_ceil(s);
+        let dims = (out(w, strides.0), out(h, strides.1), out(depth, strides.2));
+        let layout = VolumeLayout::new(dims, n, plan.format);
+        let samples = w as u64 * h as u64 * n as u64;
+        let shape = Shape {
+            src: (w, h),
+            depth,
+            strides,
+            direct: strides == (1, 1, 1),
+            time: is_4d.then_some(plan.time),
+            dims: crate::display::Dims {
+                channels,
+                slices,
+                frames: plan.frames.max(1),
+            },
+            rgb: plan.rgb,
+            kinds: plan.units[..n].iter().map(|u| u.kind()).collect(),
+            affines: plan.units[..n].iter().map(|u| u.volume_affine()).collect(),
+            limits: plan.units[..n]
+                .iter()
+                .map(|u| u.volume_limit(plan.format))
+                .collect(),
+            read_cost: samples.div_ceil(UNIT_SAMPLES).max(1),
+            layout,
+        };
+        Ok(VolumeBuild {
+            packed: Some(PackedVolume {
+                layout: shape.layout.clone(),
+                // Level 0 of every texture, empty until the first step.
+                levels: shape
+                    .layout
+                    .textures
+                    .iter()
+                    .map(|_| vec![Vec::new()])
+                    .collect(),
+                bricks: BrickMaxima::empty((1, 1, 1), 0),
+            }),
+            bricks: BrickMaxima::empty(shape.layout.dims, n),
+            shape,
+            stage: Stage::Slices {
+                oz: 0,
+                read: 0,
+                work: None,
+            },
+            tally: Tally::default(),
+            finish: std::time::Duration::ZERO,
+        })
     }
-    let tally = works.iter().fold(Tally::default(), |sum, w| sum + w.tally);
-    // The mip chain is a pass over the whole volume; the brick maxima were
-    // folded as the slices were written, a grid a thread, merged here in
-    // whatever order the threads gave their grids back (`finish_with` makes
-    // the result the same bits whatever the order).
-    cancel.check()?;
-    let mut lap = Lap::start();
-    let mut bricks = BrickMaxima::empty(layout.dims, n);
-    for work in works {
-        bricks.merge(&work.bricks);
+
+    /// Do as much of the build as `budget` allows, reading `tiff`, the
+    /// stack it was made for.
+    ///
+    /// `cancel` is asked before each source plane is read — once per output
+    /// slice, and per plane of the several a reduced slice averages — and
+    /// before the mip chain is started. Once it says stop, every task still
+    /// running finishes the plane it is on, the half-built volume is
+    /// dropped, and the result is [`Cancelled`]. Inline callers pass
+    /// [`CancelToken::never`].
+    pub(crate) fn step(
+        &mut self,
+        tiff: &TiffStack,
+        cancel: &CancelToken,
+        budget: StepBudget,
+    ) -> Result<Step, Cancelled> {
+        let done = match budget {
+            StepBudget::All => self.run_all(tiff, cancel),
+            StepBudget::Units(n) => self.run_units(tiff, cancel, n.max(1) as u64),
+        };
+        let done = match done {
+            Ok(done) => done,
+            Err(e) => {
+                self.stage = Stage::Over;
+                self.packed = None;
+                if e.is::<Cancelled>() {
+                    return Err(Cancelled);
+                }
+                log::warn!("volume build failed: {e:#}");
+                return Ok(Step::Failed(format!(
+                    "the volume could not be built: {e:#}"
+                )));
+            }
+        };
+        if !done {
+            return Ok(Step::Working);
+        }
+        self.stage = Stage::Over;
+        let stats = self.stats();
+        Ok(match self.packed.take() {
+            Some(packed) => Step::Ready(BuiltVolume { packed, stats }),
+            None => Step::Failed("the volume was already handed over".into()),
+        })
     }
-    packed.finish_with(bricks);
-    let finish = lap.lap();
-    Ok(Some(BuiltVolume {
-        packed,
-        stats: BuildStats {
+
+    /// What the build has read, decoded and spent so far; all of it once it
+    /// is [ready](Step::Ready).
+    pub(crate) fn stats(&self) -> BuildStats {
+        let mut tally = self.tally;
+        if let Stage::Slices {
+            work: Some(work), ..
+        } = &self.stage
+        {
+            tally = tally + work.tally;
+        }
+        BuildStats {
             ifd_reads: tally.ifd_reads,
             bytes_decoded: tally.bytes_decoded,
             bytes_borrowed: tally.bytes_borrowed,
             phases: Lap::CLOCKED.then_some(Phases {
                 decode: tally.decode,
                 reduce_encode: tally.reduce_encode,
-                finish,
+                finish: self.finish,
             }),
-        },
-    }))
+        }
+    }
+
+    /// The rest of the build: the slices left shared out across cores (one
+    /// after another without threads), after the one an earlier step left
+    /// half read, then the whole of the mip chain left. Whether it is done,
+    /// which it is unless there was nothing to do it to.
+    fn run_all(&mut self, tiff: &TiffStack, cancel: &CancelToken) -> anyhow::Result<bool> {
+        let VolumeBuild {
+            shape,
+            packed,
+            stage,
+            bricks,
+            tally,
+            finish,
+        } = self;
+        let Some(packed) = packed.as_mut() else {
+            anyhow::bail!("the build is over");
+        };
+        if let Stage::Slices { oz, read, work } = stage {
+            whole_level0(packed);
+            if *read > 0 {
+                // A slice an earlier step started, from where it stopped.
+                let work = work.get_or_insert_with(|| Box::new(shape.new_work()));
+                let mut slabs = slabs_of(packed, *oz);
+                let (from, to) = shape.source_planes(*oz);
+                let mut lap = Lap::start();
+                for k in from + *read..to {
+                    cancel.check()?;
+                    work.read_plane(shape, tiff, &mut slabs, *oz, k, &mut lap)?;
+                }
+                work.close_slice(shape, &mut slabs, *oz, &mut lap);
+                *oz += 1;
+                *read = 0;
+            }
+            let idle: Vec<SliceWork> = work.take().into_iter().map(|work| *work).collect();
+            let works = shape.write_slices(tiff, cancel, packed, *oz, idle)?;
+            // The mip chain is a pass over the whole volume; the brick maxima
+            // were folded as the slices were written, a grid a thread, merged
+            // here in whatever order the threads gave their grids back
+            // (`set_bricks` makes the result the same bits whatever the order).
+            cancel.check()?;
+            let mut lap = Lap::start();
+            for work in works {
+                bricks.merge(&work.bricks);
+                *tally = *tally + work.tally;
+            }
+            let all = std::mem::replace(bricks, BrickMaxima::empty((1, 1, 1), 0));
+            packed.set_bricks(all);
+            *stage = Stage::Mips(pack::MipCursor::default());
+            *finish += lap.lap();
+        }
+        let Stage::Mips(at) = stage else {
+            anyhow::bail!("the build is over");
+        };
+        let mut lap = Lap::start();
+        while !at.done(&packed.layout) {
+            packed.mip_step(at, None);
+        }
+        *finish += lap.lap();
+        Ok(true)
+    }
+
+    /// About `units` work units of the build, on this thread: source planes
+    /// in order, then slabs of the mip chain ([`StepBudget::Units`]). Whether
+    /// it is done.
+    fn run_units(
+        &mut self,
+        tiff: &TiffStack,
+        cancel: &CancelToken,
+        units: u64,
+    ) -> anyhow::Result<bool> {
+        let VolumeBuild {
+            shape,
+            packed,
+            stage,
+            bricks,
+            tally,
+            finish,
+        } = self;
+        let Some(packed) = packed.as_mut() else {
+            anyhow::bail!("the build is over");
+        };
+        let mut spent = 0u64;
+        loop {
+            match stage {
+                Stage::Slices { oz, read, work } => {
+                    if *oz == shape.layout.dims.2 {
+                        // Level 0 is written: on to the mip chain.
+                        cancel.check()?;
+                        let mut lap = Lap::start();
+                        if let Some(work) = work.take() {
+                            bricks.merge(&work.bricks);
+                            *tally = *tally + work.tally;
+                        }
+                        let all = std::mem::replace(bricks, BrickMaxima::empty((1, 1, 1), 0));
+                        packed.set_bricks(all);
+                        *stage = Stage::Mips(pack::MipCursor::default());
+                        *finish += lap.lap();
+                        continue;
+                    }
+                    let cost = shape.read_cost;
+                    if spent > 0 && spent + cost > units {
+                        return Ok(false);
+                    }
+                    cancel.check()?;
+                    let work = work.get_or_insert_with(|| Box::new(shape.new_work()));
+                    let mut slabs = slabs_of(packed, *oz);
+                    let (from, to) = shape.source_planes(*oz);
+                    let mut lap = Lap::start();
+                    if *read == 0 {
+                        work.open_slice(&mut lap);
+                    }
+                    work.read_plane(shape, tiff, &mut slabs, *oz, from + *read, &mut lap)?;
+                    *read += 1;
+                    if from + *read == to {
+                        work.close_slice(shape, &mut slabs, *oz, &mut lap);
+                        *oz += 1;
+                        *read = 0;
+                    }
+                    spent += cost;
+                }
+                Stage::Mips(at) => {
+                    let least = at.next_reads(&packed.layout);
+                    if least == 0 {
+                        return Ok(true);
+                    }
+                    if spent > 0 && spent + mip_cost(least) > units {
+                        return Ok(false);
+                    }
+                    // As many slices as the units left pay for, and one at
+                    // least.
+                    let room = units.saturating_sub(spent) * MIP_UNIT_COMPONENTS;
+                    let mut lap = Lap::start();
+                    let read = packed.mip_step(at, Some(room));
+                    *finish += lap.lap();
+                    spent += mip_cost(read);
+                }
+                Stage::Over => anyhow::bail!("the build is over"),
+            }
+        }
+    }
+}
+
+/// Output slice `oz`'s slab of every packed texture of `packed`'s level 0,
+/// for a build that writes the slices in order: level 0 reserved whole the
+/// first time, and zeroed up to the end of slice `oz` (see
+/// [`VolumeBuild::new`]).
+fn slabs_of(packed: &mut PackedVolume, oz: u32) -> Vec<&mut [u8]> {
+    let PackedVolume { layout, levels, .. } = packed;
+    levels
+        .iter_mut()
+        .enumerate()
+        .map(|(t, levels)| {
+            let bytes = layout.slice_bytes(t);
+            let (at, end) = (oz as usize * bytes, (oz as usize + 1) * bytes);
+            let level = &mut levels[0];
+            if level.len() < end {
+                level.reserve_exact(layout.level_bytes(t, 0) - level.len());
+                level.resize(end, 0);
+            }
+            &mut level[at..end]
+        })
+        .collect()
+}
+
+/// Level 0 of every texture of `packed` at its full size, for a pass that
+/// writes the slices in any order: zeroed by the allocator where none of it
+/// has been written yet, which natively costs nothing until a page is
+/// touched, and after the slices an earlier step wrote otherwise.
+fn whole_level0(packed: &mut PackedVolume) {
+    let PackedVolume { layout, levels, .. } = packed;
+    for (t, levels) in levels.iter_mut().enumerate() {
+        let full = layout.level_bytes(t, 0);
+        let level = &mut levels[0];
+        if level.is_empty() {
+            *level = vec![0; full];
+        } else {
+            level.resize(full, 0);
+        }
+    }
+}
+
+impl Shape {
+    /// A worker's buffers for this build, none of them sized to a plane
+    /// until it reads one.
+    fn new_work(&self) -> SliceWork {
+        let n = self.kinds.len();
+        let (sx, sy, _) = self.strides;
+        let (ow, oh, _) = self.layout.dims;
+        // Nothing to average at full size: samples go straight into the
+        // slab, without a slice of sums per channel.
+        let summed = if self.direct { 0 } else { n };
+        SliceWork {
+            bufs: ChannelBufs::default(),
+            scratch: ReadScratch::default(),
+            jobs: Vec::with_capacity(n),
+            boxes: SliceBoxes::new(summed, self.src, (sx, sy), (ow, oh)),
+            row: Vec::with_capacity(ow as usize),
+            bricks: BrickMaxima::empty(self.layout.dims, n),
+            tally: Tally::default(),
+        }
+    }
+
+    /// The source planes along the depth that output slice `oz` averages.
+    fn source_planes(&self, oz: u32) -> (u32, u32) {
+        let from = oz * self.strides.2;
+        (from, (from + self.strides.2).min(self.depth))
+    }
+
+    /// Write output slices `from..` of `packed`'s level 0: in parallel
+    /// across them with threads, lending each rayon split a worker out of
+    /// `idle` (or a new one), one after another without. Every worker used,
+    /// with what it folded and counted.
+    fn write_slices(
+        &self,
+        tiff: &TiffStack,
+        cancel: &CancelToken,
+        packed: &mut PackedVolume,
+        from: u32,
+        idle: Vec<SliceWork>,
+    ) -> anyhow::Result<Vec<SliceWork>> {
+        let layout = &self.layout;
+        let od = layout.dims.2;
+        // Hand each task its slab of every packed texture: disjoint
+        // `chunks_mut` of level 0.
+        let mut slab_iters: Vec<_> = packed
+            .level0_mut()
+            .into_iter()
+            .enumerate()
+            .map(|(t, level)| {
+                let bytes = layout.slice_bytes(t);
+                level[from as usize * bytes..].chunks_mut(bytes)
+            })
+            .collect();
+        let mut tasks: Vec<(u32, Vec<&mut [u8]>)> =
+            Vec::with_capacity(od.saturating_sub(from) as usize);
+        for oz in from..od {
+            tasks.push((
+                oz,
+                slab_iters
+                    .iter_mut()
+                    .map(|it| it.next().expect("slab per slice"))
+                    .collect(),
+            ));
+        }
+        drop(slab_iters);
+        let slice = |work: &mut SliceWork, (oz, mut slabs): (u32, Vec<&mut [u8]>)| {
+            // Read once at each change of phase: before and after each
+            // plane's decode, and after the slice is written.
+            let mut lap = Lap::start();
+            work.open_slice(&mut lap);
+            let (z_from, z_to) = self.source_planes(oz);
+            for k in z_from..z_to {
+                // The step a superseded build still costs: one plane's decode
+                // per task running. `try_for_each` stops handing out slices
+                // at the first `Err`.
+                cancel.check()?;
+                work.read_plane(self, tiff, &mut slabs, oz, k, &mut lap)?;
+            }
+            work.close_slice(self, &mut slabs, oz, &mut lap);
+            anyhow::Ok(())
+        };
+        // A `SliceWork` lent to each rayon split for every output slice it
+        // builds and given back when it ends, so the build keeps one per
+        // thread running however finely rayon splits the slices — which for
+        // a cheap build is a split per slice, and so a `SliceWork` per slice
+        // if each split made its own. One in all without threads, where the
+        // same closure runs sequentially: identical output, just one core.
+        #[cfg(feature = "threads")]
+        let (result, works) = {
+            let idle = std::sync::Mutex::new(idle);
+            let result = tasks.into_par_iter().try_for_each_init(
+                || Lent::from(&idle, || self.new_work()),
+                |work, task| slice(work, task),
+            );
+            // Every split has ended and given its `SliceWork` back.
+            (result, idle.into_inner().unwrap_or_else(|e| e.into_inner()))
+        };
+        #[cfg(not(feature = "threads"))]
+        let (result, works) = {
+            let mut idle = idle;
+            let mut work = idle.pop().unwrap_or_else(|| self.new_work());
+            let result = tasks
+                .into_iter()
+                .try_for_each(|task| slice(&mut work, task));
+            (result, vec![work])
+        };
+        result.map(|()| works)
+    }
+}
+
+/// Build the 3D volume for `plan`, packed for upload, with what the build
+/// read and where its time went ([`BuildStats`]): a [`VolumeBuild`] given
+/// [`StepBudget::All`]. The depth axis is the whole frame axis in the
+/// ordinary case, or (4D, `slices > 1`) the Z axis at timepoint `plan.time`.
+/// All channels share the same reduction, the plan's strides (see
+/// [`choose_strides`]). `Ok(Err(why))` when it cannot be built: a plane does
+/// not decode, or there is no volume to build. [`Cancelled`] as
+/// [`VolumeBuild::step`] says.
+pub(crate) fn build_volume(
+    tiff: &TiffStack,
+    plan: &VolumePlan,
+    cancel: &CancelToken,
+) -> Result<Result<BuiltVolume, String>, Cancelled> {
+    let mut build = match VolumeBuild::new(tiff, plan) {
+        Ok(build) => build,
+        Err(why) => return Ok(Err(why)),
+    };
+    loop {
+        match build.step(tiff, cancel, StepBudget::All)? {
+            Step::Working => continue,
+            Step::Ready(built) => return Ok(Ok(built)),
+            Step::Failed(why) => return Ok(Err(why)),
+        }
+    }
 }
 
 /// How many IFDs `jobs` read: one per distinct IFD, as [`decode_jobs`] reads
@@ -711,6 +1086,114 @@ struct SliceWork {
     /// [`PackedVolume::finish_with`] stores every zero maximum as +0.0.
     bricks: BrickMaxima,
     tally: Tally,
+}
+
+impl SliceWork {
+    /// Start an output slice: none of its source planes added to its sums.
+    fn open_slice(&mut self, lap: &mut Lap) {
+        self.boxes.clear();
+        self.tally.reduce_encode += lap.lap();
+    }
+
+    /// Read source plane `k` of the depth, every channel's, for output
+    /// slice `oz`, whose slab of every packed texture is `slabs`: stored
+    /// straight into them at full size, added into the slice's sums when it
+    /// is reduced ([`close_slice`](Self::close_slice) stores those).
+    fn read_plane(
+        &mut self,
+        shape: &Shape,
+        tiff: &TiffStack,
+        slabs: &mut [&mut [u8]],
+        oz: u32,
+        k: u32,
+        lap: &mut Lap,
+    ) -> anyhow::Result<()> {
+        let SliceWork {
+            bufs,
+            scratch,
+            jobs,
+            boxes,
+            row,
+            bricks,
+            tally,
+        } = self;
+        // Depth index → (time, z): in 4D the depth is Z at the fixed
+        // timepoint; otherwise the depth index *is* the frame (time = k,
+        // z = 0). The IFD layout is time-major, then Z, then channel.
+        let (t, z) = match shape.time {
+            Some(time) => (time, k as usize),
+            None => (k as usize, 0),
+        };
+        let (width, height) = shape.src;
+        jobs.clear();
+        jobs.extend(shape.kinds.iter().enumerate().map(|(c, &kind)| {
+            let (ifd_idx, plane) = crate::dimensions::plane_index(shape.dims, shape.rgb, c, z, t);
+            ChannelJob {
+                channel: c,
+                ifd_idx,
+                plane,
+                kind,
+                rgb: shape.rgb,
+                width,
+                height,
+            }
+        }));
+        // A plane the file already holds as its texture wants it is read
+        // where it lies — in the mapping, for a file on disk — and the rest
+        // are decoded into this worker's buffers, which the planes before
+        // left the right size. A borrowed plane is not touched until it is
+        // encoded or averaged below, so the file's pages behind it are read
+        // in that lap, not this one.
+        let planes = decode_jobs(tiff, jobs, None, bufs, scratch)?;
+        tally.decode += lap.lap();
+        tally.ifd_reads += ifds(jobs);
+        tally.bytes_decoded += planes.decoded_bytes(bufs) as u64;
+        tally.bytes_borrowed += planes.borrowed_bytes() as u64;
+        let mut out = SliceOut {
+            layout: &shape.layout,
+            slabs,
+            z: oz,
+            row,
+            bricks,
+            limits: &shape.limits,
+        };
+        for (c, samples) in planes.views(bufs).enumerate() {
+            if shape.direct {
+                encode_slice(&mut out, c, samples, shape.affines[c]);
+            } else {
+                boxes.add(c, samples);
+            }
+        }
+        tally.reduce_encode += lap.lap();
+        Ok(())
+    }
+
+    /// End output slice `oz`, every source plane behind it read: a reduced
+    /// slice's averages stored into its `slabs`. Nothing to do at full size,
+    /// where each plane was stored as it was read.
+    fn close_slice(&mut self, shape: &Shape, slabs: &mut [&mut [u8]], oz: u32, lap: &mut Lap) {
+        if shape.direct {
+            return;
+        }
+        let (from, to) = shape.source_planes(oz);
+        let SliceWork {
+            boxes,
+            row,
+            bricks,
+            tally,
+            ..
+        } = self;
+        let mut out = SliceOut {
+            layout: &shape.layout,
+            slabs,
+            z: oz,
+            row,
+            bricks,
+            limits: &shape.limits,
+        };
+        boxes.write(&mut out, to - from, &shape.affines);
+        tally.reduce_encode += lap.lap();
+    }
 }
 
 /// A [`SliceWork`] lent to one rayon split, out of the ones not lent now, and
@@ -955,19 +1438,20 @@ fn add_runs<const S: usize, T: Copy>(out_row: &mut [f32], row: &[T], unit: impl 
 /// next build starts (`Unclaimed::Discard`): one builder never holds two.
 ///
 /// `new` returns `None` when the thread cannot start, and always without the
-/// `threads` feature; every build then runs synchronously through
-/// [`build_volume`].
-pub(crate) struct VolumeBuilder(LatestWorker<(u64, usize), VolumePlan, Option<BuiltVolume>>);
+/// `threads` feature; the view then steps a [`VolumeBuild`] itself, a share
+/// of it a sync.
+pub(crate) struct VolumeBuilder(
+    LatestWorker<(u64, usize), VolumePlan, Result<BuiltVolume, String>>,
+);
 
 impl VolumeBuilder {
     /// Spawn a worker over `stack` — the window's own, shared, so a stack held
     /// in memory (a plugin's result, an import, every file in a browser) gets
     /// one as well as a mapped file does. Returns `None` if the thread fails
-    /// to spawn — callers then build synchronously instead.
+    /// to spawn — callers then build on their own thread instead.
     pub(crate) fn new(stack: Arc<TiffStack>) -> Option<Self> {
-        // A failed build is published as `None` (the app marks the timepoint
-        // built anyway, so it doesn't retry every frame); a cancelled one is
-        // not published at all.
+        // A failed build is published with the reason, for the view to say
+        // and not ask again; a cancelled one is not published at all.
         let build = move |_: &(u64, usize), plan: VolumePlan, cancel: &CancelToken| {
             build_volume(&stack, &plan, cancel).ok()
         };
@@ -982,16 +1466,15 @@ impl VolumeBuilder {
         self.0.request((generation, plan.time), plan)
     }
 
-    /// Take the finished volume iff it matches `(generation, time)`; otherwise
+    /// Take the finished build iff it matches `(generation, time)`; otherwise
     /// leave the slot untouched (a newer build will replace it) and return
-    /// `None`. The outer `Option` is "is there a matching reply"; the inner one
-    /// is the build's own success.
-    #[allow(clippy::option_option)]
+    /// `None`. The `Result` is the build's own: the volume, or why there is
+    /// none.
     pub(crate) fn take_matching(
         &self,
         generation: u64,
         time: usize,
-    ) -> Option<Option<BuiltVolume>> {
+    ) -> Option<Result<BuiltVolume, String>> {
         self.0.take_if(|key| *key == (generation, time))
     }
 }

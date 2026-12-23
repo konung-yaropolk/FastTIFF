@@ -93,18 +93,27 @@ impl ViewerApp {
 
         // Until the first volume is built, show a black loading screen so
         // the heavy decode doesn't freeze on the previous view (`sync_gpu`
-        // defers the initial build until after this frame paints).
+        // defers the initial build until after this frame paints). A build
+        // that failed will not land: say so instead (the status line says
+        // why), and stop asking for frames to wait for it in.
         if !self.core.volume_built() {
+            let failed = self.core.volume_failed();
             ui.painter()
                 .rect_filled(panel_rect, 0.0, egui::Color32::BLACK);
             ui.painter().text(
                 panel_rect.center(),
                 egui::Align2::CENTER_CENTER,
-                "Loading 3D…",
+                if failed {
+                    "The 3D volume could not be built"
+                } else {
+                    "Loading 3D…"
+                },
                 egui::FontId::proportional(16.0),
                 egui::Color32::from_gray(150),
             );
-            ui.ctx().request_repaint();
+            if !failed {
+                ui.ctx().request_repaint();
+            }
             return;
         }
 

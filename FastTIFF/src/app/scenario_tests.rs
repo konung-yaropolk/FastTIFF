@@ -540,6 +540,57 @@ fn a_subsampled_volume_is_said_on_the_status_line() {
     assert!(!h.shows("3D: showing"), "{:?}", h.texts());
 }
 
+/// A volume that cannot be built — a plane of the stack does not decode —
+/// is said to have failed, over the 3D view and on the status line, with
+/// the decoder's reason, and the view stops asking for frames: it is not
+/// loading, and waiting for it would spin for ever.
+#[test]
+fn a_volume_that_cannot_be_built_is_said_and_not_waited_for() {
+    use fast_tiff_lib::{Compression, SampleType, TiffStack, TiffWriter, WriterOptions};
+    use fast_tiff_viewer::scivis_render::VolumeCaps;
+    let opts = WriterOptions::new(64, 48, SampleType::U16).compression(Compression::Lzw);
+    let mut writer = TiffWriter::new(std::io::Cursor::new(Vec::new()), opts).unwrap();
+    for f in 0..4u16 {
+        let plane: Vec<u16> = (0..64 * 48).map(|i| f * 1000 + i as u16).collect();
+        writer.write_frame_u16(&plane).unwrap();
+    }
+    let mut bytes = writer.finish().unwrap().into_inner();
+    // Frame 2's strips made garbage: the file opens and shows frame 1 in
+    // 2D, and no volume of it can be built.
+    let clean = TiffStack::from_bytes(bytes.clone()).unwrap();
+    let f = &clean.frames[2];
+    for s in 0..f.strip_offsets.len() {
+        let at = f.strip_offsets[s] as usize;
+        bytes[at..at + f.strip_byte_counts[s] as usize].fill(0xFF);
+    }
+    let caps = VolumeCaps {
+        max_3d_size: 2048,
+        unorm16: true,
+        float32: false,
+        half_floats: true,
+    };
+    let mut h = Headless::new(Target::Desktop)
+        .maximized(true)
+        .with_gpu(caps, None);
+    h.open_bytes(bytes, "garbled.tif");
+    h.settle();
+    h.click_text("3D");
+    h.run_until("the build to fail", |app| app.core.volume_failed());
+    h.settle();
+    assert!(
+        h.shows("The 3D volume could not be built"),
+        "{:?}",
+        h.texts()
+    );
+    assert!(
+        h.shows("3D: the volume could not be built"),
+        "{:?}",
+        h.texts()
+    );
+    assert!(!h.shows("Loading 3D"), "{:?}", h.texts());
+    assert!(!h.app.core.volume_built() && !h.app.core.volume_building());
+}
+
 // ----------------------------------------------------- the commands' order
 
 /// A wheel notch over the picture is queued by the canvas and applied at

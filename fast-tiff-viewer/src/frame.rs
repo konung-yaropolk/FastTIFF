@@ -157,7 +157,41 @@ pub struct VolumeInputs {
     /// lets a frontend tell that the user has taken the view back (it changed)
     /// and put the view back exactly as it was when the animation ends.
     pub pose: Option<Pose>,
+    /// How much of a volume build a sync may do on the frontend's own
+    /// thread, where there is no other thread to build it on (a browser),
+    /// in work units: reading a depth of the stack is one per 256 Ki samples
+    /// it reads, every channel's plane at that depth, and a slab of the mip
+    /// chain one per 1 Mi components it reads. A sync reads at least one
+    /// depth, every channel's, or builds one slice of the mip chain, whatever
+    /// this says: no number of units makes a sync read less than that. The
+    /// rest of the build waits for the syncs after, each asking for another
+    /// frame ([`SyncOutcome::needs_repaint`](crate::SyncOutcome)), so the
+    /// frames stay short while the volume is built rather than one taking all
+    /// of it. Ignored where the build runs on a thread of its own.
+    ///
+    /// [`BUILD_UNITS_PER_SYNC`] by default.
+    pub build_units: u32,
 }
+
+/// The default [`VolumeInputs::build_units`]: one 1024 x 1024 plane of one
+/// channel a sync, and more planes a sync where they are smaller.
+///
+/// Measured in Chromium 156 (WebGPU, a 16-thread desktop) entering 3D on
+/// 512 planes of 1024 x 1024 16-bit LZW, built to 512 x 1024 x 512: at
+/// this the frames of the build took a median of 19-20 ms and some 25 at
+/// the 95th percentile, none over 50 (the longest 47 ms in one run, the
+/// first, which plans the volume too, and 38 in another), and the volume
+/// came 7% later than when the whole build held the page in one 11-second
+/// task. At 8 units a frame took 38 ms, and the first, and the first of the
+/// mip chain, over 50: past what makes a page feel stuck, for 3% sooner.
+/// The frame the volume lands in is longer, 0.25-0.33 s on that stack, most
+/// of it handing the volume to the GPU.
+///
+/// A depth is read whole whatever it costs, so larger planes or more
+/// channels give longer frames than these: a 2048 x 2048 plane (16 units),
+/// or two channels of 1024 x 1024 (8), is a frame four or two times as long,
+/// until a step can read part of a depth.
+pub const BUILD_UNITS_PER_SYNC: u32 = 4;
 
 impl Default for VolumeInputs {
     /// A sharp, unturned view the size of a common screen, on a screen of
@@ -169,6 +203,7 @@ impl Default for VolumeInputs {
             downscale: 1,
             screen: PhysicalPx::UNKNOWN,
             pose: None,
+            build_units: BUILD_UNITS_PER_SYNC,
         }
     }
 }

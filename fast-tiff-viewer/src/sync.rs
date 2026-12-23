@@ -27,12 +27,12 @@ use crate::frame::{FrameInputs, ImageInputs, VolumeInputs};
 use crate::histogram::{self, Binning, HistogramSource};
 use crate::notice::{Notice, Notices, VolumeNote};
 use crate::prefetch::{build_jobs, decode_jobs, ChannelJob, Decoded, PrefetchResult, Samples};
-use crate::residency::{Planned, Residency, VolumeResidency};
+use crate::residency::{InlineBuild, Planned, Residency, VolumeResidency};
 use crate::roi::{self, Roi, Serving};
 use crate::viewer::{DecodeMode, ViewMode, Viewer, VolumeSettings};
-use crate::volume::{ReductionCause, VolumePlan};
+use crate::volume::{ReductionCause, Step, StepBudget, VolumeBuild, VolumePlan};
 use crate::window;
-use crate::worker::CancelToken;
+use crate::worker::{CancelToken, Cancelled};
 use scivis_render::{
     ChannelKind, ChannelUniform, ImageRenderer, VolumeCaps, VolumeRenderer, MAX_CHANNELS,
 };
@@ -248,11 +248,14 @@ impl Viewer {
             // and a volume build wants every byte it can get. Same argument as
             // cutting the band-cache budget once the window worker starts.
             residency.overview = None;
+            // The clock moving the frame on, rather than the user's hand.
+            let playing = self.playback.playing && !self.playback.scrubbing;
             outcome.needs_repaint = sync_volume(
                 loaded,
                 &self.volume,
                 &inputs.volume,
                 self.vram_share,
+                playing,
                 &mut residency.volume,
                 renderer,
                 &mut self.notices,
@@ -1125,11 +1128,29 @@ fn write_texture<R: ImageRenderer>(
 
 /// A percentage change only requires decoding again if it changes the
 /// actual resolution. A worker result from the old plan must be replaced.
+///
+/// What is up must be of this generation and of the new plan's size; a
+/// build under way, on the thread or on this one (paused there included),
+/// must be to the same strides as the new plan's, or it would land a volume
+/// of the old one. Built to the same strides it is the same volume, and
+/// kept: thrown away, a build without threads loses every sync it has had
+/// (a whole volume's in a browser is some seconds). With nothing up and
+/// nothing under way there is nothing to keep, and the generation moves, as
+/// a failure is then tried again under the new limit.
 fn volume_still_fits(res: &VolumeResidency, planned: &Planned, fits: bool) -> bool {
-    res.requested.is_none()
-        && res.uploaded_generation == Some(res.generation)
-        && fits
-        && res.uploaded_dims == Some(planned.reduction.dims)
+    let building = res.requested.is_some() || res.inline.is_some();
+    let up = match res.uploaded_generation {
+        Some(generation) => {
+            generation == res.generation && res.uploaded_dims == Some(planned.reduction.dims)
+        }
+        None => building,
+    };
+    let same = |old: &Planned| {
+        old.reduction.strides == planned.reduction.strides
+            && old.reduction.dims == planned.reduction.dims
+    };
+    let under_way = !building || res.planned.as_ref().is_some_and(same);
+    fits && up && under_way
 }
 
 /// 3D path: make sure the volume textures hold the current timepoint, then push
@@ -1143,11 +1164,18 @@ fn volume_still_fits(res: &VolumeResidency, planned: &Planned, fits: bool) -> bo
 /// case (`slices > 1`) the volume depth is Z at the current frame_index (time),
 /// so playback animates the volume through time; otherwise the frame axis *is*
 /// the depth and `time` stays 0.
+///
+/// Where there is no thread to build on (a browser), or it has died, the build
+/// is stepped here instead, [`VolumeInputs::build_units`] of it a sync, and
+/// lands the same way some syncs later. While the movie is `playing` it
+/// moves on faster than a timepoint is built here: see [`step_inline`].
+#[allow(clippy::too_many_arguments)]
 fn sync_volume<R: VolumeRenderer>(
     loaded: &mut Document,
     view: &VolumeSettings,
     inputs: &VolumeInputs,
     share: roi::VramShare,
+    playing: bool,
     res: &mut VolumeResidency,
     renderer: &mut R,
     notices: &mut Notices,
@@ -1155,8 +1183,7 @@ fn sync_volume<R: VolumeRenderer>(
     let mut needs_repaint = false;
     // Whether a volume built widened a track or a measured range.
     let mut widened = false;
-    let is_4d = loaded.display.dims().slices > 1;
-    let time = if is_4d { loaded.frame() } else { 0 };
+    let time = volume_time(loaded);
 
     let generation = res.generation;
     // In a browser the GPU can refuse a volume after its upload returned (see
@@ -1174,7 +1201,29 @@ fn sync_volume<R: VolumeRenderer>(
         needs_repaint = true;
     }
 
-    if res.built_frame != Some(time) {
+    // A failure is of the timepoint it was on show for: another timepoint is
+    // built as usual, and the failed one is tried again, once, when it is
+    // back on show, as any timepoint left and come back to is built again.
+    if res.failed.is_some_and(|failed| failed != time) {
+        res.failed = None;
+    }
+    // Not wanted while it is up, or while its build has failed (said once,
+    // and not asked for again on every frame).
+    if res.built_frame == Some(time) || res.failed == Some(time) {
+        // Back on such a timepoint before the build of the one left for it
+        // landed: that build is not waited for, or a frontend waiting for
+        // builds to end (an animation) would wait for ever. The thread
+        // finishes it and keeps it for when its timepoint is back. Here it
+        // is let go of, and its memory with it, unless the movie is playing
+        // on to its timepoint, where it goes on from where it stopped (see
+        // `step_inline`).
+        if res.requested.is_some_and(|(_, of)| of != time) {
+            res.requested = None;
+        }
+        if !playing {
+            res.inline = None;
+        }
+    } else {
         // Planned once a generation, not once a frame or a build: the driver
         // is asked what is free (it can cost a system call or two), and the
         // reduction worked out, before the first build is asked for. Every
@@ -1199,27 +1248,18 @@ fn sync_volume<R: VolumeRenderer>(
             )));
             return false;
         }
-        let plan = plan_volume(loaded, caps, time, planned.reduction.strides);
+        let strides = planned.reduction.strides;
+        // What was built, and the timepoint it is of.
+        let mut landed = None;
         let mut handled = false;
         // Started on first 3D use, over the same stack as the window — so a
         // stack held in memory gets one too.
-        if let Some(builder) = loaded.services.start_volume_builder(&loaded.tiff) {
+        loaded.services.start_volume_builder(&loaded.tiff);
+        if let Some(builder) = &loaded.services.volume_builder {
             if let Some(built) = builder.take_matching(res.generation, time) {
-                let generation = res.generation;
-                if let Some(volume) = built {
-                    log_build(&volume, time);
-                    widened |= widen_to_volume(&mut loaded.display, &volume.packed);
-                    upload_volume(renderer, &volume.packed, res, notices);
-                }
-                // Mark built even on failure so we don't retry every frame (the
-                // canvas just stays black) — unless the upload ran out of
-                // memory and started a smaller rebuild, a new generation.
-                if res.generation == generation {
-                    res.built_frame = Some(time);
-                    res.requested = None;
-                }
+                landed = Some((built, time));
                 handled = true;
-            } else if builder.request(res.generation, plan.clone()) {
+            } else if builder.request(res.generation, plan_volume(loaded, caps, time, strides)) {
                 // Asked every frame until it is answered: a repeat of the
                 // request in flight is one lock and changes nothing, and it is
                 // what notices the worker has died.
@@ -1230,19 +1270,25 @@ fn sync_volume<R: VolumeRenderer>(
                 handled = true;
             }
             // Refused: the worker died (a build panicked, this one included),
-            // so fall through to the synchronous build.
+            // so fall through to building it here.
         }
         if !handled {
-            let generation = res.generation;
-            let inline = CancelToken::never();
-            if let Ok(Some(volume)) = crate::volume::build_volume(&loaded.tiff, &plan, &inline) {
-                log_build(&volume, time);
-                widened |= widen_to_volume(&mut loaded.display, &volume.packed);
-                upload_volume(renderer, &volume.packed, res, notices);
+            let units = inputs.build_units;
+            let (step, of) = step_inline(loaded, res, caps, strides, time, playing, units);
+            match step {
+                Step::Working => {
+                    res.requested = Some((res.generation, of));
+                    needs_repaint = true;
+                }
+                Step::Ready(volume) => landed = Some((Ok(volume), of)),
+                Step::Failed(why) => landed = Some((Err(why), of)),
             }
-            if res.generation == generation {
-                res.built_frame = Some(time);
-            }
+        }
+        if let Some((built, of)) = landed {
+            widened |= land(renderer, &mut loaded.display, built, of, res, notices);
+            // A timepoint the movie has played on from: the one on show
+            // is built next.
+            needs_repaint |= of != time;
         }
     }
 
@@ -1261,6 +1307,111 @@ fn sync_volume<R: VolumeRenderer>(
     // A rebuild started this frame (the GPU ran out of memory): its loading
     // and its result need frames of their own, wherever the view is.
     needs_repaint || res.generation != generation
+}
+
+/// The timepoint `loaded`'s volume is of: the one on screen of a 4D stack,
+/// whose depth is Z, and `0` otherwise, where the depth is the frame axis.
+pub(crate) fn volume_time(loaded: &Document) -> usize {
+    if loaded.display.dims().slices > 1 {
+        loaded.frame()
+    } else {
+        0
+    }
+}
+
+/// `units` more of a volume build on this thread, and the timepoint it is
+/// of: of the build the residency holds when it is of this generation and
+/// of timepoint `time`, else of a new one of `time`, to `strides` on a
+/// renderer with `caps`, in its place. A step through time leaves the last
+/// timepoint's half-built volume, as the background builder does (latest
+/// wins).
+///
+/// Except while the movie is `playing`. The clock moves on faster than a
+/// timepoint is built here (at least a depth of every channel a sync), and
+/// a build replaced at every step would never land: the view would stay on
+/// the last timepoint built while the frame counter ran on. So the build
+/// under way is finished first, whichever timepoint is on show by then, and
+/// lands as the one it is of; the timepoint then on show is built next. The
+/// view moves through time a build at a time, as it did when each was built
+/// in one sync, but without the page freezing for each.
+fn step_inline(
+    loaded: &Document,
+    res: &mut VolumeResidency,
+    caps: VolumeCaps,
+    strides: (u32, u32, u32),
+    time: usize,
+    playing: bool,
+    units: u32,
+) -> (Step, usize) {
+    let generation = res.generation;
+    let resume = |key: (u64, usize)| key.0 == generation && (key.1 == time || playing);
+    let inline = match &mut res.inline {
+        Some(inline) if resume(inline.key) => inline,
+        slot => {
+            // Let go of the one it replaces first: both at once would be
+            // twice the memory.
+            *slot = None;
+            let plan = plan_volume(loaded, caps, time, strides);
+            match VolumeBuild::new(&loaded.tiff, &plan) {
+                Ok(build) => slot.insert(InlineBuild {
+                    key: (generation, time),
+                    build,
+                }),
+                Err(why) => return (Step::Failed(why), time),
+            }
+        }
+    };
+    let of = inline.key.1;
+    let step = inline.build.step(
+        &loaded.tiff,
+        &CancelToken::never(),
+        StepBudget::Units(units),
+    );
+    let done = match step {
+        Ok(Step::Working) => return (Step::Working, of),
+        Ok(done) => done,
+        Err(Cancelled) => Step::Failed("the volume build was cancelled".into()),
+    };
+    // Done with, either way.
+    res.inline = None;
+    (done, of)
+}
+
+/// A build of timepoint `time` has finished: upload what it built, and
+/// record it as built, or say why there is nothing, and record that, so that
+/// it is not asked for again until something changes. True when the
+/// volume's brightest voxels widened a channel's slider track, a change the
+/// panels have to be drawn again to show.
+fn land<R: VolumeRenderer>(
+    renderer: &mut R,
+    display: &mut Display,
+    built: Result<crate::volume::BuiltVolume, String>,
+    time: usize,
+    res: &mut VolumeResidency,
+    notices: &mut Notices,
+) -> bool {
+    let generation = res.generation;
+    res.requested = None;
+    match built {
+        Ok(volume) => {
+            log_build(&volume, time);
+            let widened = widen_to_volume(display, &volume.packed);
+            upload_volume(renderer, &volume.packed, res, notices);
+            // Built, unless the upload ran out of memory and started a
+            // smaller rebuild, a new generation. An upload that failed
+            // another way is marked built all the same, so it is not retried
+            // every frame; what was said of it stands.
+            if res.generation == generation {
+                res.built_frame = Some(time);
+            }
+            widened
+        }
+        Err(why) => {
+            notices.set(Notice::Volume(VolumeNote::Failed(why)));
+            res.failed = Some(time);
+            false
+        }
+    }
 }
 
 /// This frame's ray-march params: the camera, and each channel's window,
@@ -1531,6 +1682,12 @@ fn upload_volume<R: VolumeRenderer>(
             res.uploaded_generation = Some(res.generation);
             res.uploaded_dims = Some(volume.layout.dims);
             notices.volume_uploaded();
+            // A note that this volume is subsampled, said when it was planned,
+            // may since have given way to one that another timepoint could not
+            // be built, which the upload just cleared: said again.
+            if let Some(planned) = res.planned {
+                notices.volume_planned(planned.reduction);
+            }
         }
         Err(e @ scivis_render::VolumeUploadError::OutOfMemory(_)) => {
             out_of_memory(res, notices, &e, volume.layout.total_bytes());

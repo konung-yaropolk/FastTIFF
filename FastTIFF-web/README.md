@@ -13,10 +13,15 @@ Needs a current browser with WebGPU or WebGL2 (Chrome/Edge 113+, Firefox 141+).
 
 > **Worth knowing before you rely on it:** the whole file is held in memory (no
 > `mmap` in a browser), so file size is capped by wasm's 32-bit address space —
-> comfortable up to a few hundred MB, not multi-GB. And with no threads, volume
-> building runs inline and **freezes the page** while "Building the volume…" is
-> up; read-ahead decoding and parallel decode don't run either. Ray-marching is
-> GPU work and stays fast once built. ZSTD-compressed stacks can't be opened.
+> comfortable up to a few hundred MB, not multi-GB. And with no threads, the 3D
+> volume is built on the page's own thread, one source plane (every channel's)
+> a frame, more for small planes: the page stays responsive, but the build runs
+> at one core's speed and only while the page is in view, and handing the
+> finished volume to the GPU is one longer pause. Planes larger than about a
+> megapixel still make longer frames, and 4D playback in 3D moves at the speed
+> the volumes build. Read-ahead decoding and parallel decode don't run either.
+> Ray-marching is GPU work and stays fast once built. ZSTD-compressed stacks
+> can't be opened.
 > See the [browser limitations](../TECHNICAL.md#browser-limitations) for details.
 
 ```text

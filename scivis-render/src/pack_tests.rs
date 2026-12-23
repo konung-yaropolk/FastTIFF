@@ -857,3 +857,88 @@ fn a_zero_maximum_is_always_positive_zero() {
         }
     }
 }
+
+/// A mip chain built a slab at a time is the one `finish` builds, to the
+/// byte, however small the slabs: one slice a step, a few, or a step that
+/// takes the rest of a level after some slices were built — for every
+/// format, one, two and four components a texture, two textures, odd sizes,
+/// a volume one slice deep and one of a single voxel, which has no mip chain
+/// to build. Each step builds at least one slice, reads no more than it was
+/// given unless that one slice needs more (and then reads what the cursor
+/// said it would), and none goes past what the cursor says is done.
+#[test]
+fn a_mip_chain_built_a_slab_at_a_time_is_the_whole_ones() {
+    let mut rng = XorShift(0x5EED_0001);
+    for format in [
+        TexelFormat::Unorm8,
+        TexelFormat::Unorm16,
+        TexelFormat::Float16,
+        TexelFormat::Float32,
+    ] {
+        for dims in [(33, 17, 19), (40, 20, 1), (9, 2, 30), (1, 1, 1)] {
+            for channels in [1usize, 2, 3, 6] {
+                let voxels = (dims.0 * dims.1 * dims.2) as usize;
+                let data: Vec<Vec<u8>> = (0..channels)
+                    .map(|_| random_channel(VolumeKind::F32, voxels, &mut rng, None))
+                    .collect();
+                let input: Vec<(VolumeKind, &[u8])> = data
+                    .iter()
+                    .map(|d| (VolumeKind::F32, d.as_slice()))
+                    .collect();
+                let whole = PackedVolume::from_channels(dims, &input, format);
+                let layout = &whole.layout;
+                // What a slice of level 1 reads of level 0, a component a
+                // texel.
+                let (w1, h1, _) = layout.level_dims(0);
+                let per_slice = 2 * w1 as u64 * h1 as u64;
+                for (what, budget, rest_after) in [
+                    ("a slice a step", Some(1), None),
+                    ("three slices a step", Some(3 * 4 * per_slice), None),
+                    ("the rest after two steps", Some(1), Some(2)),
+                ] {
+                    let mut stepped = PackedVolume::new(layout.clone());
+                    for (a, b) in stepped.levels.iter_mut().zip(&whole.levels) {
+                        a[0] = b[0].clone();
+                    }
+                    stepped.set_bricks(whole.bricks.clone());
+                    let mut at = MipCursor::default();
+                    let mut steps = 0;
+                    while !at.done(layout) {
+                        let budget = if rest_after.is_some_and(|n| steps >= n) {
+                            None
+                        } else {
+                            budget
+                        };
+                        let before = at;
+                        let least = at.next_reads(layout);
+                        let read = stepped.mip_step(&mut at, budget);
+                        assert_ne!(at, before, "{what}: a step builds something");
+                        assert!(
+                            read >= least && read.is_multiple_of(least),
+                            "{what}: whole slices"
+                        );
+                        if let Some(n) = budget {
+                            assert!(read <= n.max(least), "{what}: {read} read for {n}");
+                        }
+                        steps += 1;
+                    }
+                    assert_eq!(stepped.mip_step(&mut at, budget), 0, "nothing left");
+                    assert_eq!(at.next_reads(layout), 0);
+                    stepped.check().expect("complete");
+                    assert_same_volume(
+                        &stepped,
+                        &whole,
+                        &format!("{what}: {format:?}, {dims:?}, {channels} channels"),
+                    );
+                    let levels = layout.levels as usize - 1;
+                    if levels == 0 {
+                        assert_eq!(steps, 0, "a single voxel has no mip chain");
+                    } else if budget == Some(1) && rest_after.is_none() {
+                        let slices: u32 = (1..layout.levels).map(|l| layout.level_dims(l).2).sum();
+                        assert_eq!(steps, slices as usize * layout.textures.len(), "{what}");
+                    }
+                }
+            }
+        }
+    }
+}

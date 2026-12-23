@@ -60,15 +60,33 @@ desktop does in the background all happen inline on one core:
 - *Read-ahead decoding* is gone. Scrubbing an uncompressed stack is barely
   affected (decoding is a zero-copy borrow either way), but a compressed one is
   noticeably slower because each frame decodes on demand.
-- *Volume building is synchronous.* On the desktop a worker thread assembles the
-  3D volume while the UI stays live; in the browser the page **freezes** during
-  "Building the volume…", and again on every timepoint step of a 4D stack.
+- *Volume building runs on the page's own thread.* On the desktop a worker
+  thread assembles the 3D volume across cores while the UI stays live; in the
+  browser it is built a step a frame, each step at least one depth of the
+  stack, every channel's plane at it (one 1024 x 1024 plane of one channel:
+  frames of some 20 ms on a desktop). So the page stays live, but the build
+  runs at one core's speed, and handing the finished volume to the GPU is
+  still one longer frame (a quarter to a third of a second for a volume of
+  600 MB). A step does not split a depth yet, so planes larger than about a
+  megapixel, or several channels, make every frame of the build longer: a
+  2048 x 2048 plane about four times, two channels of 1024 x 1024 twice.
+  - It is built only while the page draws: a step per frame drawn, and a
+    browser stops drawing a page in a background tab and slows it for a
+    hidden or covered window. The build pauses there, and goes on when the
+    page is back in view.
+  - 4D playback in 3D moves at the speed volumes build. Each timepoint's
+    volume is built when it comes on show. Stepped by hand, the latest
+    timepoint's build replaces the one under way; while the movie plays,
+    the build under way is finished and shown first, and the timepoint on
+    show by then is built next. So the 3D view moves through time a build
+    at a time, skipping the timepoints the clock passed meanwhile, while
+    the frame counter runs at the movie's rate.
 - *Parallel decode* never engages, so wide 32-/64-bit frames take the
   single-core path.
 
 Ray-marching itself is GPU work and stays fast once the volume is built — it's
-getting there that's slower. A large 3D stack can take several seconds and a
-visible stall.
+getting there that's slower. A large 3D stack can take several seconds to
+appear.
 
 **ZSTD-compressed stacks won't open.** The ZSTD codec is a C library that can't
 be built for this target. LZW, Deflate, PackBits and uncompressed all work; a
@@ -83,7 +101,8 @@ file" to get the dialog back), and the name is taken from what the window is
 showing. And the whole file is assembled in memory instead of streamed, so
 saving peaks at roughly the stack's own size on top of what is already loaded,
 against the 4 GB ceiling above — and the page freezes while it encodes, for the
-same no-threads reason the volume builder does. Plugin **exporters** (PNG, JPEG, GIF and
+same no-threads reason: with no worker to hand it to, it encodes on the page's
+own thread. Plugin **exporters** (PNG, JPEG, GIF and
 anything a `.dll` adds) are desktop-only: an exporter's contract is that it
 writes the file itself, given a path, and there is no path to give it.
 

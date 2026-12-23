@@ -120,7 +120,10 @@ pub enum VolumeNote {
     /// Not even the smallest volume fits, for the reason given: nothing is
     /// shown. Until a volume is uploaded, or another is to be built.
     NoRoom(String),
-    /// The upload failed another way, for the reason given. Likewise.
+    /// The volume could not be built (a plane of it does not decode), or its
+    /// upload failed another way than for want of memory, for the reason
+    /// given: nothing is shown of it. Until a volume is uploaded, or another
+    /// is to be built.
     Failed(String),
     /// The volume is planned smaller than the screen could show, to fit the
     /// GPU's memory or its 3D textures ([`ReductionCause::worth_a_notice`]):

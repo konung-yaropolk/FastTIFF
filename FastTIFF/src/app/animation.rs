@@ -260,6 +260,10 @@ pub(super) struct Frame<'a> {
     pub(super) pressed: bool,
     /// Whether the volume is built and the view has been drawn at least once.
     pub(super) ready: bool,
+    /// Whether the volume could not be built
+    /// ([`Viewer::volume_failed`](fast_tiff_viewer::Viewer::volume_failed)):
+    /// it will never be ready.
+    pub(super) failed: bool,
     /// The size a movie of the view would be now (see [`movie_size`]).
     pub(super) movie_size: Option<(u32, u32)>,
     /// Whether an off-screen render is still on its way back, so another
@@ -314,6 +318,11 @@ impl Running {
         }
         if f.generation != self.generation {
             return Step::End(Ended::StackChanged);
+        }
+        if f.failed {
+            // Waiting for it would wait for ever, a recording a frame at a
+            // time as fast as frames come.
+            return Step::End(Ended::Failed("the 3D volume could not be built".into()));
         }
         if f.pressed || self.mark.moved(f.camera) {
             return Step::End(Ended::Interacted);
@@ -1010,6 +1019,7 @@ impl super::ViewerApp {
             camera: &self.core.volume.cam,
             pressed,
             ready,
+            failed: self.core.volume_failed(),
             movie_size: movie,
             capture_busy: self.animation.capture.in_flight,
             shot,

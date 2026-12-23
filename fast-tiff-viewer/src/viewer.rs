@@ -723,9 +723,27 @@ impl Viewer {
         self.residency.volume.reduction_for(layout)
     }
 
-    /// Whether a volume build has been asked for and not yet landed.
+    /// Whether a volume build has been asked for and not yet landed: on its
+    /// background thread, or, where there is none, a share of it in each
+    /// [`sync`](Self::sync).
     pub fn volume_building(&self) -> bool {
         self.residency.volume.requested.is_some()
+    }
+
+    /// Whether the volume of the timepoint on show could not be built — a
+    /// plane of it does not decode, say. Why is among the
+    /// [`notices`](Self::notices) ([`VolumeNote::Failed`](crate::VolumeNote)).
+    /// It is not asked for again while that timepoint stays on show, unless
+    /// the axes are reassigned or the VRAM limit changed, so a frontend
+    /// waiting for it to be [built](Self::volume_built) should stop: it will
+    /// not be.
+    pub fn volume_failed(&self) -> bool {
+        self.document.as_ref().is_some_and(|s| {
+            let time = crate::sync::volume_time(s);
+            self.residency
+                .volume
+                .failed_for(s.display.revision().layout, time)
+        })
     }
 
     /// Which volume the 3D view is of: moves when a new document is opened or its

@@ -108,7 +108,7 @@ fn the_newest_of_several_requests_is_the_one_answered() {
         answer = builder.take_matching(3, 0);
         answer.is_some()
     });
-    assert!(answer.flatten().is_some(), "and it built");
+    assert!(matches!(answer, Some(Ok(_))), "and it built");
     assert!(builder.take_matching(1, 0).is_none());
     assert!(builder.take_matching(2, 0).is_none());
 }
@@ -159,6 +159,291 @@ fn tiny_tiff() -> Vec<u8> {
     .expect("writer");
     w.write_frame_bytes(&[0u8; 4]).expect("frame");
     w.finish().expect("finish").into_inner()
+}
+
+// ------------------------------------------------------------- in steps
+
+/// A document of `channels` channels by `slices` by `frames` of `w` x `h`
+/// samples of `ty`, every sample a different value of the type (negative
+/// ones for a signed type, and NaN and the infinities among a float's), as
+/// a frontend opens it.
+fn document_of(
+    ty: fast_tiff_lib::SampleType,
+    (w, h): (u32, u32),
+    (channels, slices, frames): (u32, u32, u32),
+) -> crate::Document {
+    use fast_tiff_lib::{SampleType, StackMetaWrite, TiffWriter, WriterOptions};
+    let opts = WriterOptions::new(w, h, ty)
+        .metadata(StackMetaWrite::new(channels as usize, slices as usize));
+    let mut wr = TiffWriter::new(std::io::Cursor::new(Vec::new()), opts).expect("writer");
+    for p in 0..channels * slices * frames {
+        let hash = |i: u32| {
+            let mut x = p.wrapping_mul(7919) ^ i.wrapping_mul(2_654_435_761) ^ 0x9E37_79B9;
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            x
+        };
+        let bytes: Vec<u8> = (0..w * h)
+            .flat_map(|i| {
+                let r = hash(i);
+                match ty {
+                    SampleType::U8 => vec![r as u8],
+                    SampleType::U16 => (r as u16).to_ne_bytes().to_vec(),
+                    SampleType::I16 => (r as i16).to_ne_bytes().to_vec(),
+                    _ => match r % 37 {
+                        0 => f32::NAN,
+                        1 => f32::INFINITY,
+                        2 => f32::NEG_INFINITY,
+                        _ => (r >> 8) as f32 / 4096.0 - 1000.0,
+                    }
+                    .to_ne_bytes()
+                    .to_vec(),
+                }
+            })
+            .collect();
+        wr.write_frame_bytes(&bytes).expect("frame");
+    }
+    let bytes = wr.finish().expect("finish").into_inner();
+    crate::Document::from_bytes(bytes, "stack.tif".into(), false).expect("opens")
+}
+
+/// The plan the view makes of `doc`'s timepoint `time` on a device that
+/// stores `caps`, in `budget` bytes.
+fn plan_of(
+    doc: &crate::Document,
+    caps: scivis_render::VolumeCaps,
+    budget: usize,
+    time: usize,
+) -> VolumePlan {
+    let view = crate::VolumeSettings::default();
+    let inputs = crate::VolumeInputs::default();
+    let reduction = crate::sync::plan_reduction(doc, caps, budget, &view, &inputs);
+    crate::sync::plan_volume(doc, caps, time, reduction.strides)
+}
+
+/// Step `build` with `units` until it is no longer working, finishing it
+/// with [`StepBudget::All`] after `then_all` steps if that is given. The
+/// volume, how many steps it took, and the IFDs each step read.
+fn stepped(
+    tiff: &TiffStack,
+    mut build: VolumeBuild,
+    units: u32,
+    then_all: Option<usize>,
+) -> (BuiltVolume, usize, Vec<u64>) {
+    let mut reads = Vec::new();
+    loop {
+        let before = build.stats().ifd_reads;
+        let budget = match then_all {
+            Some(n) if reads.len() >= n => StepBudget::All,
+            _ => StepBudget::Units(units),
+        };
+        let step = build
+            .step(tiff, &CancelToken::never(), budget)
+            .expect("not cancelled");
+        match step {
+            Step::Working => reads.push(build.stats().ifd_reads - before),
+            Step::Ready(built) => {
+                reads.push(built.stats.ifd_reads - before);
+                return (built, reads.len(), reads);
+            }
+            Step::Failed(why) => panic!("failed: {why}"),
+        }
+        assert!(reads.len() < 100_000, "never finished");
+    }
+}
+
+/// Every byte of every level of every texture, and the bits of every brick
+/// maximum, the same.
+fn assert_same_bits(a: &PackedVolume, b: &PackedVolume, what: &str) {
+    assert_eq!(a.layout, b.layout, "{what}: layout");
+    for (t, (la, lb)) in a.levels.iter().zip(&b.levels).enumerate() {
+        assert_eq!(la.len(), lb.len(), "{what}: levels of texture {t}");
+        for (level, (da, db)) in la.iter().zip(lb).enumerate() {
+            if let Some(i) = da.iter().zip(db).position(|(x, y)| x != y) {
+                panic!("{what}: texture {t}, level {level} differs first at byte {i}");
+            }
+        }
+    }
+    let bits =
+        |b: &BrickMaxima| -> Vec<u32> { b.max.iter().flatten().map(|m| m.to_bits()).collect() };
+    assert_eq!(a.bricks.dims, b.bricks.dims, "{what}: brick grid");
+    assert_eq!(bits(&a.bricks), bits(&b.bricks), "{what}: brick maxima");
+}
+
+/// A build stepped a unit at a time, a few units at a time, or some steps
+/// and then the rest in one go, builds the volume the whole build does, to
+/// the bit, and reads and decodes as much: for 8- and 16-bit, signed 16-bit
+/// and float stacks, two channels, at full size and reduced, unorm and half
+/// and full float texels, through the frame axis and through Z at a
+/// timepoint of a 4D stack. A step of one unit reads one plane of every
+/// channel, or builds a slab of the mip chain and reads nothing.
+#[test]
+fn a_build_in_steps_is_the_whole_build_to_the_bit() {
+    use fast_tiff_lib::SampleType;
+    let full = scivis_render::VolumeCaps {
+        max_3d_size: 2048,
+        unorm16: true,
+        float32: true,
+        half_floats: false,
+    };
+    let halves = scivis_render::VolumeCaps {
+        max_3d_size: 2048,
+        unorm16: false,
+        float32: false,
+        half_floats: false,
+    };
+    for ty in [
+        SampleType::U8,
+        SampleType::U16,
+        SampleType::I16,
+        SampleType::F32,
+    ] {
+        // Through the frame axis, and through Z at the second timepoint.
+        for (shape, time) in [((2, 1, 37), 0), ((2, 19, 2), 1)] {
+            let doc = document_of(ty, (37, 21), shape);
+            for caps in [full, halves] {
+                let whole_plan = plan_of(&doc, caps, usize::MAX, time);
+                assert_eq!(whole_plan.strides, (1, 1, 1));
+                let whole = build_volume(&doc.tiff, &whole_plan, &CancelToken::never())
+                    .expect("not cancelled")
+                    .expect("built");
+                let bytes = whole.packed.layout.total_bytes();
+                let reduced_plan = plan_of(&doc, caps, bytes / 5, time);
+                assert_ne!(reduced_plan.strides, (1, 1, 1));
+                for plan in [whole_plan, reduced_plan] {
+                    let what = format!("{ty:?} {shape:?} at {time}, {caps:?}, {:?}", plan.strides);
+                    let want = build_volume(&doc.tiff, &plan, &CancelToken::never())
+                        .expect("not cancelled")
+                        .expect("built");
+                    let depth = if shape.1 > 1 { shape.1 } else { shape.2 };
+                    for (units, then_all) in [(1, None), (3, None), (1, Some(5)), (1, Some(60))] {
+                        let what = format!("{what}, {units} a step, then all after {then_all:?}");
+                        let build = VolumeBuild::new(&doc.tiff, &plan).expect("a volume");
+                        let (got, steps, reads) = stepped(&doc.tiff, build, units, then_all);
+                        assert_same_bits(&got.packed, &want.packed, &what);
+                        let counts =
+                            |s: &BuildStats| (s.ifd_reads, s.bytes_decoded, s.bytes_borrowed);
+                        assert_eq!(counts(&got.stats), counts(&want.stats), "{what}");
+                        assert_eq!(got.stats.ifd_reads, 2 * depth as u64, "{what}");
+                        if units == 1 && then_all.is_none() {
+                            // Every plane a step of its own, every slab of
+                            // the mip chain too.
+                            assert!(reads.iter().all(|&r| r == 0 || r == 2), "{what}: {reads:?}");
+                            assert_eq!(
+                                reads.iter().filter(|&&r| r == 2).count(),
+                                depth as usize,
+                                "{what}"
+                            );
+                            assert!(steps > depth as usize, "{what}: the mip chain took steps");
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A source plane costs a unit per [`UNIT_SAMPLES`] samples, every
+/// channel's: a step of `n` units reads as many planes as fit in `n`, and
+/// one at least, however large. A plane of three channels of 512 x 512
+/// samples is three units: a step of seven units reads two of them, one of
+/// two units reads one.
+#[test]
+fn a_step_reads_the_planes_its_units_pay_for_and_one_at_least() {
+    use fast_tiff_lib::SampleType;
+    let doc = document_of(SampleType::U8, (512, 512), (3, 1, 6));
+    let caps = scivis_render::VolumeCaps {
+        max_3d_size: 2048,
+        unorm16: true,
+        float32: true,
+        half_floats: false,
+    };
+    let plan = plan_of(&doc, caps, usize::MAX, 0);
+    let build = VolumeBuild::new(&doc.tiff, &plan).expect("a volume");
+    assert_eq!(build.shape.read_cost, 3);
+    for (units, per_step) in [(7, 6), (2, 3), (1, 3), (9, 9)] {
+        let build = VolumeBuild::new(&doc.tiff, &plan).expect("a volume");
+        let (_, _, reads) = stepped(&doc.tiff, build, units, None);
+        let planes: Vec<u64> = reads.iter().copied().filter(|&r| r > 0).collect();
+        assert!(
+            planes.iter().all(|&r| r <= per_step),
+            "{units} units: {reads:?}"
+        );
+        assert_eq!(planes[0], per_step, "{units} units: {reads:?}");
+        assert_eq!(planes.iter().sum::<u64>(), 18, "every plane read once");
+    }
+}
+
+/// The mip chain is paid for by what it reads, as the planes are: a slice of
+/// level 1 of a 1024 x 1024 volume reads two slices of level 0, 2 Mi
+/// components, which is two units, so a step of two units builds one such
+/// slice and not two. Counted a unit a slab whatever it read, a step of
+/// sixteen units, the browser's, built sixteen of them, twice the work it
+/// was given.
+#[test]
+fn a_step_pays_for_the_mip_chain_by_what_it_reads() {
+    let tiff = u16_stack(1024, 1024, 8, |f, i| (f * 31 + i) as u16);
+    let plan = u16_plan(8);
+    let build = VolumeBuild::new(&tiff, &plan).expect("a volume");
+    assert_eq!(build.shape.read_cost, 4);
+    assert_eq!(build.shape.layout.level_dims(1), (512, 512, 4));
+    let (built, steps, reads) = stepped(&tiff, build, 2, None);
+    // A plane a step (four units, more than two, but one at least), then a
+    // level-1 slice a step, then levels 2 and 3, a unit each, together.
+    assert_eq!(&reads[..8], &[1; 8], "{reads:?}");
+    assert_eq!(steps, 8 + 4 + 1, "{reads:?}");
+    let whole = build_volume(&tiff, &plan, &CancelToken::never())
+        .expect("not cancelled")
+        .expect("built");
+    assert_same_bits(&built.packed, &whole.packed, "two units a step");
+}
+
+/// A stack with no volume in it is refused with the reason, and a build
+/// whose plane does not decode fails with the decoder's, and stays failed.
+#[test]
+fn a_build_that_cannot_be_done_says_why() {
+    let tiff = u16_stack(4, 4, 1, |_, i| i as u16);
+    let one_deep = VolumePlan {
+        frames: 1,
+        ..u16_plan(1)
+    };
+    let why = VolumeBuild::new(&tiff, &one_deep).err().expect("refused");
+    assert!(why.contains("two planes"), "{why}");
+
+    // Plane 2 garbled, a step at a time: the first two steps read, the
+    // third fails, and so does every one after.
+    use fast_tiff_lib::{Compression, SampleType, TiffWriter, WriterOptions};
+    let opts = WriterOptions::new(8, 8, SampleType::U16).compression(Compression::Lzw);
+    let mut wr = TiffWriter::new(std::io::Cursor::new(Vec::new()), opts).expect("writer");
+    for f in 0..4u16 {
+        wr.write_frame_u16(&[f * 100 + 7; 64]).expect("frame");
+    }
+    let mut bytes = wr.finish().expect("finish").into_inner();
+    let clean = TiffStack::from_bytes(bytes.clone()).expect("parse");
+    let f = &clean.frames[2];
+    for s in 0..f.strip_offsets.len() {
+        let at = f.strip_offsets[s] as usize;
+        bytes[at..at + f.strip_byte_counts[s] as usize].fill(0xFF);
+    }
+    let tiff = TiffStack::from_bytes(bytes).expect("parse");
+    let mut build = VolumeBuild::new(&tiff, &u16_plan(4)).expect("a volume");
+    let mut step = || {
+        build
+            .step(&tiff, &CancelToken::never(), StepBudget::Units(1))
+            .expect("not cancelled")
+    };
+    assert!(matches!(step(), Step::Working));
+    assert!(matches!(step(), Step::Working));
+    let Step::Failed(why) = step() else {
+        panic!("plane 2 does not decode")
+    };
+    assert!(why.contains("LZW"), "{why}");
+    assert!(matches!(step(), Step::Failed(_)), "and stays failed");
+    assert!(matches!(
+        build_volume(&tiff, &u16_plan(4), &CancelToken::never()),
+        Ok(Err(_))
+    ));
 }
 
 // ------------------------------------------------------------- making it fit

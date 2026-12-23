@@ -26,12 +26,15 @@
 //! |---|---|
 //! | the frame | the frame's pixels, the overview and the window asked for (each of one frame) |
 //! | which channels are on ([`Revision::enabled`]) | the same three: each is made of the channels that were on |
-//! | the channel layout ([`Revision::layout`]) | everything: the pixels and the window they were cut to, the LUTs, the overview, the window asked for, and the volume, whose GPU memory goes back |
+//! | the channel layout ([`Revision::layout`]) | everything: the pixels and the window they were cut to, the LUTs, the overview, the window asked for, and the volume, whose GPU memory goes back, with the build of it under way on this thread and the record of a build that failed |
 //! | the LUTs | the LUTs |
 //!
 //! A contrast window moves nothing: it goes to the shader with every frame.
 //! A 4D timepoint is not here either: the previous one's volume stays on
-//! screen until the next lands, so it is replaced rather than dropped.
+//! screen until the next lands, so it is replaced rather than dropped. A
+//! build of another timepoint under way on this thread is the sync's to
+//! settle: replaced by the build of the timepoint on show, or finished first
+//! while the movie plays, and let go of once the timepoint on show is up.
 //!
 //! What this replaced was a flag at every site that could change the model,
 //! each resetting its own subset; a site that forgot showed a stale texture
@@ -46,7 +49,7 @@
 
 use crate::display::{Display, Revision};
 use crate::roi::{Roi, VramShare};
-use crate::volume::VolumeReduction;
+use crate::volume::{VolumeBuild, VolumeReduction};
 use crate::window::Overview;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -294,9 +297,22 @@ pub(crate) struct VolumeResidency {
     /// tell whether an error the renderer reports late is about the volume
     /// still wanted.
     pub(crate) uploaded_generation: Option<u64>,
-    /// The `(generation, time)` currently queued on the background builder, so
-    /// a frontend can tell that a build is under way.
+    /// The `(generation, time)` being built, on the background builder or on
+    /// this thread ([`inline`](Self::inline)), so a frontend can tell that a
+    /// build is under way. `None` again once the timepoint on show is up,
+    /// whatever was asked for before it came back on show.
     pub(crate) requested: Option<(u64, usize)>,
+    /// The build being stepped on this thread, a share of it a sync, where
+    /// there is no thread to build on (a browser): the volume half written,
+    /// kept from one sync to the next. Dropped with the generation it is of,
+    /// for the build of another timepoint come on show unless the movie is
+    /// playing, and when the timepoint on show is up unless the movie is
+    /// playing on to its own (see `sync::step_inline`).
+    pub(crate) inline: Option<InlineBuild>,
+    /// The timepoint whose build failed, said in a notice and not asked for
+    /// again on every frame while it is on show; `None` until one does, once
+    /// another timepoint is on show, and from the next generation.
+    pub(crate) failed: Option<usize>,
     /// The budget and the reduction worked out for the current generation,
     /// before its first build was asked for: every timepoint of a 4D stack is
     /// built with these strides, so at the same size, and what the view will
@@ -325,6 +341,23 @@ pub(crate) struct VolumeResidency {
     release: bool,
 }
 
+/// A volume build stepped on the sync's own thread: see
+/// [`VolumeResidency::inline`].
+pub(crate) struct InlineBuild {
+    /// The `(generation, time)` it is a build of.
+    pub(crate) key: (u64, usize),
+    pub(crate) build: VolumeBuild,
+}
+
+impl std::fmt::Debug for InlineBuild {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InlineBuild")
+            .field("key", &self.key)
+            .field("stats", &self.build.stats())
+            .finish_non_exhaustive()
+    }
+}
+
 /// What a volume generation is built to, worked out once, at its first 3D
 /// sync: see [`VolumeResidency::planned`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -346,6 +379,8 @@ impl Default for VolumeResidency {
             built_frame: None,
             uploaded_generation: None,
             requested: None,
+            inline: None,
+            failed: None,
             planned: None,
             available_vram: None,
             uploaded_dims: None,
@@ -374,11 +409,14 @@ impl VolumeResidency {
     }
 
     /// Build the same volume again, from a fresh plan (a smaller budget, say),
-    /// dropping any build in flight.
+    /// dropping any build in flight, the one on this thread included, and
+    /// forgetting which failed.
     pub(crate) fn rebuild(&mut self) {
         self.built_frame = None;
         self.generation = next_generation();
         self.requested = None;
+        self.inline = None;
+        self.failed = None;
         self.planned = None;
     }
 
@@ -386,6 +424,12 @@ impl VolumeResidency {
     /// timepoint.
     pub(crate) fn built_for(&self, layout: u64) -> bool {
         self.layout == Some(layout) && self.built_frame.is_some()
+    }
+
+    /// Whether the build of timepoint `time` of a volume of channel layout
+    /// `layout` failed.
+    pub(crate) fn failed_for(&self, layout: u64, time: usize) -> bool {
+        self.layout == Some(layout) && self.failed == Some(time)
     }
 
     /// The reduction planned for a volume of channel layout `layout`, if one

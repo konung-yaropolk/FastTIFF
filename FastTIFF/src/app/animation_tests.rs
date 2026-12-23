@@ -16,6 +16,7 @@ fn frame<'a>(cam: &'a CameraState, now: f64) -> Frame<'a> {
         camera: cam,
         pressed: false,
         ready: true,
+        failed: false,
         movie_size: Some(SIZE),
         capture_busy: false,
         shot: None,
@@ -268,6 +269,28 @@ fn a_render_that_failed_ends_the_recording() {
     let mut f = frame(&cam, 0.0);
     f.shot = Some(Err("out of memory".into()));
     assert_eq!(r.step(f), Step::End(Ended::Failed("out of memory".into())));
+}
+
+/// A volume that could not be built will never be ready: an animation
+/// waiting for it, played or recorded, ends and says why, rather than
+/// showing pose 0 frame after frame for ever.
+#[test]
+fn an_animation_waiting_for_a_volume_that_failed_ends() {
+    let cam = CameraState::default();
+    let mut played = Running::new(3, turn(3), &cam, 7, None);
+    let (mut recorded, _, _rx) = recording(3);
+    for r in [&mut played, &mut recorded] {
+        let mut f = frame(&cam, 0.0);
+        f.ready = false;
+        assert!(matches!(r.step(f), Step::Show { .. }), "still building");
+        let mut f = frame(&cam, 0.1);
+        f.ready = false;
+        f.failed = true;
+        assert_eq!(
+            r.step(f),
+            Step::End(Ended::Failed("the 3D volume could not be built".into()))
+        );
+    }
 }
 
 /// While the GPU or the writer is busy the next pose waits, and is not skipped.
