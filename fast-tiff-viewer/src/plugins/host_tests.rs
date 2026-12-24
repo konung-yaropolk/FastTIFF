@@ -619,6 +619,80 @@ fn a_frame_of_another_sign_is_narrowed_to_the_stacks_type() {
         kept,
         "the f32 buffer is kept for the run"
     );
+    // And the run is told, once: -5 became 0, so a tool keeping the type
+    // gave back a value the file does not hold.
+    assert_eq!(host.messages.len(), 1, "{:?}", host.messages);
+    let note = &host.messages[0];
+    assert!(
+        note.contains("(c0, z0, t1)") && note.contains("16-bit signed") && note.contains("U16"),
+        "{note}"
+    );
+}
+
+/// A frame of another format whose values the stack's type holds — an
+/// unsigned frame's in a signed stack, all below 32 768 — is narrowed with
+/// nothing lost, and nothing is said. One that does lose a value says so at
+/// the first plane only, whichever lane it is read into.
+#[test]
+fn a_narrowing_is_reported_only_when_it_changes_a_value() {
+    let bytes = mixed_formats([(2, [-7i16 as u16, 3]), (1, [5, 32_767])]);
+    let doc = Document::from_bytes(bytes, PathBuf::from("mixed.tif"), false).expect("opens");
+    let mut host = host_of(&doc);
+    assert_eq!(host.image().pixel_type, PixelType::I16);
+    let mut buf: Vec<u16> = Vec::new();
+    host.read_plane_native_vec(Plane::new(0, 0, 1), &mut buf)
+        .unwrap();
+    assert_eq!(buf, [5, 32_767]);
+    assert!(host.messages.is_empty(), "{:?}", host.messages);
+
+    // 40 000 in the unsigned frame is past `i16::MAX`.
+    let bytes = mixed_formats([(2, [-7i16 as u16, 3]), (1, [40_000, 1])]);
+    let doc = Document::from_bytes(bytes, PathBuf::from("mixed.tif"), false).expect("opens");
+    let mut host = host_of(&doc);
+    for _ in 0..3 {
+        host.read_plane_native_vec(Plane::new(0, 0, 1), &mut buf)
+            .unwrap();
+    }
+    assert_eq!(buf, [32_767, 1], "40 000 clamped into I16");
+    assert_eq!(host.messages.len(), 1, "{:?}", host.messages);
+    assert!(
+        host.messages[0].contains("16-bit unsigned"),
+        "{:?}",
+        host.messages
+    );
+
+    // Frame 0's own planes are read as they are stored, and say nothing.
+    let mut host = host_of(&doc);
+    host.read_plane_native_vec(Plane::new(0, 0, 0), &mut buf)
+        .unwrap();
+    assert!(host.messages.is_empty(), "{:?}", host.messages);
+}
+
+/// The values a narrowing changes: past either end of the type, a fraction,
+/// or not a number; and none of a float type's, which is not narrowed.
+#[test]
+fn what_a_narrowing_changes() {
+    use super::narrowing_changes as changes;
+    assert!(!changes(PixelType::U8, &[0.0f32, 255.0, 7.0]));
+    assert!(changes(PixelType::U8, &[256.0f32]));
+    assert!(changes(PixelType::U8, &[-1.0f32]));
+    assert!(changes(PixelType::U16, &[0.5f32]));
+    assert!(!changes(PixelType::I16, &[-32_768.0f32, 32_767.0]));
+    assert!(changes(PixelType::I16, &[32_768.0f32]));
+    assert!(changes(PixelType::I16, &[f32::NAN]));
+    assert!(!changes(
+        PixelType::U32,
+        &[0.0f64, 4_294_967_295.0, 16_777_217.0]
+    ));
+    assert!(changes(PixelType::U32, &[4_294_967_296.0f64]));
+    assert!(!changes(
+        PixelType::I32,
+        &[-2_147_483_648.0f64, 2_147_483_647.0]
+    ));
+    assert!(changes(PixelType::I32, &[-2_147_483_649.0f64]));
+    assert!(changes(PixelType::I32, &[1.5f64]));
+    assert!(!changes(PixelType::F32, &[f32::NAN, 1e30]));
+    assert!(!changes(PixelType::F64, &[f64::NAN, 0.1]));
 }
 
 /// One 2x1 frame of `st`, its samples `bytes` little-endian, which is what

@@ -2,7 +2,7 @@
 
 use crate::image::{ImageInfo, PixelType, Plane, ViewParams};
 use crate::meta::StackInfo;
-use crate::{PlaneRef, PluginError};
+use crate::{PlaneData, PlaneRef, PluginError};
 
 /// What the host lends a plugin for the duration of one run.
 ///
@@ -150,7 +150,8 @@ pub trait HostContext {
     /// was read, where reading float and narrowing back would move every
     /// sample three times. Most call
     /// [`read_plane_native_buf`](HostContextExt::read_plane_native_buf),
-    /// which picks the lane and sizes it.
+    /// which picks the lane and sizes it, or, to compute in the type,
+    /// [`read_plane_native_vec`](HostContextExt::read_plane_native_vec).
     ///
     /// Written and refused as [`read_plane_u16_into`](Self::read_plane_u16_into)
     /// is; a buffer in another lane than the stack's type is refused as well,
@@ -415,33 +416,64 @@ pub trait HostContextExt: HostContext {
         plane: Plane,
         buf: &'b mut NativeBuf,
     ) -> Result<PlaneRef<'b>, PluginError> {
-        match self.image().pixel_type {
-            PixelType::U8 => {
-                fit(self, plane, &mut buf.u8)?;
-                self.read_plane_native(plane, NativeMut::U8(&mut buf.u8))?;
-                Ok(PlaneRef::U8(&buf.u8))
-            }
-            PixelType::U16 | PixelType::I16 => {
-                fit(self, plane, &mut buf.u16)?;
-                self.read_plane_native(plane, NativeMut::U16(&mut buf.u16))?;
-                Ok(PlaneRef::U16(&buf.u16))
-            }
-            PixelType::F32 => {
-                fit(self, plane, &mut buf.f32)?;
-                self.read_plane_native(plane, NativeMut::F32(&mut buf.f32))?;
-                Ok(PlaneRef::F32(&buf.f32))
-            }
-            PixelType::U32 | PixelType::I32 => {
-                fit(self, plane, &mut buf.u32)?;
-                self.read_plane_native(plane, NativeMut::U32(&mut buf.u32))?;
-                Ok(PlaneRef::U32(&buf.u32))
-            }
-            PixelType::F64 => {
-                fit(self, plane, &mut buf.f64)?;
-                self.read_plane_native(plane, NativeMut::F64(&mut buf.f64))?;
-                Ok(PlaneRef::F64(&buf.f64))
-            }
+        /// `plane` into `out`, lent back as the plane to push.
+        fn lend<'b, H: HostContext + ?Sized, T: Lane>(
+            host: &mut H,
+            plane: Plane,
+            out: &'b mut Vec<T>,
+        ) -> Result<PlaneRef<'b>, PluginError> {
+            host.read_plane_native_vec(plane, out)?;
+            Ok(T::plane_ref(out))
         }
+        match self.image().pixel_type {
+            PixelType::U8 => lend(self, plane, &mut buf.u8),
+            PixelType::U16 | PixelType::I16 => lend(self, plane, &mut buf.u16),
+            PixelType::F32 => lend(self, plane, &mut buf.f32),
+            PixelType::U32 | PixelType::I32 => lend(self, plane, &mut buf.u32),
+            PixelType::F64 => lend(self, plane, &mut buf.f64),
+        }
+    }
+
+    /// Decode one plane in the stack's own sample type into `out`, a `Vec`
+    /// of the lane that type travels in — sized to the plane if it is not
+    /// that already, as [`read_plane_f32`](Self::read_plane_f32) sizes its
+    /// own. See [`read_plane_native`](HostContext::read_plane_native) for
+    /// what the values are, and [`Lane`] for which `T` each type takes.
+    ///
+    /// What a tool that computes in the sample type itself reads with — a
+    /// maximum taken in `u16`, an inversion of `i32` — where
+    /// [`read_plane_native_buf`](Self::read_plane_native_buf) only lends
+    /// the plane out to be pushed. Match on `image().pixel_type` once, and
+    /// run a loop generic over `T` in each arm:
+    ///
+    /// ```
+    /// # use fasttiff_plugin_api::*;
+    /// /// The brightest sample of `plane`, in a stack of `T`'s lane.
+    /// fn brightest<T: Lane + Ord>(
+    ///     host: &mut dyn HostContext,
+    ///     plane: Plane,
+    /// ) -> Result<Option<T>, PluginError> {
+    ///     let mut buf: Vec<T> = Vec::new(); // kept for the run, in a real one
+    ///     host.read_plane_native_vec(plane, &mut buf)?;
+    ///     Ok(buf.iter().copied().max())
+    /// }
+    /// ```
+    ///
+    /// A `T` that is not the lane of `image().pixel_type` is refused before
+    /// `out` is grown, with nothing written.
+    fn read_plane_native_vec<T: Lane>(
+        &mut self,
+        plane: Plane,
+        out: &mut Vec<T>,
+    ) -> Result<(), PluginError> {
+        let image = self.image();
+        if !T::native(&mut []).holds(image.pixel_type) {
+            // The refusal `read_plane_native` would give, which names the
+            // lane, without a plane allocated for it first.
+            return T::native(out).fits(&image, plane);
+        }
+        fit(self, plane, out)?;
+        self.read_plane_native(plane, T::native(out))
     }
 
     /// Read the plane the viewer is currently showing for display channel 0 —
@@ -798,6 +830,57 @@ impl NativeBuf {
         NativeBuf::default()
     }
 }
+
+mod sealed {
+    pub trait Sealed {}
+}
+
+/// The Rust type one of the contract's lanes holds its samples in — `u8`,
+/// `u16`, `u32`, `f32` or `f64` — which
+/// [`read_plane_native_vec`](HostContextExt::read_plane_native_vec) reads a
+/// plane into, and a result's plane is pushed or stored as.
+///
+/// Signed samples travel in the unsigned lane of their width as their bits,
+/// so `u16` is the lane of both 16-bit types and `u32` of both 32-bit ones:
+///
+/// | [`PixelType`] | lane |
+/// |---|---|
+/// | `U8` | `u8` |
+/// | `U16`, `I16` | `u16` |
+/// | `U32`, `I32` | `u32` |
+/// | `F32` | `f32` |
+/// | `F64` | `f64` |
+///
+/// The stack's type says what the bits mean: a tool that orders or
+/// reflects signed samples reads them as `v as i16` or `v as i32`. Sealed:
+/// the list is the contract's lanes.
+pub trait Lane: sealed::Sealed + Copy + Default + Send + Sync + 'static {
+    /// `samples`, lent to a native read.
+    fn native(samples: &mut [Self]) -> NativeMut<'_>;
+    /// `samples`, lent to be pushed as a plane of a streamed result.
+    fn plane_ref(samples: &[Self]) -> PlaneRef<'_>;
+    /// `samples`, as a plane of a whole result.
+    fn plane(samples: Vec<Self>) -> PlaneData;
+}
+
+macro_rules! lanes {
+    ($($t:ty => $lane:ident),* $(,)?) => {$(
+        impl sealed::Sealed for $t {}
+        impl Lane for $t {
+            fn native(samples: &mut [Self]) -> NativeMut<'_> {
+                NativeMut::$lane(samples)
+            }
+            fn plane_ref(samples: &[Self]) -> PlaneRef<'_> {
+                PlaneRef::$lane(samples)
+            }
+            fn plane(samples: Vec<Self>) -> PlaneData {
+                PlaneData::$lane(samples)
+            }
+        }
+    )*};
+}
+
+lanes!(u8 => U8, u16 => U16, u32 => U32, f32 => F32, f64 => F64);
 
 #[cfg(test)]
 #[path = "host_tests.rs"]

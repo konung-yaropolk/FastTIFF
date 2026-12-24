@@ -245,6 +245,8 @@ fn every_datatype_this_reader_takes_has_the_width_the_spec_gives() {
         (256, 1, 1),  // int8
         (512, 2, 1),  // uint16
         (768, 4, 1),  // uint32
+        (1024, 8, 1), // int64
+        (1280, 8, 1), // uint64
         (2304, 4, 4), // RGBA32
     ] {
         let dt = Datatype::from_code(code).unwrap_or_else(|| panic!("code {code} should be read"));
@@ -257,7 +259,7 @@ fn every_datatype_this_reader_takes_has_the_width_the_spec_gives() {
     }
     // And the ones deliberately refused, each for a reason given in
     // `Datatype::from_code`.
-    for code in [0, 1, 32, 1024, 1280, 1536, 1792, 2048] {
+    for code in [0, 1, 32, 1536, 1792, 2048] {
         assert!(
             Datatype::from_code(code).is_none(),
             "code {code} should not be read"

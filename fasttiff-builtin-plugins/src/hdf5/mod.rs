@@ -24,6 +24,21 @@ fn failed(e: impl std::fmt::Display) -> PluginError {
     PluginError::failed(e.to_string())
 }
 
+/// What to tell the user about 64-bit integer samples, which open as
+/// doubles: no lane holds them, and a double holds every integer only to
+/// 2^53. Reported rather than silent, as the NIfTI importer reports it: a
+/// count or a label map is the kind of integer data where the last bits
+/// matter.
+fn widened_from_64_bit(signed: bool) -> &'static str {
+    if signed {
+        "int64 samples are carried as 64-bit float: values beyond \
+         9007199254740992 lose their last bits"
+    } else {
+        "uint64 samples are carried as 64-bit float: values beyond \
+         9007199254740992 lose their last bits"
+    }
+}
+
 fn progress(host: &mut dyn ImportHost, done: usize, total: usize) -> Result<(), PluginError> {
     if host.progress(done as f32 / total as f32) {
         Ok(())

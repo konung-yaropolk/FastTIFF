@@ -71,6 +71,9 @@ pub struct StackHost {
     /// 32-bit integers and doubles — of a frame not of the reported type.
     /// Kept for the run; empty unless such a plane is read.
     values64: Vec<f64>,
+    /// Whether a native read has said, this run, that it changed a plane's
+    /// values to store them in the stack's type: said once, at the first.
+    narrowed: bool,
     /// The regions the user has drawn, if any. See
     /// [`HostContext::selection`](fasttiff_plugin_api::HostContext::selection).
     selection: Vec<fasttiff_plugin_api::Roi>,
@@ -114,6 +117,7 @@ impl StackHost {
             scratch: DecodeScratch::new(),
             values: Vec::new(),
             values64: Vec::new(),
+            narrowed: false,
             selection: Vec::new(),
             pending: Default::default(),
             animating: false,
@@ -125,6 +129,27 @@ impl StackHost {
             completed: Vec::new(),
             result_luts: None,
         }
+    }
+
+    /// Say, once a run, that a native read of `plane`, whose frame stores
+    /// `depth`, changed values to store them in the stack's type: what a
+    /// tool keeping that type (Z Project's Max and Min, Crop, the slice
+    /// tools) made of them is then not the file's values. Not said again,
+    /// so a stack of a thousand such frames logs one line.
+    fn note_narrowed(&mut self, plane: Plane, (bits, format): (u16, SampleFormat)) {
+        self.narrowed = true;
+        let format = match format {
+            SampleFormat::UnsignedInt => "unsigned integers",
+            SampleFormat::SignedInt => "signed integers",
+            SampleFormat::Float => "floats",
+        };
+        let ty = self.image.pixel_type;
+        self.log(&format!(
+            "plane (c{}, z{}, t{}) holds values the stack's type, {ty:?}, cannot: its \
+             samples are {bits}-bit {format}, and they were rounded and clamped into \
+             {ty:?} as they were read. Planes after it are not reported.",
+            plane.c, plane.z, plane.t
+        ));
     }
 
     /// Take a result plane by plane, writing it to `dest` as it arrives.
@@ -463,7 +488,11 @@ impl HostContext for StackHost {
     // read in the file's units — as `f64` for the wide lanes, which `f32`
     // would round — and narrowed, which is what a plugin reading them and
     // narrowing gets; a depth the `f32` read refuses (8-bit floats) is
-    // refused here too rather than handed over as raw bits.
+    // refused here too rather than handed over as raw bits. Narrowing such a
+    // frame can change a value — 40 000 in a frame of unsigned samples, read
+    // into a stack whose frame 0 is signed, is 32 767 — and a tool keeping
+    // the type would then give a result smaller than its own source, so the
+    // first plane that loses a value says so in the run's log.
     fn read_plane_native(&mut self, plane: Plane, out: NativeMut<'_>) -> Result<(), PluginError> {
         let (ifd, sample) = self.locate(plane)?;
         out.fits(&self.image, plane)?;
@@ -473,6 +502,8 @@ impl HostContext for StackHost {
         let stored = Stored(ByteOrder::host());
         let scratch = &mut self.scratch;
         use SampleFormat::{SignedInt, UnsignedInt};
+        // Whether a narrowed plane lost a value, while that has not been said.
+        let mut changed = false;
         let read = match (out, self.image.pixel_type, depth) {
             (NativeMut::U8(o), PixelType::U8, (4, _) | (8, UnsignedInt)) => {
                 frame.read_into(stored, sample, &mut [o], scratch)
@@ -499,17 +530,25 @@ impl HostContext for StackHost {
                 frame
                     .read_into(FileF64, sample, &mut [&mut *values], scratch)
                     .map_err(failed)?;
-                return out.narrow_from_f64(ty, values);
+                changed = !self.narrowed && narrowing_changes(ty, values);
+                out.narrow_from_f64(ty, values)?;
+                Ok(())
             }
             (mut out, ty, _) => {
                 let values = plane_of_values(&mut self.values, out.len())?;
                 frame
                     .read_into(File, sample, &mut [&mut *values], scratch)
                     .map_err(failed)?;
-                return out.narrow_from(ty, values);
+                changed = !self.narrowed && narrowing_changes(ty, values);
+                out.narrow_from(ty, values)?;
+                Ok(())
             }
         };
-        read.map_err(failed)
+        read.map_err(failed)?;
+        if changed {
+            self.note_narrowed(plane, depth);
+        }
+        Ok(())
     }
 
     /// The plane's frame, vetted against its strips before a plugin's buffer
@@ -671,6 +710,30 @@ fn plane_of_values<T: Copy + Default>(buf: &mut Vec<T>, n: usize) -> Result<&mut
         buf.resize(n, T::default());
     }
     Ok(buf)
+}
+
+/// Whether storing `values` as `ty`'s samples changes any of them: one
+/// outside the type's range, with a fraction, or not a number. What a native
+/// read narrowing a plane not stored in `ty` asks, to say so (see
+/// `StackHost::note_narrowed`). Stops at the first, so a plane that loses a
+/// value early costs little more than its narrowing.
+fn narrowing_changes<T: Copy + Into<f64>>(ty: PixelType, values: &[T]) -> bool {
+    let (lo, hi) = match ty {
+        PixelType::U8 => (0.0, 255.0),
+        PixelType::U16 => (0.0, 65_535.0),
+        PixelType::I16 => (-32_768.0, 32_767.0),
+        PixelType::U32 => (0.0, f64::from(u32::MAX)),
+        PixelType::I32 => (f64::from(i32::MIN), f64::from(i32::MAX)),
+        // Floats are read in their own lane, and nothing is narrowed.
+        PixelType::F32 | PixelType::F64 => return false,
+    };
+    values.iter().any(|&v| {
+        let v: f64 = v.into();
+        // A value in range truncates exactly, so this is the test for a
+        // fraction without a call into the C library for `trunc`, which a
+        // target without SSE4.1 makes once a sample. `NaN` fails the range.
+        !((lo..=hi).contains(&v) && v as i64 as f64 == v)
+    })
 }
 
 /// The `u16` read of a float channel's plane: its `values` through `window`,

@@ -1,6 +1,6 @@
 //! Use the same TIFF decoder as a directly opened file for embedded payloads.
 use super::{failed, progress};
-use fast_tiff_lib::units::{Display, File, Stored, Units};
+use fast_tiff_lib::units::{Display, File, FileF64, Native, Stored, Units};
 use fast_tiff_lib::{ByteOrder, DecodeScratch, Frame, SampleFormat, TiffStack};
 use fasttiff_plugin_api::*;
 
@@ -121,7 +121,12 @@ pub(super) fn read(
         (4 | 8, SampleFormat::UnsignedInt) => PixelType::U8,
         (16, SampleFormat::UnsignedInt) => PixelType::U16,
         (8 | 16, SampleFormat::SignedInt) => PixelType::I16,
-        (32 | 64, _) => PixelType::F32,
+        (32, SampleFormat::UnsignedInt) => PixelType::U32,
+        (32, SampleFormat::SignedInt) => PixelType::I32,
+        (32, SampleFormat::Float) => PixelType::F32,
+        // Doubles, and 64-bit integers as the nearest double, exact to 2^53,
+        // as a directly opened file's are, which is said below.
+        (64, _) => PixelType::F64,
         _ => return Err(failed("Unsupported embedded TIFF sample format")),
     };
     let mut planes = Vec::new();
@@ -164,20 +169,43 @@ pub(super) fn read(
                     c,
                     &mut scratch,
                 )?),
-                PixelType::I16 => PlaneData::U16(
-                    read_plane(&frame, File, c, &mut scratch)?
+                // Signed samples as they are stored, as their bits in the
+                // `U16` lane; 8-bit ones sign-extended first.
+                PixelType::I16 if first.bits_per_sample == 8 => PlaneData::U16(
+                    read_plane(&frame, Native::<i8>::new(), c, &mut scratch)?
                         .into_iter()
-                        .map(|v| v as i16 as u16)
+                        .map(|v| i16::from(v) as u16)
+                        .collect(),
+                ),
+                PixelType::I16 => PlaneData::U16(
+                    read_plane(&frame, Native::<i16>::new(), c, &mut scratch)?
+                        .into_iter()
+                        .map(|v| v as u16)
                         .collect(),
                 ),
                 PixelType::F32 => PlaneData::F32(read_plane(&frame, File, c, &mut scratch)?),
-                // Not chosen above: 32- and 64-bit samples are read as `F32`.
-                PixelType::U32 | PixelType::I32 | PixelType::F64 => {
-                    return Err(failed("Unsupported embedded TIFF sample format"));
+                // 32-bit integers as they are stored, a signed one as its
+                // bits in the `U32` lane.
+                PixelType::U32 => {
+                    PlaneData::U32(read_plane(&frame, Native::<u32>::new(), c, &mut scratch)?)
                 }
+                PixelType::I32 => PlaneData::U32(
+                    read_plane(&frame, Native::<i32>::new(), c, &mut scratch)?
+                        .into_iter()
+                        .map(|v| v as u32)
+                        .collect(),
+                ),
+                PixelType::F64 => PlaneData::F64(read_plane(&frame, FileF64, c, &mut scratch)?),
             };
             planes.push(plane);
         }
+    }
+    if let (64, format @ (SampleFormat::UnsignedInt | SampleFormat::SignedInt)) =
+        (first.bits_per_sample, first.sample_format)
+    {
+        host.log(super::widened_from_64_bit(
+            format == SampleFormat::SignedInt,
+        ));
     }
     Ok(ImportResult {
         image: ImageResult {
@@ -216,3 +244,7 @@ pub(super) fn read(
         }),
     })
 }
+
+#[cfg(test)]
+#[path = "tiff_tests.rs"]
+mod tests;

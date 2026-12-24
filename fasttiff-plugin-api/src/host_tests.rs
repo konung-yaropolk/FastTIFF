@@ -870,3 +870,69 @@ fn the_provided_plane_check_refuses_a_plane_outside_the_stack() {
         );
     }
 }
+
+// ---------------------------------------------------------- typed reads
+
+/// [`HostContextExt::read_plane_native_vec`] reads a plane into a `Vec` of
+/// the stack's lane, each type into its own: the values the lent read gives,
+/// in a buffer sized once and reused for the next plane.
+#[test]
+fn a_typed_native_read_fills_a_vec_of_the_lane_and_reuses_it() {
+    fn read<T: Lane + std::fmt::Debug>(ty: PixelType, offset: f64) -> Vec<T> {
+        let mut host = Recording::new();
+        (host.pixel_type, host.offset, host.offset64) = (ty, offset as f32, offset);
+        let mut buf: Vec<T> = Vec::new();
+        host.read_plane_native_vec(Plane::new(1, 0, 2), &mut buf)
+            .unwrap();
+        let at = buf.as_ptr();
+        let first = buf.clone();
+        host.read_plane_native_vec(Plane::new(0, 1, 0), &mut buf)
+            .unwrap();
+        assert_eq!(buf.as_ptr(), at, "{ty:?}: the second plane went elsewhere");
+        assert_eq!(host.seen.len(), 2, "{ty:?}: one read a plane");
+        first
+    }
+    assert_eq!(read::<u8>(PixelType::U8, 0.0), vec![102u8; 6]);
+    assert_eq!(read::<u16>(PixelType::U16, 0.0), vec![102u16; 6]);
+    assert_eq!(
+        read::<u16>(PixelType::I16, -150.0),
+        vec![(-48i16) as u16; 6],
+        "an I16 plane travels in u16 as its bits"
+    );
+    assert_eq!(read::<f32>(PixelType::F32, 0.25), vec![102.25f32; 6]);
+    assert_eq!(
+        read::<u32>(PixelType::U32, 16_777_115.0),
+        vec![16_777_217u32; 6]
+    );
+    assert_eq!(
+        read::<u32>(PixelType::I32, -16_777_319.0),
+        vec![(-16_777_217i32) as u32; 6]
+    );
+    assert_eq!(read::<f64>(PixelType::F64, 0.1), vec![102.1f64; 6]);
+}
+
+/// A `Vec` of another lane than the stack's type is refused before it is
+/// grown, and before the host reads anything.
+#[test]
+fn a_typed_native_read_into_another_lane_is_refused_before_it_grows() {
+    let mut host = Recording::new();
+    host.pixel_type = PixelType::U16;
+    let mut f: Vec<f32> = Vec::new();
+    let r = host.read_plane_native_vec(Plane::new(0, 0, 0), &mut f);
+    assert!(matches!(r, Err(PluginError::Failed(_))), "{r:?}");
+    assert_eq!(f.capacity(), 0, "the buffer was grown for a refused read");
+    let mut u: Vec<u32> = Vec::new();
+    assert!(host
+        .read_plane_native_vec(Plane::new(0, 0, 0), &mut u)
+        .is_err());
+    assert!(host.seen.is_empty(), "the host was asked: {:?}", host.seen);
+
+    // And a plane the host can tell is unreadable is refused before it is
+    // allocated for, as the other `Vec` reads refuse it.
+    host.unreadable = Some(Plane::new(1, 0, 2));
+    let mut u: Vec<u16> = Vec::new();
+    assert!(host
+        .read_plane_native_vec(Plane::new(1, 0, 2), &mut u)
+        .is_err());
+    assert_eq!(u.capacity(), 0);
+}

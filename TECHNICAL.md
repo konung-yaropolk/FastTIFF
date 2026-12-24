@@ -965,9 +965,10 @@ another dataset. Common extensions include `.h5`, `.hdf5`, `.hdf`, `.he5`,
 The importer reads numeric arrays with two through five dimensions. It uses
 a string `axes` attribute when present. For unlabelled arrays it assumes YX,
 ZYX, TZYX or TCZYX. A trailing dimension of 1, 3 or 4 is interpreted as a
-channel axis for unlabelled arrays of rank three or higher. Wider integers
-and double-precision samples are converted to the viewer's 32-bit float
-format. The desktop feature flag is `plugin-hdf5`.
+channel axis for unlabelled arrays of rank three or higher. 32-bit integers
+and doubles keep their own types, every value exact; 64-bit integers arrive
+as doubles, exact up to 2^53, and the importer says so. The desktop feature
+flag is `plugin-hdf5`.
 
 ### MRI: NIfTI and DICOM
 
@@ -978,7 +979,7 @@ view and the readouts are in millimetres rather than in voxels.
 
 | | reads | notes |
 |---|---|---|
-| **NIfTI** | `.nii`, `.nii.gz` | NIfTI-1, either byte order. A 4-D fMRI series opens with both a slice and a frame axis, and `pixdim[4]` becomes the frame interval. NIfTI-2 is detected and refused by name rather than mis-read. |
+| **NIfTI** | `.nii`, `.nii.gz` | NIfTI-1, either byte order. A 4-D fMRI series opens with both a slice and a frame axis, and `pixdim[4]` becomes the frame interval. `int32`, `uint32` and `float64` volumes keep their own types; `int64` and `uint64` ones arrive as doubles, exact up to 2^53, and say so. NIfTI-2 is detected and refused by name rather than mis-read. |
 | **DICOM** | `.dcm`, and extensionless scanner exports | Gathers the **whole series** from the folder and orders it by slice position. Reads native (implicit/explicit, either byte order), **RLE**, **baseline JPEG** and **lossless JPEG** (processes 14 and 1/selection-value 1), and expands palette-colour images. |
 
 Three things worth knowing before you rely on either:

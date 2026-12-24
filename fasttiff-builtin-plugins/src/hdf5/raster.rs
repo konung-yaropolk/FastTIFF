@@ -26,7 +26,21 @@ impl Raster {
                 signed: true,
                 ..
             } => PixelType::I16,
-            FixedPoint { size: 4 | 8, .. } | FloatingPoint { size: 4 | 8, .. } => PixelType::F32,
+            FixedPoint {
+                size: 4,
+                signed: false,
+                ..
+            } => PixelType::U32,
+            FixedPoint {
+                size: 4,
+                signed: true,
+                ..
+            } => PixelType::I32,
+            FloatingPoint { size: 4, .. } => PixelType::F32,
+            // No lane holds a 64-bit integer: they are doubles, exact to
+            // 2^53, as FastTIFF carries a 64-bit integer TIFF, and `read`
+            // says so.
+            FixedPoint { size: 8, .. } | FloatingPoint { size: 8, .. } => PixelType::F64,
             _ => return None,
         };
         let shape = ds.shape();
@@ -173,6 +187,12 @@ impl Raster {
                 }
             }
         }
+        if let Datatype::FixedPoint {
+            size: 8, signed, ..
+        } = ds.dtype()
+        {
+            host.log(super::widened_from_64_bit(*signed));
+        }
         Ok(ImportResult {
             image: ImageResult {
                 width,
@@ -232,24 +252,25 @@ fn decode(
             size: 4,
             signed: false,
             ..
-        } => read!(u32, F32, |x| x as f32),
+        } => read!(u32, U32, |x| x),
+        // An `I32` value's bits, in the `U32` lane.
         FixedPoint {
             size: 4,
             signed: true,
             ..
-        } => read!(i32, F32, |x| x as f32),
+        } => read!(i32, U32, |x| x as u32),
         FixedPoint {
             size: 8,
             signed: false,
             ..
-        } => read!(u64, F32, |x| x as f32),
+        } => read!(u64, F64, |x| x as f64),
         FixedPoint {
             size: 8,
             signed: true,
             ..
-        } => read!(i64, F32, |x| x as f32),
+        } => read!(i64, F64, |x| x as f64),
         FloatingPoint { size: 4, .. } => read!(f32, F32, |x| x),
-        FloatingPoint { size: 8, .. } => read!(f64, F32, |x| x as f32),
+        FloatingPoint { size: 8, .. } => read!(f64, F64, |x| x),
         _ => return Err(failed("Unsupported image data type")),
     })
 }

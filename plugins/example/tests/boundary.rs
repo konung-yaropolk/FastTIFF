@@ -91,30 +91,96 @@ fn volume() -> VolumeView {
 /// A small float stack whose planes are all different, so a mixed-up plane
 /// index cannot pass unnoticed.
 fn stack(channels: usize, frames: usize) -> fast_tiff_viewer::Document {
+    typed(PixelType::F32, channels, frames)
+}
+
+/// [`stack`] in `ty`, every plane different and each holding what that type
+/// is easy to get wrong in: the ends of its range, negatives for the signed
+/// types, 32-bit integers past 2^24 and 2^31, which `f32` rounds, doubles
+/// with more digits than `f32` keeps, and infinities, which a float
+/// inversion leaves as they are.
+fn typed(ty: PixelType, channels: usize, frames: usize) -> fast_tiff_viewer::Document {
+    plugins::to_stack(&typed_image(ty, channels, frames), None, false)
+        .expect("the fixture should open")
+}
+
+/// The image [`typed`] opens.
+fn typed_image(ty: PixelType, channels: usize, frames: usize) -> ImageResult {
     let (w, h) = (5u32, 4u32);
     let n = (w * h) as usize;
     let mut planes = Vec::new();
     for t in 0..frames {
         for c in 0..channels {
-            let base = (c * 1000 + t * 10) as f32;
-            planes.push(PlaneData::F32(
-                (0..n).map(|i| base + i as f32 * 0.5).collect(),
-            ));
+            // Distinct across the stack: 0..20 in the first plane, 20..40 in
+            // the second, and so on.
+            let k = |i: usize| ((t * channels + c) * n + i) as i64;
+            let last = |i: usize| i + 1 == n;
+            planes.push(match ty {
+                PixelType::F32 => {
+                    let base = (c * 1000 + t * 10) as f32;
+                    PlaneData::F32((0..n).map(|i| base + i as f32 * 0.5).collect())
+                }
+                PixelType::U8 => PlaneData::U8(
+                    (0..n)
+                        .map(|i| if last(i) { 255 } else { (k(i) * 2) as u8 })
+                        .collect(),
+                ),
+                PixelType::U16 => PlaneData::U16(
+                    (0..n)
+                        .map(|i| if last(i) { 65535 } else { (k(i) * 997) as u16 })
+                        .collect(),
+                ),
+                PixelType::I16 => PlaneData::U16(
+                    (0..n)
+                        .map(|i| match i {
+                            0 => i16::MIN,
+                            _ if last(i) => i16::MAX,
+                            _ => (k(i) * 211 - 4000) as i16,
+                        } as u16)
+                        .collect(),
+                ),
+                PixelType::I32 => PlaneData::U32(
+                    (0..n)
+                        .map(|i| match i {
+                            0 => i32::MIN,
+                            _ if last(i) => i32::MAX,
+                            _ => (16_777_217 + k(i) * 2) as i32 * if i % 2 == 0 { 1 } else { -1 },
+                        } as u32)
+                        .collect(),
+                ),
+                PixelType::U32 => PlaneData::U32(
+                    (0..n)
+                        .map(|i| match i {
+                            0 => 0,
+                            _ if last(i) => u32::MAX,
+                            _ => (16_777_217 + k(i) * 150_000_001) as u32,
+                        })
+                        .collect(),
+                ),
+                PixelType::F64 => PlaneData::F64(
+                    (0..n)
+                        .map(|i| match i {
+                            0 => f64::NEG_INFINITY,
+                            _ if last(i) => f64::INFINITY,
+                            _ => 16_777_217.25 + k(i) as f64 * 0.1 - 1e3,
+                        })
+                        .collect(),
+                ),
+            });
         }
     }
-    let img = ImageResult {
+    ImageResult {
         width: w,
         height: h,
         channels,
         slices: 1,
         frames,
-        pixel_type: PixelType::F32,
+        pixel_type: ty,
         planes,
         channel_colors: Vec::new(),
         metadata: None,
         name: "oracle".into(),
-    };
-    plugins::to_stack(&img, None, false).expect("the fixture should open")
+    }
 }
 
 #[test]
@@ -174,7 +240,9 @@ fn the_library_registers_what_it_declares() {
 }
 
 /// The point of the whole phase: the same filter, one side called as a Rust
-/// trait and one side through the C vtable, must agree exactly.
+/// trait and one side through the C vtable, must agree exactly — for every
+/// sample type, each of which `Invert` computes in its own lane, so every
+/// lane of the native read and of the streamed result crosses.
 ///
 /// Everything but `metadata` is compared bit for bit. `metadata` cannot match
 /// and should not: the host deliberately blanks a result's `name` and `path`
@@ -188,8 +256,22 @@ fn a_loaded_plugin_matches_the_built_in_it_was_copied_from() {
     let mut from_library = plugin("dev.fasttiff.example.invert");
     let mut built_in = fasttiff_builtin_plugins::Invert;
 
-    for (channels, frames, new_window) in [(1usize, 1usize, true), (3, 2, true), (3, 2, false)] {
-        let s = stack(channels, frames);
+    let types = [
+        PixelType::U8,
+        PixelType::U16,
+        PixelType::I16,
+        PixelType::F32,
+        PixelType::U32,
+        PixelType::I32,
+        PixelType::F64,
+    ];
+    let shapes = [(1usize, 1usize, true), (3, 2, true), (3, 2, false)];
+    for (ty, (channels, frames, new_window)) in types
+        .into_iter()
+        .flat_map(|ty| shapes.map(|shape| (ty, shape)))
+    {
+        let source = typed_image(ty, channels, frames);
+        let s = typed(ty, channels, frames);
         let mut params = Params::new();
         params.set("new_window", ParamValue::Bool(new_window));
 
@@ -217,13 +299,16 @@ fn a_loaded_plugin_matches_the_built_in_it_was_copied_from() {
         assert_eq!(
             bare(got),
             bare(want),
-            "the library's result differs from the built-in's for \
+            "the library's result differs from the built-in's for {ty:?} \
              {channels}c x {frames}t, new_window={new_window}"
         );
         // Not vacuous: every plane of the stack must have been inverted, not
-        // just the one on screen.
+        // just the one on screen, and in the stack's own type, not widened
+        // to float on both sides alike.
         assert_eq!(want.planes.len(), channels * frames);
         assert_eq!(want.planes[0].len(), 20);
+        assert_eq!(want.pixel_type, ty);
+        assert_ne!(want.planes, source.planes, "{ty:?}: nothing was inverted");
         // And the calibration crossed, which is what `metadata` is for even
         // though the name and path cannot.
         let (wm, gm) = (

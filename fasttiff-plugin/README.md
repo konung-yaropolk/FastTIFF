@@ -160,6 +160,23 @@ built against a minor before 10, which does not know `U32`, `I32` or `F64`,
 is told `F32` for those stacks, as before, and reads them as `f32`; a result
 may be declared in any of them, and FastTIFF writes it as it is.
 
+A plugin that computes in the sample type itself — a maximum taken in `u16`,
+an inversion of `i32` — reads each plane into a `Vec` of the lane that type
+travels in (`Lane`: `u8`, `u16`, `u32`, `f32` or `f64`) instead:
+
+```rust
+let mut buf: Vec<u16> = Vec::new();                   // kept for the run
+host.read_plane_native_vec(Plane::new(c, z, t), &mut buf)?;  // a U16 or I16 stack
+out.push(host, PlaneRef::U16(&buf))?;
+```
+
+Match on `info.pixel_type` once and run a loop generic over `T: Lane` in each
+arm, pushing with `T::plane_ref(&buf)`; the example's `Invert` is written so.
+A `Vec` of another lane than the stack's type is refused before it is grown.
+A stack whose later frames are stored in another format than frame 0's is
+read in frame 0's type, each value rounded and clamped into it, and FastTIFF
+notes in the run's log when that changed one.
+
 `f32` holds integers exactly only up to 2^24, so a 32-bit integer stack's
 `read_plane_f32` rounds 16 777 217 to 16 777 216. `read_plane_f64` gives the
 same values without that rounding, exact for every integer of 32 bits or fewer

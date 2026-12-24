@@ -53,10 +53,12 @@ pub(super) struct Hdr<'a> {
 
 /// How a NIfTI datatype maps onto what the host can hold.
 ///
-/// This reader uses four of the host's sample types and NIfTI has eighteen,
-/// so most of this is widening. The two interesting rows are the ones that are
-/// *not* lossless, and they are called out in [`Datatype::widened_from`] so a
-/// reader of this file can see at a glance which conversions change a value.
+/// Every type of 32 bits or fewer, and doubles, are carried in a sample type
+/// of the host's that holds each of their values: in their own, or `int8`
+/// widened to `i16`. The interesting rows are the 64-bit integers, which no
+/// host type holds and which are carried as doubles, exact to 2^53; that is
+/// called out in [`Datatype::widened_from`] so a reader of this file can see
+/// at a glance which conversions can change a value.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Datatype {
     /// `NIFTI_TYPE_UINT8`.
@@ -70,12 +72,17 @@ pub(super) enum Datatype {
     I8,
     /// `NIFTI_TYPE_FLOAT32`.
     F32,
-    /// `NIFTI_TYPE_INT32`, converted to `f32`. **Lossy past 2^24.**
+    /// `NIFTI_TYPE_INT32`. The host's `PixelType::I32` carries it exactly,
+    /// as its bits in the `U32` lane.
     I32,
-    /// `NIFTI_TYPE_UINT32`, converted to `f32`. **Lossy past 2^24.**
+    /// `NIFTI_TYPE_UINT32`.
     U32,
-    /// `NIFTI_TYPE_FLOAT64`, narrowed to `f32`. **Lossy.**
+    /// `NIFTI_TYPE_FLOAT64`.
     F64,
+    /// `NIFTI_TYPE_INT64`, carried as `f64`. **Lossy past 2^53.**
+    I64,
+    /// `NIFTI_TYPE_UINT64`, carried as `f64`. **Lossy past 2^53.**
+    U64,
     /// `NIFTI_TYPE_RGB24`: three bytes per voxel, interleaved.
     Rgb24,
     /// `NIFTI_TYPE_RGBA32`: four bytes per voxel, interleaved.
@@ -101,9 +108,11 @@ impl Datatype {
     ///   channels. They are not what an MRI volume is, but they are what a
     ///   cryosection atlas is — the Visible Human is distributed this way —
     ///   and a colour volume refused is a file that does not open at all.
-    /// * the 64-bit integers (1024, 1280) and `FLOAT128` (1536) exceed `f32`'s
-    ///   range as well as its precision, so there is no conversion that is
-    ///   merely lossy rather than wrong.
+    /// * `FLOAT128` (1536) exceeds a double's range as well as its precision,
+    ///   so there is no conversion that is merely lossy rather than wrong.
+    ///   The 64-bit integers (1024, 1280) are read, as doubles: within a
+    ///   double's range, and exact to 2^53, as FastTIFF carries a 64-bit
+    ///   integer TIFF.
     pub(super) fn from_code(code: i16) -> Option<Self> {
         Some(match code {
             2 => Datatype::U8,
@@ -115,6 +124,8 @@ impl Datatype {
             256 => Datatype::I8,
             512 => Datatype::U16,
             768 => Datatype::U32,
+            1024 => Datatype::I64,
+            1280 => Datatype::U64,
             2304 => Datatype::Rgba32,
             _ => return None,
         })
@@ -156,7 +167,7 @@ impl Datatype {
             Datatype::I16 | Datatype::U16 => 2,
             Datatype::Rgb24 => 3,
             Datatype::F32 | Datatype::I32 | Datatype::U32 | Datatype::Rgba32 => 4,
-            Datatype::F64 => 8,
+            Datatype::F64 | Datatype::I64 | Datatype::U64 => 8,
         }
     }
 
@@ -164,23 +175,19 @@ impl Datatype {
     /// to say about it. `None` when it is exact.
     ///
     /// Reported rather than silent. Someone measuring intensities in a volume
-    /// that arrived as `int32` has a right to know it is being carried as
-    /// `f32`, because past 16,777,216 consecutive integers stop being
-    /// distinguishable — and a voxel count or a label map is exactly the kind
-    /// of `int32` volume where that matters.
+    /// that arrived as `int64` has a right to know it is being carried as a
+    /// double, because past 9,007,199,254,740,992 consecutive integers stop
+    /// being distinguishable — and a count or a label map is exactly the kind
+    /// of integer volume where that matters.
     pub(super) fn widened_from(self) -> Option<&'static str> {
         match self {
-            Datatype::I32 => Some(
-                "int32 voxels are carried as 32-bit float: values beyond \
-                 16777216 lose their last bits",
+            Datatype::I64 => Some(
+                "int64 voxels are carried as 64-bit float: values beyond \
+                 9007199254740992 lose their last bits",
             ),
-            Datatype::U32 => Some(
-                "uint32 voxels are carried as 32-bit float: values beyond \
-                 16777216 lose their last bits",
-            ),
-            Datatype::F64 => Some(
-                "float64 voxels are carried as 32-bit float, which keeps about \
-                 7 significant digits of each",
+            Datatype::U64 => Some(
+                "uint64 voxels are carried as 64-bit float: values beyond \
+                 9007199254740992 lose their last bits",
             ),
             _ => None,
         }

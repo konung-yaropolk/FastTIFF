@@ -159,9 +159,14 @@ fn plane_of(
         Datatype::U16 => PlaneData::U16(read!(u16, 2, |v| v)),
         Datatype::I16 => PlaneData::U16(read!(i16, 2, |v: i16| v as u16)),
         Datatype::F32 => PlaneData::F32(read!(f32, 4, |v| v)),
-        Datatype::I32 => PlaneData::F32(read!(i32, 4, |v| v as f32)),
-        Datatype::U32 => PlaneData::F32(read!(u32, 4, |v| v as f32)),
-        Datatype::F64 => PlaneData::F32(read!(f64, 8, |v| v as f32)),
+        // `i32` to the `U32` lane as its bits, as `i16` goes to `U16`.
+        Datatype::I32 => PlaneData::U32(read!(i32, 4, |v: i32| v as u32)),
+        Datatype::U32 => PlaneData::U32(read!(u32, 4, |v| v)),
+        Datatype::F64 => PlaneData::F64(read!(f64, 8, |v| v)),
+        // No lane holds a 64-bit integer: each is the nearest double, which
+        // is itself up to 2^53. `widened_from` says so.
+        Datatype::I64 => PlaneData::F64(read!(i64, 8, |v| v as f64)),
+        Datatype::U64 => PlaneData::F64(read!(u64, 8, |v| v as f64)),
     })
 }
 
@@ -212,7 +217,10 @@ fn pixel_type(datatype: Datatype) -> PixelType {
         Datatype::U16 => PixelType::U16,
         // Both signed types travel as `i16` bits; see `plane_of`.
         Datatype::I8 | Datatype::I16 => PixelType::I16,
-        Datatype::F32 | Datatype::I32 | Datatype::U32 | Datatype::F64 => PixelType::F32,
+        Datatype::F32 => PixelType::F32,
+        Datatype::I32 => PixelType::I32,
+        Datatype::U32 => PixelType::U32,
+        Datatype::F64 | Datatype::I64 | Datatype::U64 => PixelType::F64,
     }
 }
 

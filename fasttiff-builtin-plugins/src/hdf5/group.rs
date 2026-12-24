@@ -53,11 +53,13 @@ impl Group {
         // on their order, and each plane is converted at most once.
         let mut frames = Vec::with_capacity(self.members.len());
         let mut paths = String::from("HDF5 datasets in frame order:");
+        let mut said = Vec::new();
         for (i, &member) in self.members.iter().enumerate() {
             let mut frame_host = FrameProgress {
                 host,
                 index: i,
                 count: self.members.len(),
+                said: &mut said,
             };
             let entry = &entries[member];
             let frame = entry.read(file, filename, &mut frame_host)?;
@@ -201,6 +203,10 @@ struct FrameProgress<'a> {
     host: &'a mut dyn ImportHost,
     index: usize,
     count: usize,
+    /// What the members read so far have logged: a note each of a
+    /// thousand datasets of one type would give, such as that their 64-bit
+    /// integers are carried as doubles, is said once for the group.
+    said: &'a mut Vec<String>,
 }
 impl ImportHost for FrameProgress<'_> {
     fn progress(&mut self, fraction: f32) -> bool {
@@ -208,7 +214,10 @@ impl ImportHost for FrameProgress<'_> {
             .progress((self.index as f32 + fraction) / self.count as f32)
     }
     fn log(&mut self, message: &str) {
-        self.host.log(message);
+        if !self.said.iter().any(|m| m == message) {
+            self.said.push(message.to_owned());
+            self.host.log(message);
+        }
     }
 }
 

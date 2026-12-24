@@ -138,7 +138,7 @@ pub mod table;
 
 pub use animation::{Animation, AnimationOutput, MovieResolution, Pose};
 pub use export::{ExportRequest, Exporter};
-pub use host::{HostContext, HostContextExt, NativeBuf, NativeMut};
+pub use host::{HostContext, HostContextExt, Lane, NativeBuf, NativeMut};
 pub use image::{
     ChannelView, ImageInfo, Lut, PixelType, Plane, ViewParams, VolumeMode, VolumeView,
 };

@@ -565,13 +565,16 @@ fn z_project_sums_a_long_stack_exactly() {
     );
 }
 
-/// Max and Min give the same bits they gave before Sum and Mean moved to
-/// `f64` accumulation and planes were added a group and a block at a time.
+/// Max and Min give the same values they gave before Sum and Mean moved to
+/// `f64` accumulation and planes were added a group and a block at a time,
+/// and before they were taken in the stack's own type.
 ///
 /// Over a 16-bit ramp and a float stack with fractions, negatives, NaN and
 /// both infinities, along both axes. The digests are 64-bit FNV-1a of every
-/// output's shape and samples, taken from the plugin as it was before; print
-/// them with `FASTTIFF_PRINT_DIGESTS=1`.
+/// output's shape and samples, taken from the plugin as it was before, when
+/// every result was `F32`; print them with `FASTTIFF_PRINT_DIGESTS=1`. A
+/// 16-bit stack's projection is 16-bit now, and is hashed as the `f32`s its
+/// values are, so the digests did not change: its values did not.
 #[test]
 fn z_project_max_and_min_are_unchanged() {
     // A float stack whose samples are worth taking a maximum of: a hash of
@@ -619,8 +622,19 @@ fn z_project_max_and_min_are_unchanged() {
                 for n in [img.channels, img.slices, img.frames] {
                     eat(&(n as u64).to_le_bytes());
                 }
-                for plane in planes_f32(&img) {
-                    plane.iter().for_each(|v| eat(&v.to_bits().to_le_bytes()));
+                let want_type = if *name == "u16" {
+                    PixelType::U16
+                } else {
+                    PixelType::F32
+                };
+                assert_eq!(img.pixel_type, want_type, "{name}: in the stack's type");
+                for plane in &img.planes {
+                    let values: Vec<f32> = match plane {
+                        PlaneData::U16(v) => v.iter().map(|&x| f32::from(x)).collect(),
+                        PlaneData::F32(v) => v.clone(),
+                        other => panic!("{name}: a {:?} plane", other.pixel_type()),
+                    };
+                    values.iter().for_each(|v| eat(&v.to_bits().to_le_bytes()));
                 }
                 got.push((format!("{name}-{axis_name}{method_name}"), h));
             }
@@ -772,34 +786,358 @@ fn invert_runs_on_an_8_bit_stack() {
     }
 }
 
-/// A 32-bit integer stack, reported to a plugin as `I32`, is inverted as float
-/// and comes back `F32`, as it did when it was reported `F32`: about its
-/// measured range, the values the `f32` read gives. Stored back as `I32` they
-/// would look exact and not be — 16 777 217 is read as 16 777 216 — and the
-/// type's range, which reflects about -1/2, would move an ordinary image
-/// past two billion.
+/// A 32-bit integer stack is inverted in its own type, exactly, about the
+/// type's range: `-1 - v` for `I32` and `4294967295 - v` for `U32`, at
+/// their ends as everywhere, and 16 777 217, which `f32` reads as
+/// 16 777 216, to its own reflection. Run as the app runs it, across the C
+/// boundary, by a plugin told the stack's own type.
 #[test]
-fn invert_of_a_32_bit_integer_stack_is_float() {
-    let samples: [i32; 4] = [-5, 0, 1_000, 16_777_217];
-    let opts = WriterOptions::new(2, 2, SampleType::I32).metadata(StackMetaWrite::new(1, 1));
-    let mut w = TiffWriter::new(Cursor::new(Vec::new()), opts).unwrap();
-    let raw: Vec<u8> = samples.iter().flat_map(|v| v.to_le_bytes()).collect();
-    w.write_frame_bytes(&raw).unwrap();
-    let bytes = w.finish().unwrap().into_inner();
-    let s = Document::from_bytes(bytes, "wide.tif".into(), false).unwrap();
-
+fn invert_of_32_bit_integers_is_exact_at_the_ends_of_the_type() {
+    let ints: Vec<i32> = vec![i32::MIN, -5, 0, 16_777_217, i32::MAX, -16_777_217];
+    let s = i32_stack(3, 2, 1, std::slice::from_ref(&ints));
     let mut h = host(&s, 0);
-    assert_eq!(h.image().pixel_type, PixelType::I32);
-    let mut p = builtin::Invert;
-    let decls = p.params(&h);
-    let Outcome::NewDocument(img) = p.run(&mut h, &Params::defaults(&decls)).unwrap() else {
+    let decls = builtin::Invert.params(&h);
+    let Outcome::NewDocument(img) =
+        run_installed("dev.fasttiff.invert", &mut h, &Params::defaults(&decls)).unwrap()
+    else {
         panic!("Invert should open a document")
     };
     img.validate().unwrap();
-    assert_eq!(img.pixel_type, PixelType::F32);
-    let (lo, hi) = (-5.0f32, 16_777_217i32 as f32);
-    let want: Vec<f32> = samples.iter().map(|&v| lo + hi - v as f32).collect();
-    assert_eq!(planes_f32(&img)[0], &want);
+    assert_eq!(img.pixel_type, PixelType::I32);
+    let want: Vec<u32> = ints
+        .iter()
+        .map(|&v| (-1 - i64::from(v)) as i32 as u32)
+        .collect();
+    assert_eq!(img.planes[0], PlaneData::U32(want.clone()));
+    assert_eq!(
+        want.iter().map(|&v| v as i32).collect::<Vec<_>>(),
+        vec![i32::MAX, 4, -1, -16_777_218, i32::MIN, 16_777_216],
+        "the ends of the type swap"
+    );
+
+    let uints: Vec<u32> = vec![0, 1, 16_777_217, 3_000_000_001, u32::MAX - 1, u32::MAX];
+    let s = typed_stack(
+        SampleType::U32,
+        3,
+        2,
+        &[uints.iter().flat_map(|v| v.to_le_bytes()).collect()],
+    );
+    let mut h = host(&s, 0);
+    assert_eq!(h.image().pixel_type, PixelType::U32);
+    let Outcome::NewDocument(img) =
+        run_installed("dev.fasttiff.invert", &mut h, &Params::defaults(&decls)).unwrap()
+    else {
+        panic!("Invert should open a document")
+    };
+    assert_eq!(img.pixel_type, PixelType::U32);
+    assert_eq!(
+        img.planes[0],
+        PlaneData::U32(uints.iter().map(|&v| u32::MAX - v).collect())
+    );
+}
+
+/// A stack of doubles is measured and inverted in `f64`, and stays one: its
+/// values are not rounded to `f32` on the way, as they were when every float
+/// stack was inverted in `f32`.
+#[test]
+fn invert_of_doubles_stays_in_doubles() {
+    let values: Vec<f64> = vec![0.1, -2.5, 16_777_217.25, f64::NAN, 1e10, f64::INFINITY];
+    let s = typed_stack(
+        SampleType::F64,
+        3,
+        2,
+        &[values.iter().flat_map(|v| v.to_le_bytes()).collect()],
+    );
+    let mut h = host(&s, 0);
+    assert_eq!(h.image().pixel_type, PixelType::F64);
+    let decls = builtin::Invert.params(&h);
+    let Outcome::NewDocument(img) =
+        run_installed("dev.fasttiff.invert", &mut h, &Params::defaults(&decls)).unwrap()
+    else {
+        panic!("Invert should open a document")
+    };
+    assert_eq!(img.pixel_type, PixelType::F64);
+    // About the finite range, -2.5 to 1e10; the gaps are left as they are.
+    let pivot = -2.5 + 1e10;
+    let want: Vec<u64> = values
+        .iter()
+        .map(|&v| if v.is_finite() { pivot - v } else { v }.to_bits())
+        .collect();
+    let PlaneData::F64(got) = &img.planes[0] else {
+        panic!(
+            "expected the f64 lane, got {:?}",
+            img.planes[0].pixel_type()
+        )
+    };
+    assert_eq!(got.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), want);
+}
+
+// ------------------------------------------------ Z Project of wide types
+
+/// One plane of `st` samples per entry of `planes`, little-endian bytes,
+/// `w` x `h`, as a real TIFF: a stack a plugin is told is of `st`'s type.
+fn typed_stack(st: SampleType, w: u32, h: u32, planes: &[Vec<u8>]) -> Document {
+    let opts = WriterOptions::new(w, h, st).metadata(StackMetaWrite::new(1, 1));
+    let mut wr = TiffWriter::new(Cursor::new(Vec::new()), opts).unwrap();
+    for plane in planes {
+        wr.write_frame_bytes(plane).unwrap();
+    }
+    let bytes = wr.finish().unwrap().into_inner();
+    Document::from_bytes(bytes, "typed.tif".into(), false).expect("open")
+}
+
+/// Z Project `method` (the dialog's index) over every plane of the stack's
+/// one axis, run as the app runs it: across the C boundary.
+fn z_project_installed(s: &Document, method: usize) -> Box<ImageResult> {
+    let mut h = host(s, 0);
+    let decls = builtin::ZProject.params(&h);
+    let mut params = Params::defaults(&decls);
+    params.set("method", ParamValue::Choice(method));
+    let Outcome::NewDocument(img) =
+        run_installed("dev.fasttiff.zproject", &mut h, &params.clamp_to(&decls)).unwrap()
+    else {
+        panic!("expected a document")
+    };
+    img.validate().unwrap();
+    img
+}
+
+/// Max and Min of 32-bit integers are taken in their own type: 16 777 217,
+/// which `f32` reads as 16 777 216, stays itself, and so do the ends of the
+/// type. Their Mean is `F64`, each pixel's exact sum divided once, and their
+/// Sum the exact sum rounded once to `f32`.
+#[test]
+fn z_project_keeps_32_bit_integers_exact() {
+    let planes: Vec<Vec<i32>> = vec![
+        vec![16_777_217, -5, i32::MIN, 0],
+        vec![16_777_216, -4, i32::MIN + 1, 1],
+        vec![3, i32::MAX, 7, -1],
+    ];
+    let s = i32_stack(2, 2, 1, &planes);
+    let column = |i: usize| planes.iter().map(move |p| p[i]);
+    let bits = |v: Vec<i32>| PlaneData::U32(v.into_iter().map(|x| x as u32).collect());
+
+    let max = z_project_installed(&s, 0);
+    assert_eq!(max.pixel_type, PixelType::I32);
+    assert_eq!(
+        max.planes[0],
+        bits((0..4).map(|i| column(i).max().unwrap()).collect())
+    );
+    assert_eq!(
+        max.planes[0],
+        bits(vec![16_777_217, i32::MAX, 7, 1]),
+        "2^24 + 1 is kept"
+    );
+    let min = z_project_installed(&s, 2);
+    assert_eq!(min.pixel_type, PixelType::I32);
+    assert_eq!(min.planes[0], bits(vec![3, -5, i32::MIN, -1]));
+
+    let sums: Vec<f64> = (0..4).map(|i| column(i).map(f64::from).sum()).collect();
+    let mean = z_project_installed(&s, 1);
+    assert_eq!(mean.pixel_type, PixelType::F64);
+    assert_eq!(
+        mean.planes[0],
+        PlaneData::F64(sums.iter().map(|&v| v / 3.0).collect())
+    );
+    let sum = z_project_installed(&s, 3);
+    assert_eq!(sum.pixel_type, PixelType::F32);
+    assert_eq!(
+        sum.planes[0],
+        PlaneData::F32(sums.iter().map(|&v| v as f32).collect())
+    );
+}
+
+/// Unsigned 32-bit and double stacks likewise: Max and Min in their own
+/// types — past 2^31, where a signed reading of the bits would differ, and
+/// doubles with more digits than `f32` keeps — and Mean and Sum of doubles
+/// in `F64`.
+#[test]
+fn z_project_keeps_unsigned_32_bit_integers_and_doubles_exact() {
+    let uints: Vec<Vec<u32>> = vec![
+        vec![3_000_000_001, 16_777_217, 0, 5],
+        vec![3_000_000_000, 16_777_216, u32::MAX, 4],
+    ];
+    let s = typed_stack(
+        SampleType::U32,
+        2,
+        2,
+        &uints
+            .iter()
+            .map(|p| p.iter().flat_map(|v| v.to_le_bytes()).collect())
+            .collect::<Vec<_>>(),
+    );
+    let max = z_project_installed(&s, 0);
+    assert_eq!(max.pixel_type, PixelType::U32);
+    assert_eq!(
+        max.planes[0],
+        PlaneData::U32(vec![3_000_000_001, 16_777_217, u32::MAX, 5])
+    );
+    let min = z_project_installed(&s, 2);
+    assert_eq!(
+        min.planes[0],
+        PlaneData::U32(vec![3_000_000_000, 16_777_216, 0, 4])
+    );
+
+    let doubles: Vec<Vec<f64>> = vec![
+        vec![0.1, 16_777_217.25, -1e300, 2.0],
+        vec![0.2, 16_777_217.5, 1e300, 3.0],
+    ];
+    let s = typed_stack(
+        SampleType::F64,
+        2,
+        2,
+        &doubles
+            .iter()
+            .map(|p| p.iter().flat_map(|v| v.to_le_bytes()).collect())
+            .collect::<Vec<_>>(),
+    );
+    let max = z_project_installed(&s, 0);
+    assert_eq!(max.pixel_type, PixelType::F64);
+    assert_eq!(
+        max.planes[0],
+        PlaneData::F64(vec![0.2, 16_777_217.5, 1e300, 3.0])
+    );
+    let sums: Vec<f64> = (0..4).map(|i| doubles[0][i] + doubles[1][i]).collect();
+    let sum = z_project_installed(&s, 3);
+    assert_eq!(sum.pixel_type, PixelType::F64);
+    assert_eq!(sum.planes[0], PlaneData::F64(sums.clone()));
+    let mean = z_project_installed(&s, 1);
+    assert_eq!(mean.pixel_type, PixelType::F64);
+    assert_eq!(
+        mean.planes[0],
+        PlaneData::F64(sums.iter().map(|&v| v / 2.0).collect())
+    );
+}
+
+/// Max and Min of the narrow types across the C boundary, each in the type
+/// the stack is reported in: an 8-bit stack's in `U8`; a signed 16-bit one's
+/// in `I16`, compared as signed numbers — at the ends of the type and below
+/// zero, where comparing the lane's bits would take -1 for 65 535 — and a
+/// signed 8-bit one's, reported as `I16`, in `I16`, sign-extended.
+#[test]
+fn z_project_keeps_8_and_16_bit_stacks_in_their_types() {
+    let u8s = typed_stack(
+        SampleType::U8,
+        2,
+        2,
+        &[vec![0, 200, 7, 255], vec![9, 100, 7, 0]],
+    );
+    let max = z_project_installed(&u8s, 0);
+    assert_eq!(max.pixel_type, PixelType::U8);
+    assert_eq!(max.planes[0], PlaneData::U8(vec![9, 200, 7, 255]));
+    let min = z_project_installed(&u8s, 2);
+    assert_eq!(min.pixel_type, PixelType::U8);
+    assert_eq!(min.planes[0], PlaneData::U8(vec![0, 100, 7, 0]));
+
+    let bits = |v: [i16; 4]| PlaneData::U16(v.map(|x| x as u16).to_vec());
+    let le = |v: [i16; 4]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+    let i16s = typed_stack(
+        SampleType::I16,
+        2,
+        2,
+        &[le([-5, 100, i16::MAX, 7]), le([-6, -100, i16::MIN, 7])],
+    );
+    let max = z_project_installed(&i16s, 0);
+    assert_eq!(max.pixel_type, PixelType::I16);
+    assert_eq!(max.planes[0], bits([-5, 100, i16::MAX, 7]));
+    let min = z_project_installed(&i16s, 2);
+    assert_eq!(min.pixel_type, PixelType::I16);
+    assert_eq!(min.planes[0], bits([-6, -100, i16::MIN, 7]));
+
+    let i8s = typed_stack(
+        SampleType::I8,
+        2,
+        2,
+        &[
+            [-5i8, 100, 127, -128].map(|v| v as u8).to_vec(),
+            [-6i8, -100, -128, 127].map(|v| v as u8).to_vec(),
+        ],
+    );
+    assert_eq!(host(&i8s, 0).image().pixel_type, PixelType::I16);
+    let max = z_project_installed(&i8s, 0);
+    assert_eq!(max.pixel_type, PixelType::I16);
+    assert_eq!(max.planes[0], bits([-5, 100, 127, 127]));
+    let min = z_project_installed(&i8s, 2);
+    assert_eq!(min.pixel_type, PixelType::I16);
+    assert_eq!(min.planes[0], bits([-6, -100, -128, -128]));
+}
+
+/// Half floats, reported as `F32`, are projected in `F32`, exactly: a value
+/// with more fraction than an integer, a large negative one and the smallest
+/// subnormal half, 2^-24. A pixel that is `NaN` in every plane stays where
+/// the scan starts, minus infinity for Max and infinity for Min, as it did
+/// when every type was projected in `f32`.
+#[test]
+fn z_project_takes_half_floats_exactly_as_f32() {
+    // 0.25, -1000.5, 2^-24 and NaN; 0.125, -2000, 0 and NaN.
+    let le = |v: [u16; 4]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+    let s = typed_stack(
+        SampleType::F16,
+        2,
+        2,
+        &[
+            le([0x3400, 0xe3d1, 0x0001, 0x7e00]),
+            le([0x3000, 0xe7d0, 0x0000, 0x7e00]),
+        ],
+    );
+    assert_eq!(host(&s, 0).image().pixel_type, PixelType::F32);
+    let tiny = 2f32.powi(-24);
+    let max = z_project_installed(&s, 0);
+    assert_eq!(max.pixel_type, PixelType::F32);
+    assert_eq!(
+        max.planes[0],
+        PlaneData::F32(vec![0.25, -1000.5, tiny, f32::NEG_INFINITY])
+    );
+    let min = z_project_installed(&s, 2);
+    assert_eq!(min.pixel_type, PixelType::F32);
+    assert_eq!(
+        min.planes[0],
+        PlaneData::F32(vec![0.125, -2000.0, 0.0, f32::INFINITY])
+    );
+}
+
+/// A signed 16-bit stack is inverted in its own type, `-1 - v`, which swaps
+/// the ends of the type and takes -1 to 0; and a signed 8-bit one, reported
+/// as `I16`, is inverted as the `I16` values it is reported as.
+#[test]
+fn invert_of_signed_16_bit_is_exact_at_the_ends_of_the_type() {
+    let run = |s: &Document| {
+        let mut h = host(s, 0);
+        let decls = builtin::Invert.params(&h);
+        let Outcome::NewDocument(img) =
+            run_installed("dev.fasttiff.invert", &mut h, &Params::defaults(&decls)).unwrap()
+        else {
+            panic!("Invert should open a document")
+        };
+        img.validate().unwrap();
+        img
+    };
+    let bits = |v: &[i16]| PlaneData::U16(v.iter().map(|&x| x as u16).collect());
+
+    let values = [i16::MIN, -1, 0, 1000, i16::MAX, -32_767];
+    let s = typed_stack(
+        SampleType::I16,
+        3,
+        2,
+        &[values.iter().flat_map(|v| v.to_le_bytes()).collect()],
+    );
+    let img = run(&s);
+    assert_eq!(img.pixel_type, PixelType::I16);
+    assert_eq!(
+        img.planes[0],
+        bits(&[i16::MAX, 0, -1, -1001, i16::MIN, 32_766])
+    );
+
+    let values = [i8::MIN, -1, 0, 100, i8::MAX, -127];
+    let s = typed_stack(
+        SampleType::I8,
+        3,
+        2,
+        &[values.iter().map(|&v| v as u8).collect()],
+    );
+    let img = run(&s);
+    assert_eq!(img.pixel_type, PixelType::I16);
+    assert_eq!(img.planes[0], bits(&[127, 0, -1, -101, -128, 126]));
 }
 
 /// The borrow shortcut in `read_plane_f32` must produce the same numbers as the

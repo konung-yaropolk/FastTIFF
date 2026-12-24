@@ -227,21 +227,143 @@ fn float_voxels_arrive_as_floats() {
     let _ = std::fs::remove_file(&path);
 }
 
-/// A widened type says so, because someone measuring a label map carried as
-/// `f32` has a right to know its larger values are no longer distinguishable.
+/// The 32-bit integers and doubles arrive in their own types, every value
+/// as the file holds it: 2^24 + 1, which `f32` would read as 2^24, the ends
+/// of each integer type, and doubles bit for bit, `-0.0` and a `NaN`'s
+/// payload included. A signed volume's samples travel as their bits in the
+/// `U32` lane. Nothing is said about them: nothing was lost.
+#[test]
+fn wide_voxels_arrive_in_their_own_types_exactly() {
+    let ints: [i32; 4] = [i32::MIN, -1, 16_777_217, i32::MAX];
+    let uints: [u32; 4] = [0, 16_777_217, 3_000_000_001, u32::MAX];
+    let doubles: [f64; 4] = [0.1, -0.0, 1e300, f64::from_bits(0x7ff8_0000_0000_beef)];
+    for big_endian in [false, true] {
+        let file = |name: &str, code: i16, bitpix: i16, data: Vec<u8>| {
+            let mut b = Build::new(4, 1, 1, 1, code, bitpix);
+            if big_endian {
+                b = b.big_endian();
+            }
+            let path = temp(&format!("{name}-{big_endian}.nii"));
+            std::fs::write(&path, b.with_data(&data)).expect("write");
+            let mut notes = Notes::default();
+            let got = import(&path, &mut notes).expect("import");
+            let _ = std::fs::remove_file(&path);
+            assert!(
+                !notes.said("lose"),
+                "{name}: nothing is lost, so nothing is said: {:?}",
+                notes.lines
+            );
+            got.image
+        };
+        let bytes = |b: Vec<[u8; 4]>| b.concat();
+
+        let got = file(
+            "int32",
+            8,
+            32,
+            bytes(
+                ints.iter()
+                    .map(|v| {
+                        if big_endian {
+                            v.to_be_bytes()
+                        } else {
+                            v.to_le_bytes()
+                        }
+                    })
+                    .collect(),
+            ),
+        );
+        assert_eq!(got.pixel_type, PixelType::I32);
+        assert_eq!(
+            got.planes[0],
+            PlaneData::U32(ints.iter().map(|&v| v as u32).collect())
+        );
+
+        let got = file(
+            "uint32",
+            768,
+            32,
+            bytes(
+                uints
+                    .iter()
+                    .map(|v| {
+                        if big_endian {
+                            v.to_be_bytes()
+                        } else {
+                            v.to_le_bytes()
+                        }
+                    })
+                    .collect(),
+            ),
+        );
+        assert_eq!(got.pixel_type, PixelType::U32);
+        assert_eq!(got.planes[0], PlaneData::U32(uints.to_vec()));
+
+        let data: Vec<u8> = doubles
+            .iter()
+            .flat_map(|v| {
+                if big_endian {
+                    v.to_be_bytes()
+                } else {
+                    v.to_le_bytes()
+                }
+            })
+            .collect();
+        let got = file("float64", 64, 64, data);
+        assert_eq!(got.pixel_type, PixelType::F64);
+        let PlaneData::F64(back) = &got.planes[0] else {
+            panic!(
+                "expected the f64 lane, got {:?}",
+                got.planes[0].pixel_type()
+            )
+        };
+        assert_eq!(
+            back.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            doubles.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            "every double, bit for bit"
+        );
+    }
+}
+
+/// A 64-bit integer volume opens as doubles, exact to 2^53, and says where
+/// that stops: someone measuring a label map carried as a double has a right
+/// to know its largest values are no longer distinguishable.
 #[test]
 fn a_lossy_conversion_is_reported_rather_than_performed_silently() {
-    let b = Build::new(2, 1, 1, 1, 8, 32); // int32
-    let path = temp("i32.nii");
-    std::fs::write(&path, b.with_data(&[0u8; 8])).expect("write");
-    let mut notes = Notes::default();
-    import(&path, &mut notes).expect("import");
-    assert!(
-        notes.said("int32") && notes.said("16777216"),
-        "should say what it did and where it stops being exact: {:?}",
-        notes.lines
-    );
-    let _ = std::fs::remove_file(&path);
+    for (name, code, data, want) in [
+        (
+            "int64",
+            1024,
+            [-(1i64 << 53), -1, 1 << 53, i64::MAX]
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect::<Vec<u8>>(),
+            vec![-(2f64.powi(53)), -1.0, 2f64.powi(53), 2f64.powi(63)],
+        ),
+        (
+            "uint64",
+            1280,
+            [0u64, 1 << 53, (1 << 53) + 1, u64::MAX]
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect(),
+            vec![0.0, 2f64.powi(53), 2f64.powi(53), 2f64.powi(64)],
+        ),
+    ] {
+        let b = Build::new(4, 1, 1, 1, code, 64);
+        let path = temp(&format!("{name}.nii"));
+        std::fs::write(&path, b.with_data(&data)).expect("write");
+        let mut notes = Notes::default();
+        let got = import(&path, &mut notes).expect("import");
+        let _ = std::fs::remove_file(&path);
+        assert!(
+            notes.said(name) && notes.said("9007199254740992"),
+            "should say what it did and where it stops being exact: {:?}",
+            notes.lines
+        );
+        assert_eq!(got.image.pixel_type, PixelType::F64);
+        assert_eq!(got.image.planes[0], PlaneData::F64(want), "{name}");
+    }
 }
 
 /// The metadata the viewer can actually honour: voxel sizes, their unit, the

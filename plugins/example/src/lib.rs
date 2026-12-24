@@ -41,9 +41,10 @@
 //! folder...** opens.
 
 use fasttiff_plugin::api::{
-    Confidence, ExportRequest, Exporter, FileType, HostContext, HostContextExt, ImageResult,
-    ImportHost, ImportRequest, ImportResult, Importer, Outcome, ParamDecl, ParamKind, Params,
-    PixelType, Plane, PlaneData, Plot, Plugin, PluginError, PluginInfo, Roi, SelectionKind, Series,
+    Confidence, ExportRequest, Exporter, FileType, HostContext, HostContextExt, ImageInfo,
+    ImageResult, ImageSpec, ImageStream, ImportHost, ImportRequest, ImportResult, Importer, Lane,
+    Outcome, ParamDecl, ParamKind, Params, PixelType, Plane, PlaneData, Plot, Plugin, PluginError,
+    PluginInfo, Roi, SelectionKind, Series, StreamTarget,
 };
 use std::path::Path;
 
@@ -51,91 +52,28 @@ use std::path::Path;
 
 /// Invert whatever is loaded, about the sample type's range.
 ///
-/// Deliberately identical to `fasttiff_builtin_plugins::Invert`,
-/// down to the NaN handling and the result's name. The test that compares them
+/// Deliberately identical to `fasttiff_builtin_plugins::Invert`, down to the
+/// NaN handling, the result's type and its name. The test that compares them
 /// is only meaningful while that stays true — if you change one, change both.
 ///
 /// It is also, incidentally, the example of the thing a plugin author gets
 /// wrong first: a filter that reads through `read_plane_f32` and stores
 /// `PlaneData::F32` has quietly doubled the size of every 8- and 16-bit file it
-/// touches. `Store` below is the whole fix, and it is nine lines.
+/// touches, and rounded every 32-bit integer past 2^24 — 16 777 217 comes
+/// back as 16 777 216. The fix is to compute in the stack's own type: match
+/// on its `pixel_type` once, and in each arm run a loop generic over the
+/// [`Lane`] that type travels in, each plane read into a `Vec` of it with
+/// [`read_plane_native_vec`](HostContextExt::read_plane_native_vec).
+///
+/// Integers are reflected about their type's ends, `lo + hi - v`: `255 - v`
+/// for 8-bit, `65535 - v` for 16-bit, `-1 - v` for the signed types and
+/// `4294967295 - v` for unsigned 32-bit. Over a type's whole range that is
+/// the complement of the sample's bits, so it is exact and never out of
+/// range. Floats have no range of their own, so a float stack is measured —
+/// one pass for its finite minimum and maximum — and reflected about them in
+/// its own type, `f32` or `f64`.
 #[derive(Default)]
 pub struct Invert;
-
-/// What a result's samples are stored as, so a filter gives back what it was
-/// given.
-///
-/// `read_plane_f32` hands over the file's own sample values as `f32` — 0..255
-/// for an 8-bit file, 0..65535 for a 16-bit one — because that is the one type
-/// every stack can be read as. It does not follow that the *result* should be
-/// float: `f32` has a 24-bit mantissa, so every `u8` and `u16` survives the
-/// trip exactly and can be put back.
-///
-/// The 32-bit integer and double types do not: `f32` rounds 16 777 217 to
-/// 16 777 216. A result computed in `f32` from them is given back as `F32`,
-/// what it holds, rather than as rounded values in a type that looks exact.
-#[derive(Clone, Copy)]
-enum Store {
-    U8,
-    U16,
-    I16,
-    F32,
-}
-
-impl Store {
-    fn of(source: PixelType) -> Self {
-        match source {
-            PixelType::U8 => Store::U8,
-            PixelType::U16 => Store::U16,
-            PixelType::I16 => Store::I16,
-            PixelType::F32 | PixelType::U32 | PixelType::I32 | PixelType::F64 => Store::F32,
-        }
-    }
-
-    fn pixel_type(self) -> PixelType {
-        match self {
-            Store::U8 => PixelType::U8,
-            Store::U16 => PixelType::U16,
-            Store::I16 => PixelType::I16,
-            Store::F32 => PixelType::F32,
-        }
-    }
-
-    /// The range this width can hold; `None` for float, which has none.
-    fn range(self) -> Option<(f32, f32)> {
-        match self {
-            Store::U8 => Some((0.0, 255.0)),
-            Store::U16 => Some((0.0, 65535.0)),
-            Store::I16 => Some((-32768.0, 32767.0)),
-            Store::F32 => None,
-        }
-    }
-
-    /// The signed arm is the one to be careful with: the contract has no
-    /// `PlaneData::I16`, so signed samples travel as the same sixteen bits in
-    /// the `U16` lane, declared `PixelType::I16`.
-    fn plane(self, v: Vec<f32>) -> PlaneData {
-        let whole = |x: f32, lo: f32, hi: f32| {
-            if x.is_nan() {
-                lo
-            } else {
-                x.clamp(lo, hi).round()
-            }
-        };
-        match self {
-            Store::U8 => PlaneData::U8(v.iter().map(|&x| whole(x, 0.0, 255.0) as u8).collect()),
-            Store::U16 => {
-                PlaneData::U16(v.iter().map(|&x| whole(x, 0.0, 65535.0) as u16).collect())
-            }
-            Store::I16 => PlaneData::U16(
-                v.iter()
-                    .map(|&x| whole(x, -32768.0, 32767.0) as i16 as u16)
-                    .collect(),
-            ),
-            Store::F32 => PlaneData::F32(v),
-        }
-    }
-}
 
 impl Plugin for Invert {
     fn info(&self) -> PluginInfo {
@@ -166,92 +104,166 @@ impl Plugin for Invert {
         if info.plane_len() == 0 {
             return Err(PluginError::unsupported("the stack has no pixels"));
         }
-        let channels = info.channels.max(1);
-        let slices = info.slices.max(1);
-        let frames = info.frames.max(1);
-        let store = Store::of(info.pixel_type);
-        let n_planes = channels * slices * frames;
+        // One match, for the run: each arm is a loop over its own lane.
+        match info.pixel_type {
+            PixelType::U8 => complement::<u8>(host, params),
+            PixelType::U16 | PixelType::I16 => complement::<u16>(host, params),
+            PixelType::U32 | PixelType::I32 => complement::<u32>(host, params),
+            PixelType::F32 => reflect::<f32>(host, params),
+            PixelType::F64 => reflect::<f64>(host, params),
+        }
+    }
+}
 
-        let measured = store.range().is_none();
-        let (lo, hi) = match store.range() {
-            Some(range) => range,
-            None => {
-                let mut lo = f32::INFINITY;
-                let mut hi = f32::NEG_INFINITY;
-                let mut buf = Vec::new();
-                let mut done = 0usize;
-                for t in 0..frames {
-                    for z in 0..slices {
-                        for c in 0..channels {
-                            if !host.progress(0.5 * done as f32 / n_planes as f32) {
-                                return Ok(Outcome::Cancelled);
-                            }
-                            host.read_plane_f32(Plane::new(c, z, t), &mut buf)?;
-                            for &v in buf.iter().filter(|v| v.is_finite()) {
-                                lo = lo.min(v);
-                                hi = hi.max(v);
-                            }
-                            done += 1;
-                        }
-                    }
-                }
-                if lo > hi {
-                    return Err(PluginError::unsupported(
-                        "this stack has no finite samples to invert",
-                    ));
-                }
-                host.log(&format!(
-                    "float data: inverted about its own measured range, {lo} to {hi}"
-                ));
-                (lo, hi)
+/// Every plane of a stack of `info`'s shape, `(c, z, t)` in the order a
+/// result takes them: channel fastest, then Z, then T.
+fn every_plane(info: ImageInfo) -> impl Iterator<Item = Plane> {
+    let (channels, slices, frames) = (info.channels.max(1), info.slices.max(1), info.frames.max(1));
+    (0..frames).flat_map(move |t| {
+        (0..slices).flat_map(move |z| (0..channels).map(move |c| Plane::new(c, z, t)))
+    })
+}
+
+/// The result: the stack's shape, type and metadata, handed over a plane at
+/// a time, so a stack bigger than memory can be inverted too.
+fn begin(host: &mut dyn HostContext) -> Result<ImageStream, PluginError> {
+    let info = host.image();
+    let spec = ImageSpec {
+        width: info.width,
+        height: info.height,
+        channels: info.channels.max(1),
+        slices: info.slices.max(1),
+        frames: info.frames.max(1),
+        pixel_type: info.pixel_type,
+        channel_colors: Vec::new(),
+        metadata: Some(host.stack_info().clone()),
+        name: format!("{}-inverted", host.stack_info().stem()),
+    };
+    ImageStream::begin(host, spec)
+}
+
+/// Where the finished result goes. The checkbox, which is the other half of
+/// why this is the example: a result either opens in a window of its own or
+/// takes the place of the one it came from, and only the user knows which.
+fn target(params: &Params) -> StreamTarget {
+    if params.bool("new_window", true) {
+        StreamTarget::NewDocument
+    } else {
+        StreamTarget::ReplaceDocument
+    }
+}
+
+/// An integer stack's lane, whose samples a type's whole range reflects by
+/// complementing their bits: `255 - v` is `!v` for `u8`, `65535 - v` for
+/// `u16`, and `-1 - v`, the reflection about `i16::MIN + i16::MAX`, is `!v`
+/// for an `i16` carried as its bits. Exact for every sample, and never out
+/// of range.
+trait Complement: Lane + std::ops::Not<Output = Self> {}
+impl Complement for u8 {}
+impl Complement for u16 {}
+impl Complement for u32 {}
+
+/// Invert an integer stack in its own type, a plane at a time.
+fn complement<T: Complement>(
+    host: &mut dyn HostContext,
+    params: &Params,
+) -> Result<Outcome, PluginError> {
+    let n_planes = host.image().plane_count().max(1);
+    let mut out = begin(host)?;
+    let mut buf: Vec<T> = Vec::new();
+    for (done, plane) in every_plane(host.image()).enumerate() {
+        if !host.progress(done as f32 / n_planes as f32) {
+            return Ok(Outcome::Cancelled);
+        }
+        host.read_plane_native_vec(plane, &mut buf)?;
+        buf.iter_mut().for_each(|v| *v = !*v);
+        out.push(host, T::plane_ref(&buf))?;
+    }
+    out.finish(target(params))
+}
+
+/// A float lane, `f32` or `f64`: what [`reflect`] measures and inverts in.
+trait Float:
+    Lane + PartialOrd + std::fmt::Display + std::ops::Add<Output = Self> + std::ops::Sub<Output = Self>
+{
+    const INFINITY: Self;
+    const NEG_INFINITY: Self;
+    fn is_finite(self) -> bool;
+    fn min(self, other: Self) -> Self;
+    fn max(self, other: Self) -> Self;
+}
+
+macro_rules! float {
+    ($($t:ty),*) => {$(
+        impl Float for $t {
+            const INFINITY: $t = <$t>::INFINITY;
+            const NEG_INFINITY: $t = <$t>::NEG_INFINITY;
+            #[inline(always)]
+            fn is_finite(self) -> bool {
+                <$t>::is_finite(self)
             }
-        };
-        let pivot = lo + hi;
-
-        let mut planes: Vec<PlaneData> = Vec::with_capacity(n_planes);
-        let mut buf = Vec::new();
-        let mut done = 0usize;
-        let (base, span) = if measured { (0.5, 0.5) } else { (0.0, 1.0) };
-        for t in 0..frames {
-            for z in 0..slices {
-                for c in 0..channels {
-                    if !host.progress(base + span * done as f32 / n_planes as f32) {
-                        return Ok(Outcome::Cancelled);
-                    }
-                    host.read_plane_f32(Plane::new(c, z, t), &mut buf)?;
-                    for v in buf.iter_mut() {
-                        if v.is_finite() {
-                            *v = pivot - *v;
-                        }
-                    }
-                    planes.push(store.plane(std::mem::take(&mut buf)));
-                    done += 1;
-                }
+            #[inline(always)]
+            fn min(self, other: $t) -> $t {
+                <$t>::min(self, other)
+            }
+            #[inline(always)]
+            fn max(self, other: $t) -> $t {
+                <$t>::max(self, other)
             }
         }
+    )*};
+}
 
-        let image = ImageResult {
-            width: info.width,
-            height: info.height,
-            channels,
-            slices,
-            frames,
-            pixel_type: store.pixel_type(),
-            planes,
-            channel_colors: Vec::new(),
-            metadata: Some(host.stack_info().clone()),
-            name: format!("{}-inverted", host.stack_info().stem()),
-        };
-        image.validate()?;
-        // The checkbox, which is the other half of why this is the example:
-        // a result either opens in a window of its own or takes the place of
-        // the one it came from, and only the user knows which.
-        Ok(if params.bool("new_window", true) {
-            Outcome::NewDocument(Box::new(image))
-        } else {
-            Outcome::ReplaceDocument(Box::new(image))
-        })
+float!(f32, f64);
+
+/// Invert a float stack about its own measured range, in its own type.
+fn reflect<T: Float>(host: &mut dyn HostContext, params: &Params) -> Result<Outcome, PluginError> {
+    let n_planes = host.image().plane_count().max(1);
+    // Half the bar for measuring, half for inverting: the two passes cost
+    // the same, and a bar that reached the end and started again reads as a
+    // stall.
+    let bar = |done: usize, pass: usize| 0.5 * (pass * n_planes + done) as f32 / n_planes as f32;
+
+    let mut lo = T::INFINITY;
+    let mut hi = T::NEG_INFINITY;
+    let mut buf: Vec<T> = Vec::new();
+    for (done, plane) in every_plane(host.image()).enumerate() {
+        if !host.progress(bar(done, 0)) {
+            return Ok(Outcome::Cancelled);
+        }
+        host.read_plane_native_vec(plane, &mut buf)?;
+        for &v in buf.iter().filter(|v| v.is_finite()) {
+            lo = lo.min(v);
+            hi = hi.max(v);
+        }
     }
+    if lo > hi {
+        return Err(PluginError::unsupported(
+            "this stack has no finite samples to invert",
+        ));
+    }
+    host.log(&format!(
+        "float data: inverted about its own measured range, {lo} to {hi}"
+    ));
+    let pivot = lo + hi;
+
+    let mut out = begin(host)?;
+    for (done, plane) in every_plane(host.image()).enumerate() {
+        if !host.progress(bar(done, 1)) {
+            return Ok(Outcome::Cancelled);
+        }
+        host.read_plane_native_vec(plane, &mut buf)?;
+        // A non-finite sample has no reflection; it is left as it is rather
+        // than becoming the bottom of the range, which would turn a gap into
+        // a measurement.
+        for v in buf.iter_mut() {
+            if v.is_finite() {
+                *v = pivot - *v;
+            }
+        }
+        out.push(host, T::plane_ref(&buf))?;
+    }
+    out.finish(target(params))
 }
 
 // ------------------------------------------------------------------- importer

@@ -168,23 +168,6 @@ fn a_nan_sample_lands_at_the_bottom_of_the_range() {
     }
 }
 
-/// The range each width inverts about, and the one that has none.
-#[test]
-fn only_float_has_no_range_of_its_own() {
-    assert_eq!(Store::U8.range(), Some((0.0, 255.0)));
-    assert_eq!(Store::U16.range(), Some((0.0, 65535.0)));
-    assert_eq!(Store::I16.range(), Some((-32768.0, 32767.0)));
-    assert_eq!(Store::U32.range(), Some((0.0, u32::MAX as f32)));
-    assert_eq!(Store::I32.range(), Some((i32::MIN as f32, i32::MAX as f32)));
-    for float in [Store::F32, Store::F64] {
-        assert_eq!(
-            float.range(),
-            None,
-            "a float stack's range has to be measured, not assumed"
-        );
-    }
-}
-
 /// A tool computing in `f32` keeps the source's width where `f32` holds every
 /// value of it, and stores 32-bit integers and doubles, which its read has
 /// rounded, as `F32`; a tool moving samples keeps every type.

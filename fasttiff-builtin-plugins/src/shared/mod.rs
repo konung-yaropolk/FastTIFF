@@ -170,8 +170,8 @@ pub(crate) fn target(params: &Params) -> StreamTarget {
 ///   planes, a split — reads each plane in the stack's own type and hands it
 ///   on as it came ([`push_native`](Self::push_native)): each sample is read
 ///   once and written once, at its own width, and nothing is rounded.
-/// - One that computes — an inversion, a registration, a deconvolution —
-///   reads `f32`, works on it, and stores what it made through
+/// - One that computes in `f32` — a registration, a deconvolution — reads
+///   `f32`, works on it, and stores what it made through
 ///   [`encode`](Self::encode) or [`plane`](Self::plane), in the store
 ///   [`for_compute`](Self::for_compute) picks: the source's width where an
 ///   `f32` holds every value of it, rounded and clamped by the plugin
@@ -212,6 +212,10 @@ impl Store {
     /// a double's seventh digit) the tool's `f32` read rounded. Its result is
     /// then the values it computed, in the type they are in, rather than
     /// those values in a type that promises the file's precision.
+    #[cfg_attr(
+        not(any(feature = "_shared-edges", feature = "plugin-deconvolve")),
+        allow(dead_code)
+    )]
     pub(crate) fn for_compute(source: PixelType) -> Self {
         match source {
             PixelType::U32 | PixelType::I32 | PixelType::F64 => Store::F32,
@@ -228,27 +232,6 @@ impl Store {
             Store::U32 => PixelType::U32,
             Store::I32 => PixelType::I32,
             Store::F64 => PixelType::F64,
-        }
-    }
-
-    /// The range a sample of this width can hold, for the tools that need one.
-    /// `None` for float, which has no range of its own to invert about. The
-    /// 32-bit integer ranges are the nearest `f32`s to their ends; a tool
-    /// computing in `f32` stores such a stack as `F32`
-    /// ([`for_compute`](Self::for_compute)), and so does not ask.
-    ///
-    /// `Filters > Invert` is the only one that needs it, and can be compiled
-    /// out — hence the conditional allow rather than a plain one, so that the
-    /// method is still held to being used in the build that has its user.
-    #[cfg_attr(not(feature = "plugin-image-tools"), allow(dead_code))]
-    pub(crate) fn range(self) -> Option<(f32, f32)> {
-        match self {
-            Store::U8 => Some((0.0, 255.0)),
-            Store::U16 => Some((0.0, 65535.0)),
-            Store::I16 => Some((-32768.0, 32767.0)),
-            Store::U32 => Some((0.0, u32::MAX as f32)),
-            Store::I32 => Some((i32::MIN as f32, i32::MAX as f32)),
-            Store::F32 | Store::F64 => None,
         }
     }
 
@@ -294,6 +277,10 @@ impl Store {
     /// recording of a thousand planes costs one buffer rather than a thousand,
     /// sized at the first and written over after. A float plane is lent as
     /// it is.
+    #[cfg_attr(
+        not(any(feature = "_shared-edges", feature = "plugin-deconvolve")),
+        allow(dead_code)
+    )]
     pub(crate) fn encode<'a>(self, v: &'a [f32], into: &'a mut Stored) -> PlaneRef<'a> {
         match self {
             Store::U8 => {
@@ -326,6 +313,10 @@ impl Store {
     /// `out` is always the lane this width travels in and as long as `v` —
     /// [`plane`](Self::plane) and [`encode`](Self::encode) make it so —
     /// which is all the narrowing refuses, so it cannot refuse here.
+    #[cfg_attr(
+        not(any(feature = "_shared-edges", feature = "plugin-deconvolve")),
+        allow(dead_code)
+    )]
     fn narrow(self, mut out: NativeMut<'_>, v: &[f32]) {
         out.narrow_from(self.pixel_type(), v)
             .expect("a store narrows into its own lane, one sample for each value");
@@ -372,6 +363,10 @@ impl Store {
 
 /// The buffer [`Store::encode`] fills, kept by the tool for its whole run.
 #[cfg(feature = "_shared-store")]
+#[cfg_attr(
+    not(any(feature = "_shared-edges", feature = "plugin-deconvolve")),
+    allow(dead_code)
+)]
 #[derive(Default)]
 pub(crate) struct Stored {
     u8: Vec<u8>,
