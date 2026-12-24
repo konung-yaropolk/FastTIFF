@@ -20,7 +20,7 @@
 
 use crate::cpu_state::{ChannelAllocation, VolumeState};
 use crate::pack::{PackedVolume, TexelFormat, UploadCursor, VolumeLayout};
-use crate::renderer::{ImageRenderer, UploadProgress, VolumeCaps, VolumeRenderer};
+use crate::renderer::{ImageRenderer, Meanwhile, UploadProgress, VolumeCaps, VolumeRenderer};
 use crate::shaders::{self, GlslProgram};
 use crate::uniforms::{self, CompositeParams};
 use crate::{
@@ -123,16 +123,30 @@ struct VolumeGl {
     /// The reduced-size render target: framebuffer, colour texture, size.
     lowres: Option<(glow::NativeFramebuffer, glow::NativeTexture, (u32, u32))>,
     /// A new volume being written a share a call
-    /// (`upload_packed_volume_sliced`), and how far it has got. The volume
-    /// is not drawn while this is here: its textures are part written.
+    /// (`upload_packed_volume_sliced`), and how far it has got. Nothing is
+    /// drawn while it is written into the volume's own textures, which are
+    /// part written; the volume there is, while it is written into textures
+    /// of its own ([`SlicedUpload::staged`]).
     upload: Option<SlicedUpload>,
 }
+
+/// What a volume texture is allocated as: its size, internal format and
+/// number of levels.
+type TexAlloc = ((u32, u32, u32), u32, u32);
+
+/// A placeholder's [`TexAlloc`].
+const PLACEHOLDER: TexAlloc = ((1, 1, 1), glow::R8, 1);
 
 /// A volume written into new textures a share a call: the volume, kept for
 /// the calls to come, and where the writing has got to.
 struct SlicedUpload {
     volume: Arc<PackedVolume>,
     cursor: UploadCursor,
+    /// The textures it is written into, and what each is allocated as, when
+    /// they are not the volume's own: the complete volume there is drawn
+    /// meanwhile ([`Meanwhile::Previous`]), and these take its place once
+    /// it is all written.
+    staged: Option<([glow::NativeTexture; 2], [TexAlloc; 2])>,
 }
 
 impl VolumeGl {
@@ -193,8 +207,9 @@ impl VolumeGl {
     }
 
     /// Put 1x1x1 placeholders in place of every volume texture that is not
-    /// one already, and forget the volume.
+    /// one already, and forget the volume, and any being written.
     unsafe fn clear(&mut self, gl: &glow::Context) {
+        self.drop_upload(gl);
         for t in 0..2 {
             if self.tex_alloc[t] != ((1, 1, 1), glow::R8, 1) {
                 self.tex[t] = renew_texture(gl, self.tex[t]);
@@ -205,7 +220,115 @@ impl VolumeGl {
         }
         drain_errors(gl);
         self.state.forget();
-        self.upload = None;
+    }
+
+    /// End the upload under way, if one is, its own textures deleted.
+    /// Returns whether it was being written into the volume's: then nothing
+    /// complete is there.
+    unsafe fn drop_upload(&mut self, gl: &glow::Context) -> bool {
+        match self.upload.take() {
+            Some(SlicedUpload {
+                staged: Some((tex, _)),
+                ..
+            }) => {
+                for t in tex {
+                    gl.delete_texture(t);
+                }
+                false
+            }
+            Some(_) => true,
+            None => false,
+        }
+    }
+
+    /// Whether a complete volume is there to be drawn: one is recorded, and
+    /// it is not being written into.
+    fn complete(&self) -> bool {
+        self.state.layout.is_some() && self.upload.as_ref().is_none_or(|up| up.staged.is_some())
+    }
+
+    /// What texture `t` of a volume of `layout` is allocated as.
+    fn alloc_for(layout: &VolumeLayout, t: usize) -> TexAlloc {
+        match layout.textures.get(t) {
+            Some(tex) => (
+                layout.dims,
+                gl_format(layout.format, tex.components).0,
+                layout.levels,
+            ),
+            None => PLACEHOLDER,
+        }
+    }
+
+    /// Allocate new textures for `volume` beside the volume's own, which go
+    /// on being drawn, every level with nothing in it yet. Out of memory is
+    /// what `glGetError` says after a level: then these go, and so does the
+    /// volume drawn, as in [`begin`](Self::begin).
+    unsafe fn stage(
+        &mut self,
+        gl: &glow::Context,
+        volume: &PackedVolume,
+    ) -> Result<([glow::NativeTexture; 2], [TexAlloc; 2]), VolumeUploadError> {
+        let layout = &volume.layout;
+        drain_errors(gl);
+        let mut made: Vec<glow::NativeTexture> = Vec::with_capacity(2);
+        let mut alloc = [PLACEHOLDER; 2];
+        for (t, slot) in alloc.iter_mut().enumerate() {
+            let tex = gl.create_texture().expect("create volume texture");
+            gl.bind_texture(glow::TEXTURE_3D, Some(tex));
+            made.push(tex);
+            let Some(info) = layout.textures.get(t) else {
+                set_volume_filter(gl, gl_filter(self.state.interp), 1);
+                alloc_volume_dummy(gl);
+                continue;
+            };
+            let (internal, fmt, ty) = gl_format(layout.format, info.components);
+            set_volume_filter(gl, gl_filter(self.state.interp), layout.levels);
+            for level in 0..layout.levels {
+                let (lw, lh, ld) = layout.level_dims(level);
+                gl.tex_image_3d(
+                    glow::TEXTURE_3D,
+                    level as i32,
+                    internal as i32,
+                    lw as i32,
+                    lh as i32,
+                    ld as i32,
+                    0,
+                    fmt,
+                    ty,
+                    glow::PixelUnpackData::Slice(None),
+                );
+                if gl.get_error() == glow::OUT_OF_MEMORY {
+                    for tex in made {
+                        gl.delete_texture(tex);
+                    }
+                    return Err(self.out_of_memory(gl, layout));
+                }
+            }
+            *slot = Self::alloc_for(layout, t);
+        }
+        Ok(([made[0], made[1]], alloc))
+    }
+
+    /// The volume written into `staged` takes the place of the one drawn,
+    /// whose textures go: sampled as the volume is now
+    /// ([`set_volume_interp`](VolumeRenderer::set_volume_interp) may have
+    /// changed it meanwhile), and recorded as the volume.
+    unsafe fn swap_in(
+        &mut self,
+        gl: &glow::Context,
+        (tex, alloc): ([glow::NativeTexture; 2], [TexAlloc; 2]),
+        volume: &PackedVolume,
+    ) {
+        for t in 0..2 {
+            gl.delete_texture(self.tex[t]);
+            gl.bind_texture(glow::TEXTURE_3D, Some(tex[t]));
+            set_volume_filter(gl, gl_filter(self.state.interp), alloc[t].2);
+        }
+        self.tex = tex;
+        self.tex_alloc = alloc;
+        self.state.layout = Some(volume.layout.clone());
+        self.state.bricks = Some(volume.bricks.clone());
+        self.state.occupancy_for = None;
     }
 
     /// Allocate the textures `volume` needs where the ones there are not
@@ -269,13 +392,15 @@ impl VolumeGl {
     }
 
     /// Write the next share of `volume` from `cursor`, `budget` bytes of it
-    /// at most (see [`UploadCursor::slabs`]), into the textures
-    /// [`begin`](Self::begin) allocated for it, a z-slab at a time. Out of
-    /// memory, which a driver may report only once a texture is written to,
-    /// leaves placeholders and no volume, as in `begin`.
+    /// at most (see [`UploadCursor::slabs`]), into `targets`, the textures
+    /// [`begin`](Self::begin) or [`stage`](Self::stage) allocated for it, a
+    /// z-slab at a time. Out of memory, which a driver may report only once
+    /// a texture is written to, leaves placeholders and no volume, as in
+    /// `begin`.
     unsafe fn write(
         &mut self,
         gl: &glow::Context,
+        targets: [glow::NativeTexture; 2],
         volume: &PackedVolume,
         cursor: &mut UploadCursor,
         budget: u64,
@@ -287,7 +412,7 @@ impl VolumeGl {
         for slab in cursor.slabs(layout, budget, SLAB_BYTES) {
             let t = slab.texture;
             if bound != Some(t) {
-                gl.bind_texture(glow::TEXTURE_3D, Some(self.tex[t]));
+                gl.bind_texture(glow::TEXTURE_3D, Some(targets[t]));
                 bound = Some(t);
             }
             let (_, fmt, ty) = gl_format(layout.format, layout.textures[t].components);
@@ -385,8 +510,13 @@ impl ImageRenderResources {
             .check()
             .map_err(VolumeUploadError::Unsupported)
             .and_then(|()| self.volume.caps.check(&volume.layout));
-        if checked.is_err() && self.volume.upload.is_some() {
-            unsafe { self.volume.clear(&self.gl) };
+        if checked.is_err() {
+            // Written into the volume's own textures, it leaves nothing
+            // complete there; into textures of its own, the volume drawn
+            // meanwhile stays.
+            if unsafe { self.volume.drop_upload(&self.gl) } {
+                unsafe { self.volume.clear(&self.gl) };
+            }
         }
         checked
     }
@@ -442,9 +572,17 @@ impl ImageRenderResources {
         self.channels.resident_bytes()
     }
 
-    /// Bytes charged to the 3D texture budget, including all mip levels.
+    /// Bytes charged to the 3D texture budget, including all mip levels: of
+    /// the volume drawn, and of one being written into textures of its own
+    /// beside it ([`Meanwhile::Previous`]), allocated in full already.
     pub fn volume_texture_bytes(&self) -> u64 {
-        self.volume.state.resident_bytes()
+        let staged = self
+            .volume
+            .upload
+            .as_ref()
+            .filter(|up| up.staged.is_some())
+            .map_or(0, |up| up.volume.layout.total_bytes() as u64);
+        self.volume.state.resident_bytes() + staged
     }
 
     /// Draw the 3D view into the viewport the host has set (egui_glow sets it
@@ -458,7 +596,7 @@ impl ImageRenderResources {
             return;
         };
         // Not while it is part written: see `upload_packed_volume_sliced`.
-        if self.volume.upload.is_some() {
+        if !self.volume.complete() {
             return;
         }
         let mut viewport = [0i32; 4];
@@ -958,7 +1096,7 @@ impl VolumeRenderer for ImageRenderResources {
     fn volume_memory_available(&self) -> Option<u64> {
         Some(
             self.free_video_memory()?
-                .saturating_add(self.volume.state.resident_bytes()),
+                .saturating_add(self.volume_texture_bytes()),
         )
     }
 
@@ -970,7 +1108,7 @@ impl VolumeRenderer for ImageRenderResources {
         let layout = &volume.layout;
         let gl: &glow::Context = &self.gl;
         let v = &mut self.volume;
-        v.upload = None;
+        unsafe { v.drop_upload(gl) };
         let mut out_of_memory = false;
         unsafe {
             drain_errors(gl);
@@ -1051,11 +1189,14 @@ impl VolumeRenderer for ImageRenderResources {
     /// textures holding a complete volume is one call, as
     /// [`upload_packed_volume`](VolumeRenderer::upload_packed_volume) makes
     /// it. Out of memory is what `glGetError` says after each allocation and
-    /// each write.
+    /// each write. Drawn meanwhile ([`Meanwhile::Previous`]), the complete
+    /// volume keeps its textures until the new one's are all written, and
+    /// they are deleted then.
     fn upload_packed_volume_sliced(
         &mut self,
         volume: &Arc<PackedVolume>,
         max_bytes: u64,
+        meanwhile: Meanwhile,
     ) -> Result<UploadProgress, VolumeUploadError> {
         let gl = Arc::clone(&self.gl);
         let going_on = self
@@ -1067,26 +1208,49 @@ impl VolumeRenderer for ImageRenderResources {
             // A volume refused here ends one part written as one taken does
             // (see `check_volume`).
             self.check_volume(volume)?;
-            let replaced = self.volume.upload.take().is_some();
-            let made = unsafe { self.volume.begin(&gl, volume) }?;
-            if !made && !replaced {
-                // The complete volume there, refilled whole: never two
-                // timepoints on screen at once.
-                return self
-                    .upload_packed_volume(volume)
-                    .map(|()| UploadProgress::Done);
-            }
+            let complete = self.volume.complete();
+            let replaced = unsafe { self.volume.drop_upload(&gl) };
+            let stale =
+                (0..2).any(|t| self.volume.tex_alloc[t] != VolumeGl::alloc_for(&volume.layout, t));
+            let staged = if meanwhile == Meanwhile::Previous && complete && stale {
+                Some(unsafe { self.volume.stage(&gl, volume) }?)
+            } else {
+                let made = unsafe { self.volume.begin(&gl, volume) }?;
+                if !made && !replaced {
+                    // The complete volume there, refilled whole: never two
+                    // timepoints on screen at once.
+                    return self
+                        .upload_packed_volume(volume)
+                        .map(|()| UploadProgress::Done);
+                }
+                None
+            };
             self.volume.upload = Some(SlicedUpload {
                 volume: Arc::clone(volume),
                 cursor: UploadCursor::default(),
+                staged,
             });
         }
         let mut up = self.volume.upload.take().expect("under way");
-        unsafe {
+        let targets = up.staged.map_or(self.volume.tex, |(tex, _)| tex);
+        let written = unsafe {
             self.volume
-                .write(&gl, &up.volume, &mut up.cursor, max_bytes)
-        }?;
+                .write(&gl, targets, &up.volume, &mut up.cursor, max_bytes)
+        };
+        if let Err(e) = written {
+            // Out of memory: every volume went (see `out_of_memory`), and
+            // so do the textures this one was written into.
+            if let Some((tex, _)) = up.staged {
+                for t in tex {
+                    unsafe { gl.delete_texture(t) };
+                }
+            }
+            return Err(e);
+        }
         if up.cursor.done(&up.volume.layout) {
+            if let Some(staged) = up.staged {
+                unsafe { self.volume.swap_in(&gl, staged, &up.volume) };
+            }
             self.refresh_occupancy();
             Ok(UploadProgress::Done)
         } else {

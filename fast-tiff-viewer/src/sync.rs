@@ -30,12 +30,12 @@ use crate::prefetch::{build_jobs, decode_jobs, ChannelJob, Decoded, PrefetchResu
 use crate::residency::{InlineBuild, Planned, Residency, VolumeResidency};
 use crate::roi::{self, Roi, Serving};
 use crate::viewer::{DecodeMode, ViewMode, Viewer, VolumeSettings};
-use crate::volume::{ReductionCause, Step, StepBudget, VolumeBuild, VolumePlan};
+use crate::volume::{BuildKey, Level, ReductionCause, Step, StepBudget, VolumeBuild, VolumePlan};
 use crate::window;
 use crate::worker::{CancelToken, Cancelled};
 use scivis_render::{
-    ChannelKind, ChannelUniform, ImageRenderer, UploadProgress, VolumeCaps, VolumeRenderer,
-    MAX_CHANNELS,
+    ChannelKind, ChannelUniform, ImageRenderer, Meanwhile, UploadProgress, VolumeCaps,
+    VolumeRenderer, MAX_CHANNELS,
 };
 
 /// What the frontend must do after a [`Viewer::sync`] call, beyond drawing.
@@ -151,7 +151,7 @@ impl Viewer {
         if self.vram_share != residency.vram_share && residency.volume.planned.is_some() {
             let volume = &mut residency.volume;
             let caps = renderer.volume_caps();
-            let planned = plan_generation(
+            let mut planned = plan_generation(
                 loaded,
                 caps,
                 self.vram_share,
@@ -161,7 +161,12 @@ impl Viewer {
                 &inputs.volume,
             );
             let fits = fits_a_voxel(loaded, caps, planned.budget);
-            if !volume_still_fits(volume, &planned, fits) {
+            if volume_still_fits(volume, &planned, fits) {
+                // The same generation: previews given up in it stay given up.
+                if volume.planned.is_some_and(|old| old.preview.is_none()) {
+                    planned.preview = None;
+                }
+            } else {
                 // Invalidate even a completed result waiting on the worker.
                 // Its old generation must never override the new ceiling.
                 // Part of one being handed over goes back as all of one does.
@@ -1146,6 +1151,10 @@ fn write_texture<R: ImageRenderer>(
 fn volume_still_fits(res: &VolumeResidency, planned: &Planned, fits: bool) -> bool {
     let building = res.requested.is_some() || res.inline.is_some() || res.uploading.is_some();
     let up = match res.uploaded_generation {
+        // A preview up is a placeholder for the full volume being built, of
+        // its own size whatever the plan: it is the full one that has to be
+        // the same.
+        Some(generation) if res.preview_up => generation == res.generation && building,
         Some(generation) => {
             generation == res.generation && res.uploaded_dims == Some(planned.reduction.dims)
         }
@@ -1182,6 +1191,20 @@ fn volume_still_fits(res: &VolumeResidency, planned: &Planned, fits: bool) -> bo
 /// taken, asked for or stepped meanwhile, with threads or without: the
 /// one on show then refills it in one call. Without threads a sync hands a
 /// share over or steps a build, not both.
+///
+/// A stack whose planes take more than [`VolumeInputs::preview_from`] bytes
+/// is shown coarse first: each timepoint's [`Level::Preview`] is asked for
+/// before its full volume, and drawn until that is up (see
+/// [`upload_volume`] for what is drawn while the full volume is handed
+/// over). A step through time asks for the new timepoint's preview, latest
+/// wins, and the full build of the one left goes. A movie playing over a
+/// whole volume asks for the next timepoint's full volume first, refilled
+/// in place while full builds keep up with the clock. Once one lags, given
+/// up as the clock left its timepoint before it landed, previews follow: a
+/// preview under way is finished first and shown as the timepoint it is
+/// of, and a full build the movie has played on from goes. The movie moves
+/// through time a preview at a time while full volumes cannot keep up, and
+/// the timepoint it rests on is built whole.
 #[allow(clippy::too_many_arguments)]
 fn sync_volume<R: VolumeRenderer>(
     loaded: &mut Document,
@@ -1209,13 +1232,30 @@ fn sync_volume<R: VolumeRenderer>(
         // over or not, and as one whose upload failed, not handed over again.
         if res.uploaded_generation == Some(res.generation) || res.uploading.is_some() {
             let up = res.uploading.take();
-            out_of_memory(res, notices, &error, bytes);
-            if let Some(up) = up {
-                if res.generation == generation {
-                    res.built_frame = Some(up.key.1);
+            match &up {
+                // Refused beside the volume drawn meanwhile, which went with
+                // it: handed over again, alone.
+                Some(up) if up.held => retry_alone(res, up),
+                Some(up) if up.key.2 == Level::Preview => no_room_for_preview(res, &error),
+                None if res.preview_up => no_room_for_preview(res, &error),
+                _ => {
+                    out_of_memory(res, notices, &error, bytes);
+                    if let Some(up) = &up {
+                        if res.generation == generation {
+                            res.built_frame = Some(up.key.1);
+                            res.preview_up = false;
+                        }
+                    }
                 }
-                // The renderer has let go of its part already.
-                let_go(up.volume);
+            }
+            if let Some(mut up) = up {
+                if up.held {
+                    up.held = false;
+                    res.uploading = Some(up);
+                } else {
+                    // The renderer has let go of its part already.
+                    let_go(up.volume);
+                }
             }
         }
     }
@@ -1248,8 +1288,9 @@ fn sync_volume<R: VolumeRenderer>(
     let handing_this = res
         .uploading
         .as_ref()
-        .is_some_and(|up| up.key == (res.generation, time));
-    if res.built_frame == Some(time) || res.failed == Some(time) || handing_this {
+        .is_some_and(|up| (up.key.0, up.key.1) == (res.generation, time));
+    let whole_up = res.built_frame == Some(time) && !res.preview_up;
+    if whole_up || res.failed == Some(time) || handing_this {
         // Back on such a timepoint before the build of the one left for it
         // landed: that build is not waited for, or a frontend waiting for
         // builds to end (an animation) would wait for ever. The thread
@@ -1257,7 +1298,7 @@ fn sync_volume<R: VolumeRenderer>(
         // is let go of, and its memory with it, unless the movie is playing
         // on to its timepoint, where it goes on from where it stopped (see
         // `step_inline`).
-        if res.requested.is_some_and(|(_, of)| of != time) {
+        if res.requested.is_some_and(|(_, of, _)| of != time) {
             res.requested = None;
         }
         if !playing {
@@ -1288,8 +1329,33 @@ fn sync_volume<R: VolumeRenderer>(
             )));
             return false;
         }
-        let strides = planned.reduction.strides;
-        // What was built, and the timepoint it is of.
+        // The preview of the timepoint on show, first, where one is planned
+        // and it is not up; else its full volume. A full build of it under
+        // way is not given up for a preview. Nor, while the movie plays
+        // over a whole volume of this generation, is the full volume of the
+        // timepoint on show asked for after a preview: it refills the
+        // textures there in one call, as a stack without previews does,
+        // and a preview at every step would show the movie coarse and sharp
+        // in turn. Previews follow once the full volumes lag: a full build
+        // under way is of a timepoint the clock has left before it landed,
+        // or a preview is under way already.
+        let full = (res.generation, time, Level::Full);
+        let full_under_way =
+            res.requested == Some(full) || res.inline.as_ref().is_some_and(|i| i.key == full);
+        let whole_drawn = res.uploaded_generation == Some(res.generation)
+            && res.built_frame.is_some()
+            && !res.preview_up;
+        let lagging = res.requested.is_some_and(|(generation, of, level)| {
+            generation == res.generation && (level == Level::Preview || of != time)
+        });
+        let full_first = playing && whole_drawn && !lagging;
+        let want = match planned.preview {
+            Some(_) if res.built_frame != Some(time) && !full_under_way && !full_first => {
+                (res.generation, time, Level::Preview)
+            }
+            _ => full,
+        };
+        // What was built, and the key it was built under.
         let mut landed = None;
         let mut handled = false;
         // Started on first 3D use, over the same stack as the window — so a
@@ -1307,14 +1373,25 @@ fn sync_volume<R: VolumeRenderer>(
             needs_repaint = true;
             handled = true;
         } else if let Some(builder) = &loaded.services.volume_builder {
-            if let Some(built) = builder.take_matching(res.generation, time) {
-                landed = Some((built, time));
+            // While the movie plays, a preview under way of a timepoint it
+            // has played on from is finished first, and shown as the one it
+            // is of: asked for afresh at every step, none would land.
+            let key = match res.requested {
+                Some(asked @ (generation, of, Level::Preview))
+                    if playing && generation == res.generation && of != time =>
+                {
+                    asked
+                }
+                _ => want,
+            };
+            if let Some(built) = builder.take_matching(key) {
+                landed = Some((built, key));
                 handled = true;
-            } else if builder.request(res.generation, plan_volume(loaded, caps, time, strides)) {
+            } else if builder.request(res.generation, plan_for(loaded, caps, &planned, key)) {
                 // Asked every frame until it is answered: a repeat of the
                 // request in flight is one lock and changes nothing, and it is
                 // what notices the worker has died.
-                res.requested = Some((res.generation, time));
+                res.requested = Some(key);
                 // In flight: poll again next frame (the previous volume /
                 // loading screen stays up meanwhile).
                 needs_repaint = true;
@@ -1329,23 +1406,24 @@ fn sync_volume<R: VolumeRenderer>(
             needs_repaint = true;
         } else if !handled {
             let units = inputs.build_units;
-            let (step, of) = step_inline(loaded, res, caps, strides, time, playing, units);
+            let (step, key) = step_inline(loaded, res, caps, &planned, want, playing, units);
             match step {
                 Step::Working => {
-                    res.requested = Some((res.generation, of));
+                    res.requested = Some(key);
                     needs_repaint = true;
                 }
-                Step::Ready(volume) => landed = Some((Ok(volume), of)),
-                Step::Failed(why) => landed = Some((Err(why), of)),
+                Step::Ready(volume) => landed = Some((Ok(volume), key)),
+                Step::Failed(why) => landed = Some((Err(why), key)),
             }
         }
-        if let Some((built, of)) = landed {
+        if let Some((built, key)) = landed {
             let display = &mut loaded.display;
-            let (wider, more) = land(renderer, display, built, of, res, notices, inputs);
+            let (wider, more) = land(renderer, display, built, key, res, notices, inputs);
             widened |= wider;
-            // Still being handed over, or a timepoint the movie has played
-            // on from: the one on show is built next.
-            needs_repaint |= more || of != time;
+            // Still being handed over, a timepoint the movie has played on
+            // from, or a preview: the one on show, or its full volume, is
+            // built next.
+            needs_repaint |= more || key.1 != time || key.2 == Level::Preview;
         }
     }
 
@@ -1376,9 +1454,9 @@ pub(crate) fn volume_time(loaded: &Document) -> usize {
     }
 }
 
-/// `units` more of a volume build on this thread, and the timepoint it is
-/// of: of the build the residency holds when it is of this generation and
-/// of timepoint `time`, else of a new one of `time`, to `strides` on a
+/// `units` more of a volume build on this thread, and the key it is built
+/// under: of the build the residency holds when it is the one wanted, else
+/// of a new one of `want`, to the strides `planned` gives its level, on a
 /// renderer with `caps`, in its place. A step through time leaves the last
 /// timepoint's half-built volume, as the background builder does (latest
 /// wins).
@@ -1386,77 +1464,107 @@ pub(crate) fn volume_time(loaded: &Document) -> usize {
 /// Except while the movie is `playing`. The clock moves on faster than a
 /// timepoint is built here (at least a depth of every channel a sync), and
 /// a build replaced at every step would never land: the view would stay on
-/// the last timepoint built while the frame counter ran on. So the build
+/// the last timepoint built while the frame counter ran on. So a preview
 /// under way is finished first, whichever timepoint is on show by then, and
 /// lands as the one it is of; the timepoint then on show is built next. The
-/// view moves through time a build at a time, as it did when each was built
-/// in one sync, but without the page freezing for each.
+/// view moves through time a preview at a time, as it did a full volume at
+/// a time when each was built in one sync, but without the page freezing
+/// for each. A full build the movie has played on from is given up for the
+/// preview of the timepoint on show (`want`, see [`sync_volume`]), unless
+/// no preview is planned: then it is finished first, as a preview is.
 fn step_inline(
     loaded: &Document,
     res: &mut VolumeResidency,
     caps: VolumeCaps,
-    strides: (u32, u32, u32),
-    time: usize,
+    planned: &Planned,
+    want: BuildKey,
     playing: bool,
     units: u32,
-) -> (Step, usize) {
+) -> (Step, BuildKey) {
     let generation = res.generation;
-    let resume = |key: (u64, usize)| key.0 == generation && (key.1 == time || playing);
+    let finished_first = playing && planned.preview.is_none();
+    let resume = |key: BuildKey| {
+        key.0 == generation
+            && (key == want || (playing && key.2 == Level::Preview) || finished_first)
+    };
     let inline = match &mut res.inline {
         Some(inline) if resume(inline.key) => inline,
         slot => {
             // Let go of the one it replaces first: both at once would be
             // twice the memory.
             *slot = None;
-            let plan = plan_volume(loaded, caps, time, strides);
+            let plan = plan_for(loaded, caps, planned, want);
             match VolumeBuild::new(&loaded.tiff, &plan) {
-                Ok(build) => slot.insert(InlineBuild {
-                    key: (generation, time),
-                    build,
-                }),
-                Err(why) => return (Step::Failed(why), time),
+                Ok(build) => slot.insert(InlineBuild { key: want, build }),
+                Err(why) => return (Step::Failed(why), want),
             }
         }
     };
-    let of = inline.key.1;
+    let key = inline.key;
     let step = inline.build.step(
         &loaded.tiff,
         &CancelToken::never(),
         StepBudget::Units(units),
     );
     let done = match step {
-        Ok(Step::Working) => return (Step::Working, of),
+        Ok(Step::Working) => return (Step::Working, key),
         Ok(done) => done,
         Err(Cancelled) => Step::Failed("the volume build was cancelled".into()),
     };
     // Done with, either way.
     res.inline = None;
-    (done, of)
+    (done, key)
 }
 
-/// A build of timepoint `time` has finished: start uploading what it built
+/// What the build `key` asks for is planned to: its timepoint of `loaded`,
+/// on a renderer with `caps`, to the strides `planned` gives its level.
+fn plan_for(
+    loaded: &Document,
+    caps: VolumeCaps,
+    planned: &Planned,
+    (_, time, level): BuildKey,
+) -> VolumePlan {
+    let strides = match (level, planned.preview) {
+        (Level::Preview, Some(strides)) => strides,
+        _ => planned.reduction.strides,
+    };
+    plan_volume(loaded, caps, time, strides, level)
+}
+
+/// The build `key` asks for has finished: start uploading what it built
 /// ([`upload_volume`]), or say why there is nothing, and record that, so
 /// that it is not asked for again until something changes. Returns whether
 /// the volume's brightest voxels widened a channel's slider track, a change
 /// the panels have to be drawn again to show, and whether there is more of
 /// it to hand over.
+///
+/// A preview widens the tracks too, to values the data holds: each of its
+/// voxels is an average of samples. A preview that could not be built is
+/// not said, nor tried again this generation. The full volume is built
+/// next, and says why if it cannot be.
 fn land<R: VolumeRenderer>(
     renderer: &mut R,
     display: &mut Display,
     built: Result<crate::volume::BuiltVolume, String>,
-    time: usize,
+    key: BuildKey,
     res: &mut VolumeResidency,
     notices: &mut Notices,
     inputs: &VolumeInputs,
 ) -> (bool, bool) {
     res.requested = None;
+    let (_, time, level) = key;
     match built {
         Ok(volume) => {
-            log_build(&volume, time);
+            log_build(&volume, key);
             let widened = widen_to_volume(display, &volume.packed);
             let packed = std::sync::Arc::new(volume.packed);
-            let more = upload_volume(renderer, packed, time, res, notices, inputs.upload_bytes);
+            let more = upload_volume(renderer, packed, key, res, notices, inputs.upload_bytes);
             (widened, more)
+        }
+        Err(why) if level == Level::Preview => {
+            log::warn!("no 3D preview of timepoint {time}: {why}");
+            no_preview(res);
+            (false, false)
         }
         Err(why) => {
             notices.set(Notice::Volume(VolumeNote::Failed(why)));
@@ -1464,6 +1572,38 @@ fn land<R: VolumeRenderer>(
             (false, false)
         }
     }
+}
+
+/// No more previews this generation: the full volume is asked for at once.
+fn no_preview(res: &mut VolumeResidency) {
+    if let Some(planned) = res.planned.as_mut() {
+        planned.preview = None;
+    }
+}
+
+/// The GPU had no room for a preview (`why`), and let go of every volume it
+/// held: none is up, and the full volume is asked for next, without one.
+fn no_room_for_preview(res: &mut VolumeResidency, why: &scivis_render::VolumeUploadError) {
+    log::warn!("3D preview not shown: {why}");
+    no_preview(res);
+    res.uploaded_generation = None;
+    res.uploaded_dims = None;
+    res.built_frame = None;
+    res.preview_up = false;
+}
+
+/// The GPU had no room for the volume `up` beside the one drawn while it
+/// was handed over, and let go of both: neither is up, and `up` is handed
+/// over again from its first share, alone, on the next sync.
+fn retry_alone(res: &mut VolumeResidency, up: &crate::residency::Uploading) {
+    log::warn!(
+        "no room for the {:?} 3D volume beside the one drawn; handing it over alone",
+        up.volume.layout.dims
+    );
+    res.uploaded_generation = None;
+    res.uploaded_dims = None;
+    res.built_frame = None;
+    res.preview_up = false;
 }
 
 /// This frame's ray-march params: the camera, and each channel's window,
@@ -1552,13 +1692,15 @@ fn ray_march_params(
 /// Snapshot everything the volume builder needs (see [`VolumePlan`]): the
 /// dimensions come from the stack's (possibly manually overridden) metadata so a
 /// channels/frames swap is honored, `time` is the 4D timepoint to build,
-/// `caps` how the renderer stores it, and `strides` the reduction planned for
-/// the generation ([`plan_reduction`]).
+/// `caps` how the renderer stores it, `strides` the reduction planned for
+/// the generation ([`plan_reduction`]), or for its previews, and `level`
+/// which of the two it is.
 pub(crate) fn plan_volume(
     loaded: &Document,
     caps: VolumeCaps,
     time: usize,
     strides: (u32, u32, u32),
+    level: Level,
 ) -> VolumePlan {
     let dims = loaded.display.dims();
     VolumePlan {
@@ -1570,7 +1712,71 @@ pub(crate) fn plan_volume(
         frames: dims.frames,
         time,
         strides,
+        level,
     }
+}
+
+/// How the full volume of `loaded` is reduced in a generation of `budget`
+/// bytes on a renderer with `caps` ([`plan_reduction`]), and the strides of
+/// its preview, where it has one ([`plan_preview`]), of `view`'s voxel
+/// scale, for the screen `inputs` gives.
+///
+/// A preview is on the GPU beside the full volume while that is handed over
+/// ([`upload_volume`]), so where there is one the full volume is planned to
+/// the budget less the room a preview may take
+/// ([`crate::volume::preview_room`]): the two together take no more than the
+/// budget, which is the VRAM limit's. That gives up detail only where the
+/// budget reduces the full volume, and then an eighth of the budget at most,
+/// or 32 MiB.
+pub(crate) fn plan_levels(
+    loaded: &Document,
+    caps: VolumeCaps,
+    budget: usize,
+    view: &VolumeSettings,
+    inputs: &VolumeInputs,
+) -> (crate::volume::VolumeReduction, Option<(u32, u32, u32)>) {
+    if previewed(loaded, caps, inputs) {
+        let room = crate::volume::preview_room(budget);
+        let full = plan_reduction(loaded, caps, budget - room, view, inputs);
+        if let Some(strides) = plan_preview(loaded, caps, budget, &full, view, inputs) {
+            return (full, Some(strides));
+        }
+    }
+    (plan_reduction(loaded, caps, budget, view, inputs), None)
+}
+
+/// Whether `loaded`'s volume is shown as a preview first: whether the planes
+/// of the timepoint on show take more than [`VolumeInputs::preview_from`]
+/// bytes of the file ([`crate::volume::source_bytes`]), every one of which
+/// the full volume reads, whatever its strides.
+fn previewed(loaded: &Document, caps: VolumeCaps, inputs: &VolumeInputs) -> bool {
+    let plan = plan_volume(loaded, caps, volume_time(loaded), (1, 1, 1), Level::Full);
+    crate::volume::source_bytes(&loaded.tiff, &plan) > inputs.preview_from
+}
+
+/// The strides of the preview of `loaded`'s volume, shown while each
+/// timepoint's full volume, reduced as `full`, builds
+/// ([`crate::volume::preview_strides`]), in a generation of `budget` bytes on
+/// a renderer with `caps`, of `view`'s voxel scale, for the screen `inputs`
+/// gives. `None` when a preview would be no smaller than the full volume.
+fn plan_preview(
+    loaded: &Document,
+    caps: VolumeCaps,
+    budget: usize,
+    full: &crate::volume::VolumeReduction,
+    view: &VolumeSettings,
+    inputs: &VolumeInputs,
+) -> Option<(u32, u32, u32)> {
+    let (w, h) = loaded.dimensions().unwrap_or((0, 0));
+    crate::volume::preview_strides(
+        (w, h, loaded.volume_depth()),
+        loaded.display.channel_count().min(MAX_CHANNELS),
+        volume_format(loaded, caps),
+        budget,
+        view.scale,
+        (caps.max_3d_size, crate::volume::detail_cap(inputs.screen)),
+        full,
+    )
 }
 
 /// How the volume of `loaded` is reduced to fit, and why (see
@@ -1643,12 +1849,12 @@ fn widen_to_volume(display: &mut Display, packed: &scivis_render::pack::PackedVo
     widened
 }
 
-/// Say at debug level what building `volume` (of timepoint `time`) took:
-/// where entering 3D spends its time, for whoever runs with the log on.
-fn log_build(volume: &crate::volume::BuiltVolume, time: usize) {
+/// Say at debug level what building `volume` (under `key`) took: where
+/// entering 3D spends its time, for whoever runs with the log on.
+fn log_build(volume: &crate::volume::BuiltVolume, (_, time, level): BuildKey) {
     let stats = &volume.stats;
     log::debug!(
-        "3D volume {:?} (timepoint {time}) built: {} IFD reads, {} bytes decoded, \
+        "3D {level:?} volume {:?} (timepoint {time}) built: {} IFD reads, {} bytes decoded, \
          {} borrowed from the file, {:?}",
         volume.packed.layout.dims,
         stats.ifd_reads,
@@ -1660,9 +1866,10 @@ fn log_build(volume: &crate::volume::BuiltVolume, time: usize) {
 
 /// What a volume generation of `loaded` is built to on a renderer with
 /// `caps`: the budget under the VRAM limit `share` ([`volume_budget`]), of
-/// `free`, what the renderer reported free for it, and the reduction that
-/// fits it ([`plan_reduction`]). A reduction the budget forced says which of
-/// its limits did ([`budget_cause`]).
+/// `free`, what the renderer reported free for it, and the reductions of
+/// its full volumes and of their previews that fit it together
+/// ([`plan_levels`]). A reduction the budget forced says which of its
+/// limits did ([`budget_cause`]).
 fn plan_generation(
     loaded: &Document,
     caps: VolumeCaps,
@@ -1674,11 +1881,15 @@ fn plan_generation(
 ) -> Planned {
     let ram = crate::available_memory();
     let budget = volume_budget(share, free, ram, cap);
-    let mut reduction = plan_reduction(loaded, caps, budget, view, inputs);
+    let (mut reduction, preview) = plan_levels(loaded, caps, budget, view, inputs);
     if reduction.cause == ReductionCause::Budget {
         reduction.cause = budget_cause(share, free, ram, cap);
     }
-    Planned { budget, reduction }
+    Planned {
+        budget,
+        reduction,
+        preview,
+    }
 }
 
 /// Which of [`volume_budget`]'s limits a volume over it was reduced to fit,
@@ -1720,23 +1931,57 @@ fn volume_budget(
         .min(cap.unwrap_or(usize::MAX))
 }
 
-/// Start uploading `volume`, the build of timepoint `time`, `max_bytes` of
-/// it this sync. Never while another is under way: [`sync_volume`] lands no
+/// Start uploading `volume`, the build `key` asked for, `max_bytes` of it
+/// this sync. Never while another is under way: [`sync_volume`] lands no
 /// build until the one being handed over is all up. See
 /// [`continue_upload`] for the rest, and what it returns.
+///
+/// A volume of another size than the complete one up — the full volume
+/// after its preview, or a timepoint's preview after the full volume of
+/// another — goes into new textures, a share a sync. The one up is drawn
+/// meanwhile ([`Meanwhile::Previous`]) when the two fit together in the
+/// generation's budget, the VRAM limit's ([`Planned::budget`]), so the view
+/// never goes blank between them. Planned to it, they do
+/// ([`plan_levels`]), unless the limit was lowered under the volume up.
+/// When they do not, a preview up is given back first, and the loading
+/// state shown until the full volume is up. A full volume up is not given
+/// back for a preview: the preview goes, and with it this generation's
+/// previews, each timepoint's the same size, and the full volume asked for
+/// next refills the textures there in one call.
 fn upload_volume<R: VolumeRenderer>(
     renderer: &mut R,
     volume: std::sync::Arc<scivis_render::pack::PackedVolume>,
-    time: usize,
+    key: BuildKey,
     res: &mut VolumeResidency,
     notices: &mut Notices,
     max_bytes: u64,
 ) -> bool {
     debug_assert!(res.uploading.is_none(), "one upload at a time");
-    res.uploading = Some(crate::residency::Uploading {
-        volume,
-        key: (res.generation, time),
-    });
+    let resized = res.uploaded_generation == Some(res.generation)
+        && res.uploaded_dims != Some(volume.layout.dims);
+    let held = resized
+        && res.planned.is_some_and(|planned| {
+            let both = res
+                .uploaded_bytes
+                .saturating_add(volume.layout.total_bytes());
+            both <= planned.budget
+        });
+    if resized && !held {
+        if key.2 == Level::Preview && res.built_frame.is_some() && !res.preview_up {
+            log::debug!(
+                "no room for a 3D preview beside the volume drawn; the full volume follows"
+            );
+            no_preview(res);
+            let_go(volume);
+            return false;
+        }
+        renderer.release_volume();
+        res.uploaded_generation = None;
+        res.uploaded_dims = None;
+        res.built_frame = None;
+        res.preview_up = false;
+    }
+    res.uploading = Some(crate::residency::Uploading { volume, key, held });
     continue_upload(renderer, res, notices, max_bytes)
 }
 
@@ -1757,11 +2002,17 @@ fn continue_upload<R: VolumeRenderer>(
     notices: &mut Notices,
     max_bytes: u64,
 ) -> bool {
-    let Some(up) = res.uploading.take() else {
+    let Some(mut up) = res.uploading.take() else {
         return false;
     };
     let layout = &up.volume.layout;
-    match renderer.upload_packed_volume_sliced(&up.volume, max_bytes) {
+    let (generation, time, level) = up.key;
+    let meanwhile = if up.held {
+        Meanwhile::Previous
+    } else {
+        Meanwhile::Nothing
+    };
+    let shown = match renderer.upload_packed_volume_sliced(&up.volume, max_bytes, meanwhile) {
         Ok(UploadProgress::More) => {
             res.uploading = Some(up);
             return true;
@@ -1769,6 +2020,7 @@ fn continue_upload<R: VolumeRenderer>(
         Ok(UploadProgress::Done) => {
             res.uploaded_generation = Some(res.generation);
             res.uploaded_dims = Some(layout.dims);
+            res.uploaded_bytes = layout.total_bytes();
             notices.volume_uploaded();
             // A note that this volume is subsampled, said when it was planned,
             // may since have given way to one that another timepoint could not
@@ -1776,15 +2028,37 @@ fn continue_upload<R: VolumeRenderer>(
             if let Some(planned) = res.planned {
                 notices.volume_planned(planned.reduction);
             }
+            true
+        }
+        Err(scivis_render::VolumeUploadError::OutOfMemory(_)) if up.held => {
+            // No room beside the volume drawn meanwhile, which went with it:
+            // handed over again, alone, from the next sync.
+            retry_alone(res, &up);
+            up.held = false;
+            res.uploading = Some(up);
+            return true;
+        }
+        Err(e @ scivis_render::VolumeUploadError::OutOfMemory(_)) if level == Level::Preview => {
+            no_room_for_preview(res, &e);
+            false
+        }
+        Err(e) if level == Level::Preview => {
+            log::warn!("3D preview not shown: {e}");
+            no_preview(res);
+            false
         }
         Err(e @ scivis_render::VolumeUploadError::OutOfMemory(_)) => {
             out_of_memory(res, notices, &e, layout.total_bytes());
+            true
         }
-        Err(e) => notices.set(Notice::Volume(VolumeNote::Failed(e.to_string()))),
-    }
-    let (generation, time) = up.key;
-    if res.generation == generation {
+        Err(e) => {
+            notices.set(Notice::Volume(VolumeNote::Failed(e.to_string())));
+            true
+        }
+    };
+    if shown && res.generation == generation {
         res.built_frame = Some(time);
+        res.preview_up = level == Level::Preview;
     }
     let_go(up.volume);
     false

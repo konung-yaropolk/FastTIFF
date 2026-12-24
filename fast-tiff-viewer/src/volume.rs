@@ -39,13 +39,32 @@
 //! why it is less than the stack, is known before a build lands.
 //!
 //! The builder is a `LatestWorker` ([`crate::worker`]) over the window's own
-//! stack, shared. A request for another `(generation, time)` replaces the one
-//! waiting and cancels the build under way at its next plane, so scrubbing a 4D
-//! stack skips timepoints instead of building each one, and the wanted
-//! timepoint waits for a plane of the stale build rather than all of it. The
-//! finished volume is posted into a result slot the UI thread polls, and used
-//! only on an exact `(generation, time)` match, so a stale build can cost work
-//! but never show wrong data.
+//! stack, shared. A request for another `(generation, time, level)` replaces
+//! the one waiting and cancels the build under way at its next plane, so
+//! scrubbing a 4D stack skips timepoints instead of building each one, and the
+//! wanted timepoint waits for a plane of the stale build rather than all of
+//! it. The finished volume is posted into a result slot the UI thread polls,
+//! and used only on an exact `(generation, time, level)` match, so a stale
+//! build can cost work but never show wrong data.
+//!
+//! # A preview first
+//!
+//! A stack whose planes are slow to read is shown coarse at once, then whole:
+//! when the planes a volume reads come to more than
+//! [`VolumeInputs::preview_from`](crate::VolumeInputs::preview_from) bytes in
+//! the file, the sync asks for a [`Level::Preview`] of it first, of a fixed
+//! small size ([`preview_strides`]), shows that, and then asks for the
+//! [`Level::Full`] volume, which replaces it. A preview reads one source plane
+//! in every [`PREVIEW_DEPTH_STEP`] along the depth (the middle one of each
+//! output slice's box, not their average) and averages each of those in x and
+//! y as the full volume does, so it costs a fraction of the full pass, and the
+//! full pass itself is the build it was without one, to the bit. The two are on
+//! the GPU together while the full volume is handed over, so the full volume is
+//! planned to the budget less the room a preview may take ([`preview_room`]).
+//! Where the
+//! file is stored in strips a few rows each, a preview reduced several strips
+//! in y decodes only the first strip of each box ([`Crop::Sampled`]) and
+//! averages that.
 //!
 //! # Without threads
 //!
@@ -63,7 +82,7 @@
 use crate::prefetch::{decode_jobs, ChannelBufs, ChannelJob, ReadScratch, Samples};
 use crate::units::SampleUnits;
 use crate::worker::{CancelToken, Cancelled, LatestWorker, Unclaimed};
-use fast_tiff_lib::TiffStack;
+use fast_tiff_lib::{Compression, Crop, TiffStack};
 #[cfg(feature = "threads")]
 use rayon::prelude::*;
 use scivis_render::pack::{self, BrickMaxima, PackedVolume, TexelFormat, VolumeLayout};
@@ -223,8 +242,141 @@ pub(crate) struct VolumePlan {
     pub format: TexelFormat,
     /// How many source voxels each voxel of the volume averages along each
     /// axis: [`VolumeReduction::strides`], planned once a generation so that
-    /// every timepoint of it is built the same size.
+    /// every timepoint of it is built the same size. A preview's
+    /// ([`preview_strides`]) reads one plane of each box along the depth.
     pub strides: (u32, u32, u32),
+    /// The full volume, or a preview of it.
+    pub level: Level,
+}
+
+/// Which pass over a stack a volume build is: see [the module
+/// docs](self#a-preview-first).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Level {
+    /// A coarse placeholder, shown while the full volume builds: one source
+    /// plane of each output slice's box along the depth, averaged in x and
+    /// y, at [`preview_strides`]. Never kept once the full volume is up.
+    Preview,
+    /// The volume the view is planned to show: every source voxel of each
+    /// box averaged, at the generation's strides.
+    Full,
+}
+
+/// What a volume build is asked for and answered under: the generation it is
+/// of, the timepoint, and which pass.
+pub(crate) type BuildKey = (u64, usize, Level);
+
+/// The most a preview takes on the GPU, every level of every texture, when
+/// an eighth of the budget is more ([`preview_room`]): small enough that
+/// it is built in a fraction of the full pass and handed to the GPU in one
+/// sync (32 MiB is a browser's share a sync), large enough to show the
+/// stack's shape: 512 x 683 x 32 of a 2048 x 2048 x 256 16-bit stack.
+pub(crate) const PREVIEW_BYTES: usize = 32 << 20;
+
+/// The most a preview of a generation of `budget` bytes takes on the GPU,
+/// every level of every texture: [`PREVIEW_BYTES`], or an eighth of the
+/// budget where that is less. The full volume is planned to the rest of the
+/// budget, as the two are on the GPU together while the full volume is
+/// handed over beside its preview (see `sync::plan_levels`).
+pub(crate) fn preview_room(budget: usize) -> usize {
+    PREVIEW_BYTES.min(budget / 8)
+}
+
+/// A preview reads one source plane in this many along the depth
+/// ([`preview_strides`]): its reads are at most this fraction of the full
+/// pass's. Measured on a 2048 x 2048 x 256 16-bit LZW stack, 16 threads,
+/// whose full volume took 1.7 s: a preview reading one plane in 4 took
+/// 0.42 s, in 8 0.2 s, and in 16 0.19 s, hardly sooner on a busy machine,
+/// for half the slices.
+pub(crate) const PREVIEW_DEPTH_STEP: u32 = 8;
+
+/// The strides of the preview of a volume of `dims` voxels with `channels`
+/// channels stored as `format`, in a generation of `budget` bytes:
+/// [`choose_strides`] at the generation's [`preview_room`], of a depth
+/// [`PREVIEW_DEPTH_STEP`] times shallower, so that
+/// its depth stride, in source planes, is a multiple of that, and its x and
+/// y are reduced until its voxels are about as coarse as that makes them
+/// (`scale`) and it fits. `None` when a preview would show nothing the full
+/// volume does not: it is no smaller than `full`, the full volume's own
+/// reduction, or is less than two slices deep.
+pub(crate) fn preview_strides(
+    dims: (u32, u32, u32),
+    channels: usize,
+    format: TexelFormat,
+    budget: usize,
+    scale: [f32; 3],
+    (max_dim, detail_cap): (u32, u32),
+    full: &VolumeReduction,
+) -> Option<(u32, u32, u32)> {
+    let k = PREVIEW_DEPTH_STEP;
+    let bytes = preview_room(budget);
+    let shallow = (dims.0, dims.1, dims.2.div_ceil(k));
+    let [sx, sy, sz] = scale.map(|s| if s.is_finite() && s > 0.0 { s } else { 1.0 });
+    let r = choose_strides(
+        shallow,
+        channels,
+        format,
+        bytes,
+        [sx, sy, sz * k as f32],
+        max_dim,
+        detail_cap,
+    );
+    let strides = (r.strides.0, r.strides.1, r.strides.2 * k);
+    let out = (
+        dims.0.div_ceil(strides.0),
+        dims.1.div_ceil(strides.1),
+        dims.2.div_ceil(strides.2),
+    );
+    let size = |dims| VolumeLayout::new(dims, channels, format).total_bytes();
+    let worth = out.2 >= 2 && size(out) < size(full.dims);
+    worth.then_some(strides)
+}
+
+/// What the planes `plan`'s volume reads of `tiff` take in the file: the
+/// bytes of each IFD's pieces as stored where it is compressed, and of its
+/// samples decoded where it is not. What decides whether the volume is
+/// previewed first ([`VolumeInputs::preview_from`](crate::VolumeInputs)):
+/// the bytes a build has to decompress, or page in from the file, rather
+/// than how long that took on some machine. Saturating, as the counts are
+/// the file's.
+pub(crate) fn source_bytes(tiff: &TiffStack, plan: &VolumePlan) -> u64 {
+    let slices = plan.slices.max(1);
+    let (depth, time) = if slices > 1 {
+        (slices, Some(plan.time))
+    } else {
+        (plan.frames.max(1), None)
+    };
+    let dims = crate::display::Dims {
+        channels: plan.channels.max(1),
+        slices,
+        frames: plan.frames.max(1),
+    };
+    let n = plan.units.len().min(MAX_CHANNELS);
+    let mut total = 0u64;
+    let mut last = None;
+    for k in 0..depth {
+        let (t, z) = time.map_or((k, 0), |t| (t, k));
+        for c in 0..n {
+            let (ifd, _) = crate::dimensions::plane_index(dims, plan.rgb, c, z, t);
+            // An RGB frame's channels are planes of one IFD, read together.
+            if last == Some(ifd) {
+                continue;
+            }
+            last = Some(ifd);
+            let Some(info) = tiff.frames.get(ifd) else {
+                continue;
+            };
+            let bytes = if info.compression == Compression::None {
+                info.decoded_len().map_or(0, |b| b as u64)
+            } else {
+                info.strip_byte_counts
+                    .iter()
+                    .fold(0u64, |acc, &b| acc.saturating_add(b))
+            };
+            total = total.saturating_add(bytes);
+        }
+    }
+    total
 }
 
 /// How to reduce a volume of `dims` voxels with `channels` channels stored as
@@ -439,8 +591,49 @@ struct Shape {
     /// ([`SampleUnits::volume_limit`]).
     limits: Vec<Option<f32>>,
     /// What reading the planes of one depth, every channel's, costs in
-    /// work units.
+    /// work units: of the rows decoded of each, all of them unless
+    /// [`sampled`](Self::sampled).
     read_cost: u64,
+    /// A preview's: each output slice reads one source plane, the middle one
+    /// of its box along the depth, rather than averaging all of them.
+    one_plane_a_slice: bool,
+    /// The strips a preview decodes of each plane, when it reads only some
+    /// of them; `None` when it reads all of every plane.
+    sampled: Option<SampledRows>,
+}
+
+/// The strips of each plane a preview decodes: the first of each output
+/// row's box, where a box is several strips tall ([`Crop::Sampled`]). Each
+/// output row averages the rows of its strip, rather than all of its box.
+struct SampledRows {
+    crop: Crop,
+    /// The rows of a strip: each output row's, in the decoded plane.
+    rows_per_strip: u32,
+    /// The rows a plane decodes to.
+    height: u32,
+}
+
+impl SampledRows {
+    /// The strips to decode of planes of `height` rows stored as `frame`
+    /// is, reduced `stride` rows to an output row, or `None` when that reads
+    /// every strip, or the strips do not line up with the boxes
+    /// (`crate::window::step_for`).
+    fn new(frame: &fast_tiff_lib::FrameInfo, height: u32, stride: u32) -> Option<Self> {
+        let step = crate::window::step_for(frame, stride)?;
+        let per = frame.rows_per_strip.max(1);
+        // The strip at the top of each box: the last may be short, where the
+        // plane ends inside it.
+        let boxes = height.div_ceil(stride);
+        let last = (height - (boxes - 1) * stride).min(per);
+        Some(SampledRows {
+            crop: Crop::Sampled {
+                rows: 0..height,
+                step,
+            },
+            rows_per_strip: per,
+            height: (boxes - 1) * per + last,
+        })
+    }
 }
 
 impl VolumeBuild {
@@ -485,7 +678,14 @@ impl VolumeBuild {
         let out = |n: u32, s: u32| n.div_ceil(s);
         let dims = (out(w, strides.0), out(h, strides.1), out(depth, strides.2));
         let layout = VolumeLayout::new(dims, n, plan.format);
-        let samples = w as u64 * h as u64 * n as u64;
+        let preview = plan.level == Level::Preview;
+        let sampled = preview
+            .then(|| SampledRows::new(f0, h, strides.1))
+            .flatten();
+        // A plane's read is paid for by the rows it decodes: a preview that
+        // decodes a strip of each box reads that many, not the plane's.
+        let rows = sampled.as_ref().map_or(h, |s| s.height);
+        let samples = w as u64 * rows as u64 * n as u64;
         let shape = Shape {
             src: (w, h),
             depth,
@@ -505,6 +705,8 @@ impl VolumeBuild {
                 .map(|u| u.volume_limit(plan.format))
                 .collect(),
             read_cost: samples.div_ceil(UNIT_SAMPLES).max(1),
+            one_plane_a_slice: preview,
+            sampled,
             layout,
         };
         Ok(VolumeBuild {
@@ -787,21 +989,32 @@ impl Shape {
         // Nothing to average at full size: samples go straight into the
         // slab, without a slice of sums per channel.
         let summed = if self.direct { 0 } else { n };
+        // A plane decoded a strip of each box: a box is that strip.
+        let (src, sy) = match &self.sampled {
+            Some(rows) => ((self.src.0, rows.height), rows.rows_per_strip),
+            None => (self.src, sy),
+        };
         SliceWork {
             bufs: ChannelBufs::default(),
             scratch: ReadScratch::default(),
             jobs: Vec::with_capacity(n),
-            boxes: SliceBoxes::new(summed, self.src, (sx, sy), (ow, oh)),
+            boxes: SliceBoxes::new(summed, src, (sx, sy), (ow, oh)),
             row: Vec::with_capacity(ow as usize),
             bricks: BrickMaxima::empty(self.layout.dims, n),
             tally: Tally::default(),
         }
     }
 
-    /// The source planes along the depth that output slice `oz` averages.
+    /// The source planes along the depth that output slice `oz` averages:
+    /// its box, or a preview's one plane of it, the middle one.
     fn source_planes(&self, oz: u32) -> (u32, u32) {
         let from = oz * self.strides.2;
-        (from, (from + self.strides.2).min(self.depth))
+        let to = (from + self.strides.2).min(self.depth);
+        if self.one_plane_a_slice {
+            let middle = from + (to - from - 1) / 2;
+            return (middle, middle + 1);
+        }
+        (from, to)
     }
 
     /// Write output slices `from..` of `packed`'s level 0: in parallel
@@ -1144,7 +1357,18 @@ impl SliceWork {
         // left the right size. A borrowed plane is not touched until it is
         // encoded or averaged below, so the file's pages behind it are read
         // in that lap, not this one.
-        let planes = decode_jobs(tiff, jobs, None, bufs, scratch)?;
+        let crop = shape.sampled.as_ref().map(|rows| &rows.crop);
+        let planes = decode_jobs(tiff, jobs, crop, bufs, scratch)?;
+        if let Some(rows) = &shape.sampled {
+            // Every plane is cut as the first was planned on: one that is
+            // stored otherwise would be averaged out of line.
+            anyhow::ensure!(
+                planes.height == rows.height,
+                "plane {k} decoded to {} rows, not the {} its strips were planned at",
+                planes.height,
+                rows.height
+            );
+        }
         tally.decode += lap.lap();
         tally.ifd_reads += ifds(jobs);
         tally.bytes_decoded += planes.decoded_bytes(bufs) as u64;
@@ -1440,9 +1664,7 @@ fn add_runs<const S: usize, T: Copy>(out_row: &mut [f32], row: &[T], unit: impl 
 /// `new` returns `None` when the thread cannot start, and always without the
 /// `threads` feature; the view then steps a [`VolumeBuild`] itself, a share
 /// of it a sync.
-pub(crate) struct VolumeBuilder(
-    LatestWorker<(u64, usize), VolumePlan, Result<BuiltVolume, String>>,
-);
+pub(crate) struct VolumeBuilder(LatestWorker<BuildKey, VolumePlan, Result<BuiltVolume, String>>);
 
 impl VolumeBuilder {
     /// Spawn a worker over `stack` — the window's own, shared, so a stack held
@@ -1452,30 +1674,26 @@ impl VolumeBuilder {
     pub(crate) fn new(stack: Arc<TiffStack>) -> Option<Self> {
         // A failed build is published with the reason, for the view to say
         // and not ask again; a cancelled one is not published at all.
-        let build = move |_: &(u64, usize), plan: VolumePlan, cancel: &CancelToken| {
+        let build = move |_: &BuildKey, plan: VolumePlan, cancel: &CancelToken| {
             build_volume(&stack, &plan, cancel).ok()
         };
         LatestWorker::spawn("fasttiff-volume", Unclaimed::Discard, build).map(VolumeBuilder)
     }
 
-    /// Queue a build. Asking again for the `(generation, time)` already queued
-    /// or building does nothing; asking for another cancels it. Returns
-    /// `false` when the worker is gone (a build panicked) — the caller should
-    /// build synchronously instead.
+    /// Queue a build of `plan`, of its timepoint and level, for `generation`.
+    /// Asking again for the `(generation, time, level)` already queued or
+    /// building does nothing; asking for another cancels it. Returns `false`
+    /// when the worker is gone (a build panicked) — the caller should build
+    /// synchronously instead.
     pub(crate) fn request(&self, generation: u64, plan: VolumePlan) -> bool {
-        self.0.request((generation, plan.time), plan)
+        self.0.request((generation, plan.time, plan.level), plan)
     }
 
-    /// Take the finished build iff it matches `(generation, time)`; otherwise
-    /// leave the slot untouched (a newer build will replace it) and return
-    /// `None`. The `Result` is the build's own: the volume, or why there is
-    /// none.
-    pub(crate) fn take_matching(
-        &self,
-        generation: u64,
-        time: usize,
-    ) -> Option<Result<BuiltVolume, String>> {
-        self.0.take_if(|key| *key == (generation, time))
+    /// Take the finished build iff it matches `key`; otherwise leave the
+    /// slot untouched (a newer build will replace it) and return `None`. The
+    /// `Result` is the build's own: the volume, or why there is none.
+    pub(crate) fn take_matching(&self, key: BuildKey) -> Option<Result<BuiltVolume, String>> {
+        self.0.take_if(|asked| *asked == key)
     }
 }
 

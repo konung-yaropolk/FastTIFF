@@ -169,7 +169,8 @@ pub mod testing;
 pub use display::{ChannelLayout, Dims, Display, DisplayMut, GrayLuts, Revision};
 pub use document::{ChannelSettings, Document, DocumentMut, SampleUnits, Window};
 pub use frame::{
-    FrameInputs, ImageInputs, Pose, VolumeInputs, BUILD_UNITS_PER_SYNC, UPLOAD_BYTES_PER_SYNC,
+    FrameInputs, ImageInputs, Pose, VolumeInputs, BUILD_UNITS_PER_SYNC, PREVIEW_THRESHOLD,
+    UPLOAD_BYTES_PER_SYNC,
 };
 pub use loader::{LoadSource, LoadStage};
 pub use memory::available_memory;

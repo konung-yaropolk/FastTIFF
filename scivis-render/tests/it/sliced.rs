@@ -4,7 +4,9 @@
 //! and not drawn before, neither painted nor captured. A volume handed over
 //! before the last one was all in replaces it, and one refused then ends it;
 //! one that refills the complete volume there is one call, and draws what
-//! it holds.
+//! it holds. Asked to draw the complete volume there meanwhile
+//! (`Meanwhile::Previous`), a backend paints that one, as it was, until the
+//! new one is all in, and captures neither meanwhile.
 //!
 //! The scene's six-channel volume is two textures, four channels and two,
 //! of a slice of 5760 and 2880 bytes at level 0: a share of 4 KB is a slice
@@ -21,7 +23,7 @@ use crate::headless;
 use crate::scene::{self, volume_luts, volume_params, DIMS};
 use scivis_render::pack::{self, PackedVolume, VolumeLayout};
 use scivis_render::{
-    UploadProgress, VolumeImage, VolumeInterp, VolumeKind, VolumeRender, VolumeRenderer,
+    Meanwhile, UploadProgress, VolumeImage, VolumeInterp, VolumeKind, VolumeRender, VolumeRenderer,
     MAX_CHANNELS,
 };
 use std::sync::Arc;
@@ -52,11 +54,42 @@ fn turned(r: &impl VolumeRenderer) -> Arc<PackedVolume> {
 
 /// `channels`, packed as `r` stores them.
 fn packed_from(r: &impl VolumeRenderer, channels: Vec<(VolumeKind, Vec<u8>)>) -> Arc<PackedVolume> {
+    packed_at(r, DIMS, channels)
+}
+
+/// `channels` of `dims` voxels, packed as `r` stores them.
+fn packed_at(
+    r: &impl VolumeRenderer,
+    dims: (u32, u32, u32),
+    channels: Vec<(VolumeKind, Vec<u8>)>,
+) -> Arc<PackedVolume> {
     let kinds: Vec<VolumeKind> = channels.iter().map(|(k, _)| *k).collect();
     let format = r.volume_caps().texel_format(pack::common_kind(&kinds));
     let borrowed: Vec<(VolumeKind, &[u8])> =
         channels.iter().map(|(k, b)| (*k, b.as_slice())).collect();
-    Arc::new(PackedVolume::from_channels(DIMS, &borrowed, format))
+    Arc::new(PackedVolume::from_channels(dims, &borrowed, format))
+}
+
+/// The scene's 8-bit volume a voxel in two each way, packed as `r` stores
+/// it: a coarse copy of [`packed`]'s, which needs textures of its own.
+fn halved(r: &impl VolumeRenderer) -> Arc<PackedVolume> {
+    let (w, h, d) = DIMS;
+    let half = (w / 2, h / 2, d / 2);
+    let channels = scene::volume_as(VolumeKind::U8)
+        .into_iter()
+        .map(|(kind, voxels)| {
+            let mut out = Vec::with_capacity((half.0 * half.1 * half.2) as usize);
+            for z in 0..half.2 {
+                for y in 0..half.1 {
+                    for x in 0..half.0 {
+                        out.push(voxels[((2 * z * h + 2 * y) * w + 2 * x) as usize]);
+                    }
+                }
+            }
+            (kind, out)
+        })
+        .collect();
+    packed_at(r, half, channels)
 }
 
 /// The channels packed in texture `t`, on.
@@ -95,7 +128,7 @@ fn hand_over<R: VolumeRenderer>(
     loop {
         calls += 1;
         match r
-            .upload_packed_volume_sliced(volume, SHARE)
+            .upload_packed_volume_sliced(volume, SHARE, Meanwhile::Nothing)
             .expect("it fits")
         {
             UploadProgress::Done => return calls,
@@ -172,7 +205,8 @@ fn check<R: VolumeRenderer>(
     // The complete volume refilled with another of its shape: one call,
     // whatever the share, and all of it drawn.
     assert_eq!(
-        r.upload_packed_volume_sliced(&turned, 1).expect("it fits"),
+        r.upload_packed_volume_sliced(&turned, 1, Meanwhile::Nothing)
+            .expect("it fits"),
         UploadProgress::Done,
         "{backend}: a refill is whole"
     );
@@ -188,7 +222,7 @@ fn check<R: VolumeRenderer>(
     let mut r = new();
     set_up(&mut r);
     assert_eq!(
-        r.upload_packed_volume_sliced(&u16s, SHARE)
+        r.upload_packed_volume_sliced(&u16s, SHARE, Meanwhile::Nothing)
             .expect("it fits"),
         UploadProgress::More
     );
@@ -203,10 +237,11 @@ fn check<R: VolumeRenderer>(
     let mut short = (*u8s).clone();
     short.levels[0][0].pop();
     let short = Arc::new(short);
-    r.upload_packed_volume_sliced(&u16s, SHARE)
+    r.upload_packed_volume_sliced(&u16s, SHARE, Meanwhile::Nothing)
         .expect("it fits");
     assert!(
-        r.upload_packed_volume_sliced(&short, SHARE).is_err(),
+        r.upload_packed_volume_sliced(&short, SHARE, Meanwhile::Nothing)
+            .is_err(),
         "{backend}: refused"
     );
     assert!(!r.volume_pending(), "{backend}: the one under way is over");
@@ -221,7 +256,7 @@ fn check<R: VolumeRenderer>(
 
     // And one given back part written is gone: nothing drawn, and the next
     // starts afresh.
-    r.upload_packed_volume_sliced(&u16s, SHARE)
+    r.upload_packed_volume_sliced(&u16s, SHARE, Meanwhile::Nothing)
         .expect("it fits");
     r.release_volume();
     assert!(!r.volume_pending(), "{backend}: given back");
@@ -234,6 +269,94 @@ fn check<R: VolumeRenderer>(
         );
     }
     reference
+}
+
+/// A volume handed over while the complete one there is drawn meanwhile,
+/// checked for a backend through `capture`, as in [`check`], `painted`,
+/// what a frame paints of the volume, and `no_capture`, which checks that
+/// no capture is to be had: the volume before, a coarse one, is painted as
+/// it was after each share until the last, and the new one is drawn from
+/// then on, as the whole upload draws it. One refused meanwhile leaves the
+/// volume before drawn; a release leaves nothing.
+fn check_held<R: VolumeRenderer>(
+    backend: &str,
+    mut new: impl FnMut() -> R,
+    mut capture: impl FnMut(&mut R) -> Vec<VolumeImage>,
+    mut painted: impl FnMut(&mut R) -> Vec<u8>,
+    mut no_capture: impl FnMut(&mut R),
+) {
+    let mut whole = new();
+    set_up(&mut whole);
+    let full = packed(&whole, VolumeKind::U8);
+    let coarse = halved(&whole);
+    whole.upload_packed_volume(&full).expect("it fits");
+    let reference = capture(&mut whole);
+
+    // The coarse volume up, and the full one handed over beside it.
+    let mut r = new();
+    set_up(&mut r);
+    hand_over(&mut r, &coarse, |_| {});
+    let before = painted(&mut r);
+    assert!(
+        scene::lit(&before) > 0.02,
+        "{backend}: the coarse volume drawn"
+    );
+    let mut calls = 0;
+    loop {
+        calls += 1;
+        let progress = r
+            .upload_packed_volume_sliced(&full, SHARE, Meanwhile::Previous)
+            .expect("it fits");
+        if progress == UploadProgress::Done {
+            break;
+        }
+        assert!(r.volume_pending(), "{backend}: pending while part written");
+        assert!(
+            painted(&mut r) == before,
+            "{backend}, share {calls}: the coarse volume drawn meanwhile, as it was"
+        );
+        no_capture(&mut r);
+        assert!(calls < 10_000, "never done");
+    }
+    assert!(calls > DIMS.2 as usize, "{backend}: {calls} calls");
+    assert!(!r.volume_pending(), "{backend}: all in");
+    for (picture, (mine, view)) in capture(&mut r).iter().zip(reference.iter().zip(views())) {
+        assert_same(&format!("{backend}, {view:?}, held"), mine, picture);
+    }
+
+    // Refused while written beside the coarse volume: that one is over,
+    // and the coarse one is drawn still.
+    let mut r = new();
+    set_up(&mut r);
+    hand_over(&mut r, &coarse, |_| {});
+    let before = painted(&mut r);
+    assert_eq!(
+        r.upload_packed_volume_sliced(&full, SHARE, Meanwhile::Previous)
+            .expect("it fits"),
+        UploadProgress::More
+    );
+    let mut short = (*full).clone();
+    short.levels[0][0].pop();
+    assert!(
+        r.upload_packed_volume_sliced(&Arc::new(short), SHARE, Meanwhile::Previous)
+            .is_err(),
+        "{backend}: refused"
+    );
+    assert!(!r.volume_pending(), "{backend}: the one under way is over");
+    assert!(
+        painted(&mut r) == before,
+        "{backend}: the coarse volume drawn still"
+    );
+
+    // Given back meanwhile: neither is drawn.
+    assert_eq!(
+        r.upload_packed_volume_sliced(&full, SHARE, Meanwhile::Previous)
+            .expect("it fits"),
+        UploadProgress::More
+    );
+    r.release_volume();
+    assert!(!r.volume_pending(), "{backend}: given back");
+    assert_untouched(&format!("{backend}, released"), &painted(&mut r));
 }
 
 #[cfg(feature = "backend-wgpu")]
@@ -280,6 +403,52 @@ fn wgpu_draws_a_volume_handed_over_in_shares_as_the_whole_one() {
         assert_untouched("wgpu, painted part written", &rgba);
     };
     let reference = check("wgpu", new, capture, nothing);
+    let painted = |r: &mut ImageRenderResources| {
+        r.set_volume_params(volume_params(VolumeRender::Mip, 2.2, scene::ALL));
+        r.set_volume_target(SIZE.0, SIZE.1, 1);
+        r.write_volume_uniform();
+        paint(gpu, r)
+    };
+    // A capture asked for meanwhile waits for the new volume (below).
+    check_held("wgpu", new, capture, painted, |_| {});
+
+    // A capture asked for while a volume is written beside the one drawn
+    // waits for it: none comes back meanwhile, and what comes back is the
+    // new volume's picture, not the one drawn meanwhile.
+    let mut r = new();
+    set_up(&mut r);
+    let volume = packed(&r, VolumeKind::U8);
+    let coarse = halved(&r);
+    hand_over(&mut r, &coarse, |_| {});
+    let (mode, on) = views()[2];
+    r.set_volume_params(volume_params(mode, 2.2, on));
+    let mut started = false;
+    while r
+        .upload_packed_volume_sliced(&volume, SHARE, Meanwhile::Previous)
+        .expect("it fits")
+        == UploadProgress::More
+    {
+        if !started {
+            r.capture_volume(SIZE.0, SIZE.1).expect("a capture starts");
+            started = true;
+        }
+        wait();
+        assert!(
+            r.take_volume_capture().is_none(),
+            "nothing captured part written"
+        );
+    }
+    let image = loop {
+        if let Some(image) = r.take_volume_capture() {
+            break image.expect("the capture is read back");
+        }
+        wait();
+    };
+    assert_same(
+        "wgpu, a capture asked for beside the volume drawn",
+        &reference[2],
+        &image,
+    );
 
     // A capture asked for while the volume is part written waits for the
     // rest: none comes back however long it is waited for, and what comes
@@ -288,7 +457,7 @@ fn wgpu_draws_a_volume_handed_over_in_shares_as_the_whole_one() {
     set_up(&mut r);
     let volume = packed(&r, VolumeKind::U8);
     let first = r
-        .upload_packed_volume_sliced(&volume, SHARE)
+        .upload_packed_volume_sliced(&volume, SHARE, Meanwhile::Nothing)
         .expect("it fits");
     assert_eq!(first, UploadProgress::More);
     let (mode, on) = views()[2];
@@ -427,5 +596,17 @@ fn glow_draws_a_volume_handed_over_in_shares_as_the_whole_one() {
         assert_untouched("glow, painted part written", &rgba);
     };
     check("glow", new, capture, nothing);
+    let painted = |r: &mut ImageRenderResources| {
+        r.set_volume_params(volume_params(VolumeRender::Mip, 2.2, scene::ALL));
+        r.set_volume_target(SIZE.0, SIZE.1, 1);
+        headless::draw_offscreen(&gl.gl, SIZE, || r.paint_volume(&gl.gl))
+    };
+    let no_capture = |r: &mut ImageRenderResources| {
+        assert!(
+            r.capture_volume(SIZE.0, SIZE.1).is_err(),
+            "no capture part written"
+        );
+    };
+    check_held("glow", new, capture, painted, no_capture);
     headless::assert_no_error(&gl.gl, "the sliced uploads");
 }

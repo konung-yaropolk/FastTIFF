@@ -31,7 +31,7 @@
 
 use crate::cpu_state::{ChannelAllocation, VolumeState};
 use crate::pack::{PackedVolume, TexelFormat, UploadCursor};
-use crate::renderer::{ImageRenderer, UploadProgress, VolumeCaps, VolumeRenderer};
+use crate::renderer::{ImageRenderer, Meanwhile, UploadProgress, VolumeCaps, VolumeRenderer};
 use crate::shaders::{self, composite_bindings as binding};
 use crate::uniforms::{self, CompositeParams};
 use crate::{
@@ -144,8 +144,10 @@ pub struct ImageRenderResources {
     /// its volume took, for `take_late_upload_error`.
     volume_lost: Option<(VolumeUploadError, usize)>,
     /// A new volume being written a share a call
-    /// (`upload_packed_volume_sliced`), and how far it has got. The volume
-    /// is not drawn while this is here: its textures are part written.
+    /// (`upload_packed_volume_sliced`), and how far it has got. Nothing is
+    /// drawn while it is written into the volume's own textures, which are
+    /// part written; the volume there is, while it is written into textures
+    /// of its own ([`SlicedUpload::staged`]).
     upload: Option<SlicedUpload>,
     /// What this device holds of a volume, asked once: its 3D limit, and
     /// whether it has `TEXTURE_FORMAT_16BIT_NORM` and `FLOAT32_FILTERABLE`
@@ -179,6 +181,30 @@ pub struct ImageRenderResources {
 struct SlicedUpload {
     volume: Arc<PackedVolume>,
     cursor: UploadCursor,
+    /// The textures it is written into when they are not the volume's own:
+    /// the complete volume there is drawn meanwhile
+    /// ([`Meanwhile::Previous`]), and these take its place once it is all
+    /// written.
+    staged: Option<Staged>,
+}
+
+/// What a volume texture must be for a layout: its size, format and number
+/// of levels, and whether the texture there is not that
+/// (`ImageRenderResources::texture_specs`).
+#[derive(Clone, Copy)]
+struct TextureSpec {
+    size: (u32, u32, u32),
+    format: wgpu::TextureFormat,
+    levels: u32,
+    stale: bool,
+}
+
+/// Textures a volume is written into beside the volume drawn, and the
+/// device's answer to whether there was room for each, as
+/// `volume_checks` holds the drawn one's.
+struct Staged {
+    textures: [wgpu::Texture; 2],
+    checks: [Option<LateCheck>; 2],
 }
 
 /// The 3D view rendered at reduced size, and the bind group that reads it.
@@ -394,9 +420,20 @@ impl ImageRenderResources {
         self.channels.resident_bytes()
     }
 
-    /// Bytes charged to the 3D texture budget, including all mip levels.
+    /// Bytes charged to the 3D texture budget, including all mip levels: of
+    /// the volume drawn, and of one being written into textures of its own
+    /// beside it ([`Meanwhile::Previous`]), whose textures are there too.
     pub fn volume_texture_bytes(&self) -> u64 {
-        self.volume.resident_bytes()
+        self.volume.resident_bytes() + self.staged_bytes()
+    }
+
+    /// What the textures of a volume being written beside the one drawn
+    /// take ([`SlicedUpload::staged`]): `0` when there are none.
+    fn staged_bytes(&self) -> u64 {
+        self.upload
+            .as_ref()
+            .filter(|up| up.staged.is_some())
+            .map_or(0, |up| up.volume.layout.total_bytes() as u64)
     }
 
     // --- 3D volume ---------------------------------------------------------
@@ -437,30 +474,64 @@ impl ImageRenderResources {
         self.rebuild_volume_bind_group();
     }
 
-    /// Whether the volume may be drawn: the device has said there was room
-    /// for it ([`settle_volume_checks`](Self::settle_volume_checks)), and it
-    /// is all written (no [`upload`](Self::upload) under way).
+    /// Whether the volume is ready for a capture: the device has said there
+    /// was room for it ([`settle_volume_checks`](Self::settle_volume_checks)),
+    /// and it is all written (no [`upload`](Self::upload) under way, of it
+    /// or of the next).
     fn volume_ready(&mut self) -> bool {
         self.settle_volume_checks() && self.upload.is_none()
     }
 
-    /// Collect the answers of [`volume_checks`](Self::volume_checks) that have
-    /// come. A refusal drops the volume, as a failed upload does, and is kept
-    /// for `take_late_upload_error`. Returns whether every answer is in.
+    /// Whether the volume may be drawn: the device has said there was room
+    /// for it, and it is not being written into (an [`upload`](Self::upload)
+    /// into textures of its own, beside it, leaves it whole).
+    fn volume_drawable(&mut self) -> bool {
+        self.settle_volume_checks() && self.drawn_whole()
+    }
+
+    /// Whether there is a volume, and nothing is being written into its own
+    /// textures. With none, given back or never handed over, the textures
+    /// are placeholders, and nothing is drawn of them.
+    fn drawn_whole(&self) -> bool {
+        self.volume.layout.is_some() && self.upload.as_ref().is_none_or(|up| up.staged.is_some())
+    }
+
+    /// Collect the answers of [`volume_checks`](Self::volume_checks), and of
+    /// a volume's being written beside it ([`Staged::checks`]), that have
+    /// come. A refusal of either drops every volume, as a failed upload
+    /// does, and is kept for `take_late_upload_error` with the bytes of the
+    /// volume refused. Returns whether every answer about the volume drawn
+    /// is in.
     fn settle_volume_checks(&mut self) -> bool {
+        let staged = self
+            .upload
+            .as_mut()
+            .and_then(|up| Some((up.volume.layout.total_bytes(), up.staged.as_mut()?)));
+        let (staged_bytes, staged_checks) = match staged {
+            Some((bytes, staged)) => (bytes, Some(&mut staged.checks)),
+            None => (0, None),
+        };
         let mut refused = None;
-        for check in &mut self.volume_checks {
+        let drawn = self.volume_checks.iter_mut().map(|c| (c, false));
+        let beside = staged_checks
+            .into_iter()
+            .flat_map(|checks| checks.iter_mut().map(|c| (c, true)));
+        for (check, staged) in drawn.chain(beside) {
             let answer = check
                 .as_ref()
                 .and_then(|c| c.lock().ok().and_then(|a| a.clone()));
             match answer {
                 None => {}
                 Some(None) => *check = None,
-                Some(Some(why)) => refused = Some(why),
+                Some(Some(why)) => refused = Some((why, staged)),
             }
         }
-        if let Some(why) = refused {
-            let bytes = self.volume.resident_bytes() as usize;
+        if let Some((why, staged)) = refused {
+            let bytes = if staged {
+                staged_bytes
+            } else {
+                self.volume.resident_bytes() as usize
+            };
             self.clear_volume();
             self.volume_lost = Some((VolumeUploadError::OutOfMemory(why), bytes));
         }
@@ -536,7 +607,7 @@ impl ImageRenderResources {
     /// [`paint_volume`]: Self::paint_volume
     pub fn prepare_volume(&mut self, encoder: &mut wgpu::CommandEncoder) {
         self.lowres_ready = false;
-        if !self.volume_ready() {
+        if !self.volume_drawable() {
             return;
         }
         let Some(p) = self.volume.params else { return };
@@ -660,7 +731,7 @@ impl ImageRenderResources {
         // it is part written.
         if self.volume.params.is_none()
             || self.volume_checks.iter().any(Option::is_some)
-            || self.upload.is_some()
+            || !self.drawn_whole()
         {
             return;
         }
@@ -996,7 +1067,7 @@ impl VolumeRenderer for ImageRenderResources {
     fn volume_memory_available(&self) -> Option<u64> {
         Some(
             self.image_memory_available()?
-                .saturating_add(self.volume.resident_bytes()),
+                .saturating_add(self.volume_texture_bytes()),
         )
     }
 
@@ -1009,7 +1080,8 @@ impl VolumeRenderer for ImageRenderResources {
         self.check_volume(volume)?;
         self.upload = None;
         self.begin_volume(volume)?;
-        self.write_volume(volume, &mut UploadCursor::default(), u64::MAX);
+        let targets = self.volume_textures.clone();
+        self.write_volume(&targets, volume, &mut UploadCursor::default(), u64::MAX);
         self.volume_written();
         Ok(())
     }
@@ -1018,11 +1090,17 @@ impl VolumeRenderer for ImageRenderResources {
     /// [`upload_packed_volume`](VolumeRenderer::upload_packed_volume) makes
     /// them, then written a share at a time: up to `max_bytes` a call, in
     /// slabs of at most 32 MB, each submitted as it is written. A refill of
-    /// the textures there, holding a complete volume, is one call.
+    /// the textures there, holding a complete volume, is one call. Drawn
+    /// meanwhile ([`Meanwhile::Previous`]), the complete volume keeps its
+    /// textures, and the new ones are made beside them, each in an
+    /// out-of-memory scope of its own as theirs were; the old go when the
+    /// new are all written and the device has said there was room for them,
+    /// which on WebGPU can be a call or more later (`More` until then).
     fn upload_packed_volume_sliced(
         &mut self,
         volume: &Arc<PackedVolume>,
         max_bytes: u64,
+        meanwhile: Meanwhile,
     ) -> Result<UploadProgress, VolumeUploadError> {
         if self.upload.is_some() {
             // The device may have said by now that there was no room for the
@@ -1046,29 +1124,57 @@ impl VolumeRenderer for ImageRenderResources {
             // A volume refused here ends one part written as one taken does
             // (see `check_volume`).
             self.check_volume(volume)?;
-            let replaced = self.upload.take().is_some();
-            let made = self.begin_volume(volume)?;
-            if !made && !replaced {
-                // The complete volume there, refilled whole: never two
-                // timepoints on screen at once.
-                self.write_volume(volume, &mut UploadCursor::default(), u64::MAX);
-                self.volume_written();
-                return Ok(UploadProgress::Done);
-            }
+            // Complete: recorded, all written, and the device has said there
+            // was room for it.
+            let complete = self.volume.layout.is_some()
+                && self.drawn_whole()
+                && self.volume_checks.iter().all(Option::is_none);
+            let replaced = self.upload.take().is_some_and(|up| up.staged.is_none());
+            let stale = self.texture_specs(&volume.layout).iter().any(|s| s.stale);
+            let staged = if meanwhile == Meanwhile::Previous && complete && stale {
+                Some(self.stage_volume(volume)?)
+            } else {
+                let made = self.begin_volume(volume)?;
+                if !made && !replaced {
+                    // The complete volume there, refilled whole: never two
+                    // timepoints on screen at once.
+                    let targets = self.volume_textures.clone();
+                    self.write_volume(&targets, volume, &mut UploadCursor::default(), u64::MAX);
+                    self.volume_written();
+                    return Ok(UploadProgress::Done);
+                }
+                None
+            };
             self.upload = Some(SlicedUpload {
                 volume: Arc::clone(volume),
                 cursor: UploadCursor::default(),
+                staged,
             });
         }
         let mut up = self.upload.take().expect("under way");
-        self.write_volume(&up.volume, &mut up.cursor, max_bytes);
-        if up.cursor.done(&up.volume.layout) {
-            self.volume_written();
-            Ok(UploadProgress::Done)
-        } else {
+        let targets = match &up.staged {
+            Some(staged) => staged.textures.clone(),
+            None => self.volume_textures.clone(),
+        };
+        self.write_volume(&targets, &up.volume, &mut up.cursor, max_bytes);
+        if !up.cursor.done(&up.volume.layout) {
             self.upload = Some(up);
-            Ok(UploadProgress::More)
+            return Ok(UploadProgress::More);
         }
+        if let Some(staged) = up.staged.take() {
+            if staged.checks.iter().any(Option::is_some) {
+                // All written, but the device has yet to say there was room
+                // for the new textures (WebGPU): the volume drawn stays until
+                // it has, at a later call, rather than leave nothing to draw
+                // meanwhile, or nothing at all if there was not.
+                up.staged = Some(staged);
+                self.upload = Some(up);
+                return Ok(UploadProgress::More);
+            }
+            self.swap_in(staged, &up.volume);
+        }
+        self.volume_written();
+        Ok(UploadProgress::Done)
     }
 
     fn release_volume(&mut self) {
@@ -1230,21 +1336,21 @@ impl ImageRenderResources {
             .check()
             .map_err(VolumeUploadError::Unsupported)
             .and_then(|()| self.caps.check(&volume.layout));
-        if checked.is_err() && self.upload.is_some() {
-            self.clear_volume();
+        if checked.is_err() {
+            // Written into the volume's own textures, it leaves nothing
+            // complete there; into textures of its own, the volume drawn
+            // meanwhile stays.
+            if self.upload.take().is_some_and(|up| up.staged.is_none()) {
+                self.clear_volume();
+            }
         }
         checked
     }
 
-    /// Make the textures `volume` needs where the ones there are not that
-    /// (another size, format or number of levels), and record it as the
-    /// volume. Returns whether any was made: nothing of the volume is in
-    /// them yet. On running out of memory every texture is a placeholder
-    /// again, and there is no volume.
-    fn begin_volume(&mut self, volume: &PackedVolume) -> Result<bool, VolumeUploadError> {
-        let layout = &volume.layout;
-        // Per texture, what it must be, and whether the one there is not that.
-        let specs: [_; 2] = std::array::from_fn(|t| {
+    /// Per volume texture, what a volume of `layout` needs of it, and
+    /// whether the one there is not that.
+    fn texture_specs(&self, layout: &crate::pack::VolumeLayout) -> [TextureSpec; 2] {
+        std::array::from_fn(|t| {
             let (size, format, levels) = match layout.textures.get(t) {
                 Some(tex) => (
                     layout.dims,
@@ -1262,16 +1368,100 @@ impl ImageRenderResources {
                 }
                 || current.format() != format
                 || current.mip_level_count() != levels;
-            (size, format, levels, stale)
-        });
-        if specs.iter().any(|s| s.3) {
+            TextureSpec {
+                size,
+                format,
+                levels,
+                stale,
+            }
+        })
+    }
+
+    /// Make the textures `volume` needs beside the volume's own, which go on
+    /// being drawn, each inside an out-of-memory scope of its own, as
+    /// [`begin_volume`](Self::begin_volume) makes them. On running out of
+    /// memory these go, and so does the volume drawn: placeholders, and no
+    /// volume, as there.
+    fn stage_volume(&mut self, volume: &PackedVolume) -> Result<Staged, VolumeUploadError> {
+        let layout = &volume.layout;
+        let specs = self.texture_specs(layout);
+        let mut textures = Vec::with_capacity(2);
+        let mut checks = [None, None];
+        for (
+            t,
+            &TextureSpec {
+                size,
+                format,
+                levels,
+                ..
+            },
+        ) in specs.iter().enumerate()
+        {
+            let scope = OutOfMemoryScope::push(&self.device);
+            let texture = create_volume_texture(
+                &self.device,
+                size,
+                format,
+                levels,
+                if t == 0 {
+                    "FastTIFFvol a (next)"
+                } else {
+                    "FastTIFFvol b (next)"
+                },
+            );
+            match scope.pop() {
+                Ok(check) => checks[t] = check,
+                Err(why) => {
+                    drop(texture);
+                    drop(textures);
+                    self.clear_volume();
+                    return Err(VolumeUploadError::OutOfMemory(why));
+                }
+            }
+            if layout.textures.get(t).is_none() {
+                write_volume_region(&self.queue, &texture, 0, (1, 1), 1, 0, 1, &[0]);
+            }
+            textures.push(texture);
+        }
+        let [a, b]: [wgpu::Texture; 2] = textures.try_into().expect("two made");
+        Ok(Staged {
+            textures: [a, b],
+            checks,
+        })
+    }
+
+    /// The volume written into `staged` takes the place of the one drawn,
+    /// whose textures go, and is recorded as the volume, drawn once the
+    /// device has said there was room for it (`volume_checks`).
+    fn swap_in(&mut self, staged: Staged, volume: &PackedVolume) {
+        let Staged { textures, checks } = staged;
+        for old in std::mem::replace(&mut self.volume_textures, textures) {
+            old.destroy();
+        }
+        self.volume_checks = checks;
+        self.volume.layout = Some(volume.layout.clone());
+        self.volume.bricks = Some(volume.bricks.clone());
+        self.volume.occupancy_for = None;
+        self.rebuild_volume_bind_group();
+    }
+
+    /// Make the textures `volume` needs where the ones there are not that
+    /// (another size, format or number of levels), and record it as the
+    /// volume. Returns whether any was made: nothing of the volume is in
+    /// them yet. On running out of memory every texture is a placeholder
+    /// again, and there is no volume.
+    fn begin_volume(&mut self, volume: &PackedVolume) -> Result<bool, VolumeUploadError> {
+        let layout = &volume.layout;
+        // Per texture, what it must be, and whether the one there is not that.
+        let specs = self.texture_specs(layout);
+        if specs.iter().any(|s| s.stale) {
             // Let go of the textures being replaced before asking for room for
             // their successors, and wait until the GPU has: the old volume and
             // the new are then never in memory together. A budget counts the
             // old one as free (`volume_memory_available`), and holding both
             // would spend the margin it leaves.
             for (t, spec) in specs.iter().enumerate() {
-                if spec.3 {
+                if spec.stale {
                     self.volume_textures[t].destroy();
                 }
             }
@@ -1282,7 +1472,16 @@ impl ImageRenderResources {
         }
 
         let mut rebind = false;
-        for (t, &(size, format, levels, stale)) in specs.iter().enumerate() {
+        for (
+            t,
+            &TextureSpec {
+                size,
+                format,
+                levels,
+                stale,
+            },
+        ) in specs.iter().enumerate()
+        {
             if stale {
                 // Each texture made inside a scope of its own, and checked
                 // before anything is written to it: a texture the device had
@@ -1338,17 +1537,24 @@ impl ImageRenderResources {
     }
 
     /// Write the next share of `volume` from `cursor`, `budget` bytes of it
-    /// at most (see [`UploadCursor::slabs`]), into the textures
-    /// [`begin_volume`](Self::begin_volume) made for it: in z-slabs of at
+    /// at most (see [`UploadCursor::slabs`]), into `targets`, the textures
+    /// [`begin_volume`](Self::begin_volume) or
+    /// [`stage_volume`](Self::stage_volume) made for it: in z-slabs of at
     /// most [`UPLOAD_CHUNK_BYTES`], each submitted before the next is
     /// written (see [`write_volume_level`] for why).
-    fn write_volume(&self, volume: &PackedVolume, cursor: &mut UploadCursor, budget: u64) {
+    fn write_volume(
+        &self,
+        targets: &[wgpu::Texture; 2],
+        volume: &PackedVolume,
+        cursor: &mut UploadCursor,
+        budget: u64,
+    ) {
         let layout = &volume.layout;
         for slab in cursor.slabs(layout, budget, UPLOAD_CHUNK_BYTES as u64) {
             let (w, h, _) = layout.level_dims(slab.level);
             write_volume_region(
                 &self.queue,
-                &self.volume_textures[slab.texture],
+                &targets[slab.texture],
                 slab.level,
                 (w, h),
                 layout.texel_bytes(slab.texture),

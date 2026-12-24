@@ -184,6 +184,18 @@ pub struct VolumeInputs {
     ///
     /// [`UPLOAD_BYTES_PER_SYNC`] by default.
     pub upload_bytes: u64,
+    /// Past how many bytes of the file the planes of a volume take (each
+    /// IFD's pieces as stored where it is compressed, its samples where it
+    /// is not) the 3D view shows a coarse preview of it first, at once, and
+    /// then the full volume, which replaces it once it is up
+    /// ([`Viewer::volume_preview`](crate::Viewer::volume_preview)). A preview
+    /// reads one plane in eight along the depth and is no more than 32 MiB on
+    /// the GPU. Decided once a volume is planned, from the file, not from
+    /// how long a build took: `0` previews every volume a preview is smaller
+    /// than, and `u64::MAX` none.
+    ///
+    /// [`PREVIEW_THRESHOLD`] by default.
+    pub preview_from: u64,
 }
 
 /// The default [`VolumeInputs::build_units`]: one 1024 x 1024 plane of one
@@ -233,6 +245,24 @@ pub const UPLOAD_BYTES_PER_SYNC: u64 = 32 << 20;
 #[cfg(not(target_arch = "wasm32"))]
 pub const UPLOAD_BYTES_PER_SYNC: u64 = 64 << 20;
 
+/// The default [`VolumeInputs::preview_from`] where a volume is built on a
+/// thread of its own. Set from the volume bench on 16 threads: an LZW stack
+/// built at about 1 GB of its file a second, ZSTD at 1.5 and an
+/// uncompressed one at 7, so a volume under 256 MiB of the file is built in
+/// a quarter of a second or less, and a preview of it would be on screen
+/// for no longer than that before the full volume replaced it. Over it, on
+/// a 256 x 2048 x 2048 16-bit LZW stack, the preview came in 0.2 s and the
+/// full volume in 1.7 s.
+#[cfg(feature = "threads")]
+pub const PREVIEW_THRESHOLD: u64 = 256 << 20;
+/// The default [`VolumeInputs::preview_from`] where a volume is built a
+/// share a sync, on the frontend's own thread (a browser). Chromium built a
+/// 512 x 1024 x 1024 16-bit LZW stack at about 70 MB of its file a second,
+/// so 64 MiB is a second of waiting; that stack's preview was up 1.4 s
+/// after entering 3D, where its full volume took 12.6 s.
+#[cfg(not(feature = "threads"))]
+pub const PREVIEW_THRESHOLD: u64 = 64 << 20;
+
 impl Default for VolumeInputs {
     /// A sharp, unturned view the size of a common screen, on a screen of
     /// unknown size: what a frame before the 3D view is first laid out plans
@@ -245,6 +275,7 @@ impl Default for VolumeInputs {
             pose: None,
             build_units: BUILD_UNITS_PER_SYNC,
             upload_bytes: UPLOAD_BYTES_PER_SYNC,
+            preview_from: PREVIEW_THRESHOLD,
         }
     }
 }

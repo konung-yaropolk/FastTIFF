@@ -62,7 +62,7 @@ pub mod vram;
 #[cfg(feature = "backend-wgpu")]
 pub mod wgpu_backend;
 
-pub use renderer::{ImageRenderer, UploadProgress, VolumeCaps, VolumeRenderer};
+pub use renderer::{ImageRenderer, Meanwhile, UploadProgress, VolumeCaps, VolumeRenderer};
 
 /// Maximum number of display channels composited at once. Shared by both
 /// backends (texture/uniform array sizes, written into their shaders by

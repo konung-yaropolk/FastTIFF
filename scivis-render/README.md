@@ -285,8 +285,8 @@ may overcommit rather than fail (DX12 does, by several GB on a 2 GB card, and
 OpenGL only fails for absurd sizes).
 
 ```rust,ignore
-fn upload_packed_volume_sliced(&mut self, volume: &Arc<PackedVolume>, max_bytes: u64)
-    -> Result<UploadProgress, VolumeUploadError>
+fn upload_packed_volume_sliced(&mut self, volume: &Arc<PackedVolume>, max_bytes: u64,
+    meanwhile: Meanwhile) -> Result<UploadProgress, VolumeUploadError>
 ```
 The same upload a share at a time, for a host that cannot spend a whole
 volume's upload in one frame: about `max_bytes` of it a call, in whole
@@ -298,6 +298,18 @@ timepoints at once. Another volume handed over before the last is all in
 replaces it, and ends it even when it is refused (the part-written textures
 go back); `release_volume` drops it. Both backends cut it the same way; the
 trait's default is the whole upload in one call.
+
+`Meanwhile::Previous` keeps the complete volume there drawn while the new one
+is written: into textures of its own beside it, which take its place once the
+last share is in (on WebGPU, once the device has also said there was room for
+them: `More` until then), the old ones freed then. `volume_texture_bytes`
+counts both meanwhile. A host showing a coarse preview
+while the full volume goes up asks for this when the two fit together. A
+capture still waits for the new volume. If the GPU has no room for the new
+one beside the old, both go (`OutOfMemory`, nothing drawn): hand it over
+again alone. A refusal of anything else ends the new one and leaves the old
+drawn. `Meanwhile::Nothing` draws nothing until the new one is in, as before,
+and frees the old volume's memory before asking for the new one's.
 
 ```rust,ignore
 fn release_volume(&mut self)

@@ -43,31 +43,66 @@ pub fn set_luts(doc: &mut crate::Document, luts: Vec<crate::Lut>) {
     doc.display.set_luts(luts);
 }
 
+use crate::volume::Level;
 /// A volume built, and what the build read and spent its time on.
 pub use crate::volume::{BuildStats, BuiltVolume, Phases};
 
 /// The 3D volume the view builds of `doc`'s timepoint `time` (of a 4D stack;
-/// `0` otherwise) on a renderer with `caps`, at `budget` bytes, for a screen
-/// of `screen` (its detail cap; [`PhysicalPx::UNKNOWN`](crate::PhysicalPx)
-/// for none), built where this is called, with what the build counted and
-/// timed. The counting-allocator suite (`tests/alloc`) measures what a build
-/// allocates, and the volume bench (`examples/volume_bench.rs`) how long it
-/// takes; through the view it would be built on a worker, at a time of the
-/// worker's choosing.
+/// `0` otherwise) on a renderer with `caps`, in a generation of `budget`
+/// bytes, for a screen of `screen` (its detail cap;
+/// [`PhysicalPx::UNKNOWN`](crate::PhysicalPx) for none), built where this is
+/// called, with what the build counted and timed. Planned beside the room
+/// its preview takes where it has one (past `preview_from` bytes of the
+/// file, see [`VolumeInputs::preview_from`](crate::VolumeInputs::preview_from)),
+/// as the view plans it. The counting-allocator suite (`tests/alloc`)
+/// measures what a build allocates, and the volume bench
+/// (`examples/volume_bench.rs`) how long it takes; through the view it would
+/// be built on a worker, at a time of the worker's choosing.
 pub fn build_volume(
     doc: &crate::Document,
     caps: scivis_render::VolumeCaps,
     budget: usize,
     time: usize,
     screen: crate::PhysicalPx,
+    preview_from: u64,
 ) -> Option<BuiltVolume> {
     let inputs = crate::VolumeInputs {
         screen,
+        preview_from,
         ..Default::default()
     };
     let view = crate::VolumeSettings::default();
-    let reduction = crate::sync::plan_reduction(doc, caps, budget, &view, &inputs);
-    let plan = crate::sync::plan_volume(doc, caps, time, reduction.strides);
+    let (reduction, _) = crate::sync::plan_levels(doc, caps, budget, &view, &inputs);
+    let plan = crate::sync::plan_volume(doc, caps, time, reduction.strides, Level::Full);
+    crate::volume::build_volume(&doc.tiff, &plan, &crate::worker::CancelToken::never())
+        .ok()?
+        .ok()
+}
+
+/// The coarse preview the view shows of `doc`'s timepoint `time` while that
+/// volume ([`build_volume`], of the same arguments) builds, built where this
+/// is called; `None` when the view would show none: its planes take no more
+/// than `preview_from` bytes of the file (see
+/// [`VolumeInputs::preview_from`](crate::VolumeInputs::preview_from)), or a
+/// preview would be no smaller than the volume. The volume bench
+/// (`examples/volume_bench.rs`) times it against the full build: what the
+/// 3D view takes to show something, and what it takes to show all of it.
+pub fn build_preview(
+    doc: &crate::Document,
+    caps: scivis_render::VolumeCaps,
+    budget: usize,
+    time: usize,
+    screen: crate::PhysicalPx,
+    preview_from: u64,
+) -> Option<BuiltVolume> {
+    let inputs = crate::VolumeInputs {
+        screen,
+        preview_from,
+        ..Default::default()
+    };
+    let view = crate::VolumeSettings::default();
+    let (_, strides) = crate::sync::plan_levels(doc, caps, budget, &view, &inputs);
+    let plan = crate::sync::plan_volume(doc, caps, time, strides?, Level::Preview);
     crate::volume::build_volume(&doc.tiff, &plan, &crate::worker::CancelToken::never())
         .ok()?
         .ok()

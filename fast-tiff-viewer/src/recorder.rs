@@ -20,12 +20,15 @@
 //! ([`upload_packed_volume_sliced`](VolumeRenderer::upload_packed_volume_sliced))
 //! is cut into shares as the backends cut it ([`UploadCursor`]), into new
 //! textures only, and is pending until its last share is in, as theirs is.
+//! Asked to draw the complete volume there meanwhile
+//! ([`Meanwhile::Previous`]), it keeps that one's layout as
+//! [`held`](Recorder::held) until then.
 
 use scivis_render::pack::{PackedVolume, TexelFormat, UploadCursor, VolumeLayout};
 use scivis_render::uniforms::CompositeParams;
 use scivis_render::{
-    ChannelKind, ChannelUniform, ImageRenderer, Lut, UploadProgress, VolumeCaps, VolumeImage,
-    VolumeInterp, VolumeParams, VolumeRenderer, VolumeUploadError,
+    ChannelKind, ChannelUniform, ImageRenderer, Lut, Meanwhile, UploadProgress, VolumeCaps,
+    VolumeImage, VolumeInterp, VolumeParams, VolumeRenderer, VolumeUploadError,
 };
 use std::cell::Cell;
 use std::collections::VecDeque;
@@ -70,10 +73,12 @@ pub(crate) enum Call {
         corner: Vec<f32>,
     },
     /// A share of a volume handed over a share at a time, the first included:
-    /// the bytes written, and whether that was the last of them.
+    /// the bytes written, whether that was the last of them, and whether the
+    /// complete volume before it is drawn meanwhile.
     VolumeShare {
         bytes: u64,
         done: bool,
+        held: bool,
     },
     VolumeInterp(VolumeInterp),
     VolumeTarget {
@@ -114,6 +119,11 @@ pub(crate) struct Recorder {
     pub(crate) textures: Option<VolumeLayout>,
     /// A volume being handed over a share at a time, and how far it has got.
     pub(crate) sliced: Option<(Arc<PackedVolume>, UploadCursor)>,
+    /// The layout of the complete volume drawn while the one
+    /// [`sliced`](Self::sliced) is handed over into textures of its own
+    /// ([`Meanwhile::Previous`]): both are in memory until that one is all
+    /// in. `None` when nothing is drawn meanwhile.
+    pub(crate) held: Option<VolumeLayout>,
 }
 
 impl Default for Recorder {
@@ -140,6 +150,7 @@ impl Default for Recorder {
             pending: false,
             textures: None,
             sliced: None,
+            held: None,
         }
     }
 }
@@ -151,12 +162,11 @@ impl Recorder {
     }
 
     /// An upload of `volume` begins: recorded, checked as a backend checks
-    /// it, and answered as the test said. Returns whether its textures were
-    /// made new (a backend's were not that size, format and depth of mips).
-    /// A volume there was no room for leaves placeholders, as a backend's
-    /// does, and so does one refused while another is part written: that
-    /// one is over all the same.
-    fn begin_volume(&mut self, volume: &PackedVolume) -> Result<bool, VolumeUploadError> {
+    /// it, and answered as the test said. A volume there was no room for
+    /// leaves placeholders, as a backend's does, the one drawn meanwhile
+    /// gone too; one refused while another is part written ends that one
+    /// all the same, and leaves what was drawn meanwhile.
+    fn begin_volume(&mut self, volume: &PackedVolume) -> Result<(), VolumeUploadError> {
         let layout = &volume.layout;
         self.calls.push(Call::UploadVolume {
             dims: layout.dims,
@@ -171,15 +181,18 @@ impl Recorder {
             .and_then(|()| self.caps.check(layout))
             .and_then(|()| self.upload_results.pop_front().unwrap_or(Ok(())));
         if let Err(e) = answer {
-            if matches!(e, VolumeUploadError::OutOfMemory(_)) || self.sliced.is_some() {
+            if matches!(e, VolumeUploadError::OutOfMemory(_)) {
+                // Every volume goes, the one drawn meanwhile too.
                 self.textures = None;
                 self.sliced = None;
+                self.held = None;
+            } else if self.sliced.take().is_some() {
+                // Over: drawn meanwhile, the one before is still there.
+                self.textures = self.held.take();
             }
             return Err(e);
         }
-        let made = self.textures.as_ref() != Some(layout);
-        self.textures = Some(layout.clone());
-        Ok(made)
+        Ok(())
     }
 
     /// Record a plane, after holding it to what a backend needs of one: as
@@ -359,16 +372,21 @@ impl VolumeRenderer for Recorder {
     /// Checked as a backend checks it, then answered as the test said.
     fn upload_packed_volume(&mut self, volume: &PackedVolume) -> Result<(), VolumeUploadError> {
         self.begin_volume(volume)?;
+        self.textures = Some(volume.layout.clone());
         self.sliced = None;
+        self.held = None;
         Ok(())
     }
 
     /// Begun as [`upload_packed_volume`](VolumeRenderer::upload_packed_volume)
-    /// begins, a [`Call::VolumeShare`] a call after that.
+    /// begins, a [`Call::VolumeShare`] a call after that. The complete volume
+    /// there is [`held`](Self::held) meanwhile when `meanwhile` asks it to
+    /// be, and the new one needs textures of its own.
     fn upload_packed_volume_sliced(
         &mut self,
         volume: &Arc<PackedVolume>,
         max_bytes: u64,
+        meanwhile: Meanwhile,
     ) -> Result<UploadProgress, VolumeUploadError> {
         let going_on = self
             .sliced
@@ -377,16 +395,33 @@ impl VolumeRenderer for Recorder {
         if !going_on {
             // Begun before the upload it replaces goes, which a volume
             // refused here ends as one taken does (see `begin_volume`).
-            let made = self.begin_volume(volume)?;
-            let replaced = self.sliced.take().is_some();
+            self.begin_volume(volume)?;
+            // What is there once the one under way, if any, is given up: the
+            // volume drawn meanwhile, or, written into in place, nothing
+            // complete.
+            let replaced = match self.sliced.take() {
+                Some(_) if self.held.is_some() => {
+                    self.textures = self.held.take();
+                    false
+                }
+                Some(_) => true,
+                None => false,
+            };
+            let made = self.textures.as_ref() != Some(&volume.layout);
             if !made && !replaced {
                 // A refill of the complete volume there: whole, at once.
                 self.calls.push(Call::VolumeShare {
                     bytes: volume.layout.total_bytes() as u64,
                     done: true,
+                    held: false,
                 });
                 return Ok(UploadProgress::Done);
             }
+            let complete = !replaced && self.textures.is_some();
+            if meanwhile == Meanwhile::Previous && complete {
+                self.held = self.textures.take();
+            }
+            self.textures = Some(volume.layout.clone());
             self.sliced = Some((Arc::clone(volume), UploadCursor::default()));
         }
         let (volume, mut cursor) = self.sliced.take().expect("under way");
@@ -395,8 +430,11 @@ impl VolumeRenderer for Recorder {
             .map(|slab| slab.bytes.len() as u64)
             .sum();
         let done = cursor.done(&volume.layout);
-        self.calls.push(Call::VolumeShare { bytes, done });
+        let held = self.held.is_some();
+        self.calls.push(Call::VolumeShare { bytes, done, held });
         if done {
+            // Takes the place of the one drawn meanwhile.
+            self.held = None;
             return Ok(UploadProgress::Done);
         }
         self.sliced = Some((volume, cursor));
@@ -407,15 +445,17 @@ impl VolumeRenderer for Recorder {
         self.calls.push(Call::ReleaseVolume);
         self.textures = None;
         self.sliced = None;
+        self.held = None;
     }
 
     /// As the test said; a backend has let go of the volume by then, part
-    /// written or not.
+    /// written or not, and of the one drawn meanwhile.
     fn take_late_upload_error(&mut self) -> Option<(VolumeUploadError, usize)> {
         let late = self.late.take();
         if late.is_some() {
             self.textures = None;
             self.sliced = None;
+            self.held = None;
         }
         late
     }

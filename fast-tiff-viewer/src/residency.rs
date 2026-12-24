@@ -49,7 +49,7 @@
 
 use crate::display::{Display, Revision};
 use crate::roi::{Roi, VramShare};
-use crate::volume::{VolumeBuild, VolumeReduction};
+use crate::volume::{BuildKey, VolumeBuild, VolumeReduction};
 use crate::window::Overview;
 use scivis_render::pack::PackedVolume;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -295,6 +295,10 @@ pub(crate) struct VolumeResidency {
     /// with the current timepoint queues a rebuild — this is what makes 4D
     /// playback advance the volume through time.
     pub(crate) built_frame: Option<usize>,
+    /// Whether the volume of [`built_frame`](Self::built_frame) is a preview
+    /// ([`Level::Preview`](crate::volume::Level)): drawn while the full
+    /// volume of that timepoint is built, which is then wanted still.
+    pub(crate) preview_up: bool,
     /// The [`generation`](Self::generation) of the volume last uploaded, to
     /// tell whether an error the renderer reports late is about the volume
     /// still wanted.
@@ -303,9 +307,11 @@ pub(crate) struct VolumeResidency {
     /// one that needs new textures is (see
     /// [`VolumeInputs::upload_bytes`](crate::VolumeInputs::upload_bytes)):
     /// kept until its last share is up, when it is recorded as built. The
-    /// renderer holds part of it meanwhile, and draws none of it. No other
-    /// build lands, nor is another timepoint's asked for, until it is all up
-    /// (see `sync::sync_volume`). Given up with the generation
+    /// renderer holds part of it meanwhile, and draws none of it: it draws
+    /// the volume up before, a preview, where the upload is
+    /// [`held`](Uploading::held), and nothing otherwise. No other build
+    /// lands, nor is another timepoint's asked for, until it is all up (see
+    /// `sync::sync_volume`). Given up with the generation
     /// ([`given_up`](Self::given_up)): then the renderer's part goes back.
     pub(crate) uploading: Option<Uploading>,
     /// Volumes given up while they were being handed over
@@ -314,11 +320,11 @@ pub(crate) struct VolumeResidency {
     /// to let go of a large one frees it, some tens of milliseconds of the
     /// thread that does (see `sync::let_go`), so that is not the renderer's.
     pub(crate) given_up: Vec<Arc<PackedVolume>>,
-    /// The `(generation, time)` being built, on the background builder or on
-    /// this thread ([`inline`](Self::inline)), so a frontend can tell that a
-    /// build is under way. `None` again once the timepoint on show is up,
-    /// whatever was asked for before it came back on show.
-    pub(crate) requested: Option<(u64, usize)>,
+    /// The `(generation, time, level)` being built, on the background
+    /// builder or on this thread ([`inline`](Self::inline)), so a frontend
+    /// can tell that a build is under way. `None` again once the timepoint on
+    /// show is up, whatever was asked for before it came back on show.
+    pub(crate) requested: Option<BuildKey>,
     /// The build being stepped on this thread, a share of it a sync, where
     /// there is no thread to build on (a browser): the volume half written,
     /// kept from one sync to the next. Dropped with the generation it is of,
@@ -341,6 +347,10 @@ pub(crate) struct VolumeResidency {
     pub(crate) available_vram: Option<u64>,
     /// Reuse an upload when changing the ceiling leaves its resolution intact.
     pub(crate) uploaded_dims: Option<(u32, u32, u32)>,
+    /// What the volume last uploaded takes on the GPU, every level of every
+    /// texture: what drawing it while the next is handed over beside it
+    /// costs (see `sync::upload_volume`).
+    pub(crate) uploaded_bytes: usize,
     /// The most bytes the volume may take after an upload ran out of GPU
     /// memory: half the volume that failed, so the next one is smaller
     /// whatever limited the last one's size. Kept across a layout change —
@@ -362,14 +372,18 @@ pub(crate) struct VolumeResidency {
 /// [`VolumeResidency::uploading`].
 pub(crate) struct Uploading {
     pub(crate) volume: Arc<PackedVolume>,
-    /// The `(generation, time)` it is a build of.
-    pub(crate) key: (u64, usize),
+    /// The `(generation, time, level)` it is a build of.
+    pub(crate) key: BuildKey,
+    /// Whether the complete volume up before it is drawn while it is handed
+    /// over, the two in GPU memory together (see `sync::upload_volume`).
+    pub(crate) held: bool,
 }
 
 impl std::fmt::Debug for Uploading {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Uploading")
             .field("key", &self.key)
+            .field("held", &self.held)
             .field("dims", &self.volume.layout.dims)
             .finish_non_exhaustive()
     }
@@ -378,8 +392,8 @@ impl std::fmt::Debug for Uploading {
 /// A volume build stepped on the sync's own thread: see
 /// [`VolumeResidency::inline`].
 pub(crate) struct InlineBuild {
-    /// The `(generation, time)` it is a build of.
-    pub(crate) key: (u64, usize),
+    /// The `(generation, time, level)` it is a build of.
+    pub(crate) key: BuildKey,
     pub(crate) build: VolumeBuild,
 }
 
@@ -396,13 +410,22 @@ impl std::fmt::Debug for InlineBuild {
 /// sync: see [`VolumeResidency::planned`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Planned {
-    /// The bytes the volume may take on the GPU, every level of every
-    /// texture: the VRAM limit's share of what the driver reported free,
-    /// no more than the RAM there is to build it in, nor than the cap.
+    /// The bytes the generation's volumes may take on the GPU, every level
+    /// of every texture: the VRAM limit's share of what the driver reported
+    /// free, no more than the RAM there is to build them in, nor than the
+    /// cap. The full volume and its preview, both there while the full one
+    /// is handed over, take no more than this together (see
+    /// `sync::plan_levels`).
     pub(crate) budget: usize,
     /// The strides that fit it, the volume they leave, and why it is smaller
     /// than the stack.
     pub(crate) reduction: VolumeReduction,
+    /// The strides of the preview shown while each timepoint's full volume
+    /// builds ([`crate::volume::preview_strides`]); `None` when the stack
+    /// is read fast enough to go without one (see
+    /// [`VolumeInputs::preview_from`](crate::VolumeInputs::preview_from)),
+    /// a preview would be no smaller, or one could not be built or shown.
+    pub(crate) preview: Option<(u32, u32, u32)>,
 }
 
 impl Default for VolumeResidency {
@@ -411,6 +434,7 @@ impl Default for VolumeResidency {
             layout: None,
             generation: next_generation(),
             built_frame: None,
+            preview_up: false,
             uploaded_generation: None,
             uploading: None,
             given_up: Vec::new(),
@@ -420,6 +444,7 @@ impl Default for VolumeResidency {
             planned: None,
             available_vram: None,
             uploaded_dims: None,
+            uploaded_bytes: 0,
             budget_cap: None,
             release: true,
         }
@@ -460,6 +485,7 @@ impl VolumeResidency {
     /// memory).
     pub(crate) fn rebuild(&mut self) {
         self.built_frame = None;
+        self.preview_up = false;
         self.generation = next_generation();
         self.requested = None;
         self.inline = None;
@@ -477,9 +503,23 @@ impl VolumeResidency {
     }
 
     /// Whether a volume of channel layout `layout` has been uploaded, of some
-    /// timepoint.
+    /// timepoint, a preview or the full volume.
     pub(crate) fn built_for(&self, layout: u64) -> bool {
         self.layout == Some(layout) && self.built_frame.is_some()
+    }
+
+    /// Whether the volume up is a preview, of a volume of channel layout
+    /// `layout`: drawn while its full volume builds, and in its place once
+    /// that has failed to build ([`failed`](Self::failed)).
+    pub(crate) fn preview_for(&self, layout: u64) -> bool {
+        self.layout == Some(layout) && self.preview_up && self.built_frame.is_some()
+    }
+
+    /// Whether the volume up is a preview, of a volume of channel layout
+    /// `layout`, whose full volume is still to come: not once that has
+    /// failed to build, when the preview is all there will be.
+    pub(crate) fn awaits_full_for(&self, layout: u64) -> bool {
+        self.preview_for(layout) && self.failed != self.built_frame
     }
 
     /// Whether the build of timepoint `time` of a volume of channel layout

@@ -39,6 +39,14 @@
 //! say it packs the same bytes. A build that disagrees with the same
 //! timepoint's first is reported. The hashing is outside the timed build.
 //!
+//! A stack whose planes take more than `--preview-from` bytes of the file is
+//! shown by the 3D view as a coarse preview first, built before the full
+//! volume on the same worker: each round then builds that preview and then
+//! the volume, and the second table gives the time to the first picture (the
+//! preview's build, or the volume's where there is none) against the time to
+//! the full volume (the two builds together). The first table, and the
+//! digest, are the full volume's alone.
+//!
 //! Uploading the volume to the GPU is not measured here: this crate builds no
 //! GPU backend. scivis-render's ignored test `volume_upload_timings`
 //! (`cargo test --release -p scivis-render --test it volume_upload_timings
@@ -59,8 +67,8 @@ mod bench {
     use fast_tiff_lib::{Compression, SampleType, StackMetaWrite, TiffWriter, WriterOptions};
     use fast_tiff_viewer::scivis_render::pack::{PackedVolume, VolumeLayout};
     use fast_tiff_viewer::scivis_render::VolumeCaps;
-    use fast_tiff_viewer::testing::{build_volume, BuildStats, BuiltVolume, Phases};
-    use fast_tiff_viewer::{Document, PhysicalPx};
+    use fast_tiff_viewer::testing::{build_preview, build_volume, BuildStats, BuiltVolume, Phases};
+    use fast_tiff_viewer::{Document, PhysicalPx, PREVIEW_THRESHOLD};
     use std::path::{Path, PathBuf};
     use std::time::{Duration, Instant};
 
@@ -87,7 +95,10 @@ volume_bench [options]
   --u32 WxHxZ         the 32-bit integer stacks (default 1024x1024x256: 1 GiB)
   --dir PATH          where the stacks are written (default: the OS temp dir)
   --digest BOOL       hash every volume built and print the first's per stack
-                      (default false)";
+                      (default false)
+  --preview-from MIB  the file's bytes of a volume's planes past which a
+                      preview is built first (default: the viewer's, 256
+                      with threads); none for no previews";
 
     /// A synthetic stack: `c` channels by `z` slices by `t` timepoints of
     /// `w` x `h` samples of `ty`, stored with `compression`.
@@ -136,6 +147,7 @@ volume_bench [options]
         u32: (u32, u32, u32),
         dir: PathBuf,
         digest: bool,
+        preview_from: u64,
     }
 
     fn dims<const N: usize>(text: &str) -> [u32; N] {
@@ -167,6 +179,7 @@ volume_bench [options]
             u32: (1024, 1024, 256),
             dir: std::env::temp_dir(),
             digest: false,
+            preview_from: PREVIEW_THRESHOLD,
         };
         let mut it = std::env::args().skip(1);
         while let Some(flag) = it.next() {
@@ -212,6 +225,8 @@ volume_bench [options]
                 }
                 "--dir" => args.dir = PathBuf::from(value),
                 "--digest" => args.digest = truth(),
+                "--preview-from" if value == "none" => args.preview_from = u64::MAX,
+                "--preview-from" => args.preview_from = (number() as u64) << 20,
                 _ => panic!("unknown option {flag}\n{HELP}"),
             }
         }
@@ -400,6 +415,8 @@ volume_bench [options]
         wall: Duration,
         stats: BuildStats,
         digest: Option<u64>,
+        /// The preview built before it, if any: its wall time and reads.
+        preview: Option<(Duration, BuildStats)>,
     }
 
     /// A hash of everything a build hands the upload: every level of every
@@ -462,6 +479,28 @@ volume_bench [options]
         )
     }
 
+    /// A row of the second table: how long the view takes to have a picture
+    /// to show, and the full volume.
+    fn picture_row(stack: &str, which: &str, runs: &[&Run]) -> String {
+        let pick = |f: &dyn Fn(&Run) -> Duration| median(runs.iter().map(|r| f(r)).collect());
+        let preview = |r: &Run| r.preview.as_ref().map(|p| p.0);
+        let first = pick(&|r| preview(r).unwrap_or(r.wall));
+        let full = pick(&|r| preview(r).unwrap_or(Duration::ZERO) + r.wall);
+        let built = runs.iter().any(|r| r.preview.is_some());
+        format!(
+            "| {stack} | {which} ({}) | {} | {} | {} | {} |",
+            runs.len(),
+            ms(first),
+            ms(full),
+            if built {
+                ms(pick(&|r| preview(r).unwrap_or(Duration::ZERO)))
+            } else {
+                "none".to_string()
+            },
+            ms(pick(&|r| r.wall)),
+        )
+    }
+
     pub(super) fn main() {
         let args = args();
         let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
@@ -477,6 +516,11 @@ volume_bench [options]
              | finish ms (mips + merge) | slice pass ms | slice pass: decode / reduce+encode |"
                 .to_string(),
             "|---|---|---|---|---|---|---|---|".to_string(),
+        ];
+        let mut pictures = vec![
+            "| stack | builds | first picture ms | full volume ms | preview ms | full build ms |"
+                .to_string(),
+            "|---|---|---|---|---|---|".to_string(),
         ];
         let mut shapes = Vec::new();
         for stack in stacks(&args) {
@@ -505,11 +549,33 @@ volume_bench [options]
             let open_time = started.elapsed();
             let mut runs: Vec<Run> = Vec::new();
             let mut layout: Option<VolumeLayout> = None;
+            let mut preview_layout: Option<VolumeLayout> = None;
             for _ in 0..args.rounds {
                 for time in stack.times() {
                     let started = Instant::now();
-                    let built = build_volume(&doc, args.caps, args.budget, time, args.screen)
-                        .expect("a volume");
+                    let preview = build_preview(
+                        &doc,
+                        args.caps,
+                        args.budget,
+                        time,
+                        args.screen,
+                        args.preview_from,
+                    )
+                    .map(|built| {
+                        let wall = started.elapsed();
+                        preview_layout.get_or_insert_with(|| built.packed.layout.clone());
+                        (wall, built.stats)
+                    });
+                    let started = Instant::now();
+                    let built = build_volume(
+                        &doc,
+                        args.caps,
+                        args.budget,
+                        time,
+                        args.screen,
+                        args.preview_from,
+                    )
+                    .expect("a volume");
                     let wall = started.elapsed();
                     let BuiltVolume { packed, stats } = built;
                     let digest = args.digest.then(|| digest(&packed));
@@ -521,6 +587,7 @@ volume_bench [options]
                         wall,
                         stats,
                         digest,
+                        preview,
                     });
                 }
             }
@@ -583,10 +650,26 @@ volume_bench [options]
                     }
                 );
             }
+            if let (Some(p), Some((_, preview))) = (&preview_layout, &first.preview) {
+                println!(
+                    "{}: preview {:?}, {:.0} MiB packed; its build: {} IFD reads, \
+                     {:.0} MiB decoded, {:.0} MiB borrowed",
+                    stack.name,
+                    p.dims,
+                    p.total_bytes() as f64 / MIB,
+                    preview.ifd_reads,
+                    preview.bytes_decoded as f64 / MIB,
+                    preview.bytes_borrowed as f64 / MIB,
+                );
+            }
             table.push(row(stack.name, "first", &[first]));
             let again: Vec<&Run> = runs.iter().skip(1).collect();
             if !again.is_empty() {
                 table.push(row(stack.name, "again, median", &again));
+            }
+            pictures.push(picture_row(stack.name, "first", &[first]));
+            if !again.is_empty() {
+                pictures.push(picture_row(stack.name, "again, median", &again));
             }
         }
         println!();
@@ -598,6 +681,15 @@ volume_bench [options]
             println!("{line}");
         }
         println!();
+        for line in pictures {
+            println!("{line}");
+        }
+        println!();
+        println!(
+            "first picture: the preview's build where there is one, else the volume's; \
+             full volume: the two together, as the view's worker builds them one after \
+             the other."
+        );
         println!(
             "decode times only the planes decoded. A stack's borrowed planes (\"MiB \
              borrowed\" above) are read off the file as they are encoded: their reads \

@@ -227,12 +227,12 @@ fn an_override_drops_the_build_under_way_and_a_toggle_keeps_it() {
         float32: true,
         half_floats: false,
     };
-    let plan = crate::sync::plan_volume(&stack, caps, 0, (1, 1, 1));
+    let plan = crate::sync::plan_volume(&stack, caps, 0, (1, 1, 1), crate::volume::Level::Full);
     let mut build = VolumeBuild::new(&stack.tiff, &plan).expect("a volume");
     let step = build.step(&stack.tiff, &CancelToken::never(), StepBudget::Units(1));
     assert!(matches!(step, Ok(Step::Working)));
     r.volume.inline = Some(InlineBuild {
-        key: (r.volume.generation, 0),
+        key: (r.volume.generation, 0, crate::volume::Level::Full),
         build,
     });
     r.volume.failed = Some(1);
@@ -359,7 +359,11 @@ fn a_rebuild_is_the_same_volume_and_an_override_another() {
         .load_bytes(movie_bytes(), "movie.tif".into())
         .unwrap();
     viewer.residency = filled(viewer.document.as_ref().unwrap());
-    viewer.residency.volume.requested = Some((viewer.residency.volume.generation, 0));
+    viewer.residency.volume.requested = Some((
+        viewer.residency.volume.generation,
+        0,
+        crate::volume::Level::Full,
+    ));
     assert!(viewer.volume_built());
     assert!(viewer.volume_building());
     let identity = viewer.volume_identity();

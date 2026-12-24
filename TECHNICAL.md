@@ -665,6 +665,26 @@ with the same per-channel LUTs and contrast as the 2D view.
     the view never shows two timepoints at once. A 4D movie that plays on
     while a new volume goes up has that one finished first, and the
     timepoint then on show follows.
+  - **A coarse preview at once, then the full volume.** A volume whose
+    planes take more than 256 MB of the file (64 MB in a browser, where it
+    is built between frames) is shown first as a preview: one plane in
+    eight along the depth, averaged in x and y to at most 32 MB on the
+    GPU, which reads an eighth of the planes. *Preview — building the full
+    volume…* is written over it until the full volume, built and handed
+    over while the preview stays on screen, takes its place (*Preview —
+    the full volume could not be built* where it cannot be). The two are
+    on the GPU together meanwhile, so the full volume is planned to the
+    VRAM limit less the preview's room, an eighth of it or 32 MB at most:
+    together they keep to the limit. The full volume is otherwise the one
+    it always was, to the bit. On a 256 x 2048 x 2048 16-bit LZW stack the
+    preview is built in about 0.2 s, where the full volume takes 1.7 s on
+    16 threads; in a browser, a 512 x 1024 x 1024 one shows its preview
+    1.4 s after entering 3D, where the first picture took 12.6 s, and the
+    full volume comes about 1 s later than it did. A scrub through time
+    shows each timepoint's preview and builds the full volume of the one
+    it stops on. A 4D movie shows each timepoint whole while full volumes
+    keep up with it, each refilling the last in place, and previews while
+    they cannot; the timepoint it stops on is built whole.
 - **Sized to the GPU's real memory.** The same **VRAM limit** applies to 3D
   volumes. FastTIFF measures available VRAM before building the volume and
   uses that figure for all timepoints. Each texture and mip level counts

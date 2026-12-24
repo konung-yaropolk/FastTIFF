@@ -1125,7 +1125,7 @@ fn shares(calls: &[Call]) -> Vec<(u64, bool)> {
     calls
         .iter()
         .filter_map(|c| match c {
-            Call::VolumeShare { bytes, done } => Some((*bytes, *done)),
+            Call::VolumeShare { bytes, done, .. } => Some((*bytes, *done)),
             _ => None,
         })
         .collect()
@@ -1143,7 +1143,8 @@ fn a_new_256_mb_volume_at_64_mb_a_sync_is_up_in_four() {
     let mut r = Recorder::default();
     let mut res = VolumeResidency::default();
     let mut notices = Notices::default();
-    let mut more = upload_volume(&mut r, volume, 0, &mut res, &mut notices, SHARE);
+    let key = (res.generation, 0, Level::Full);
+    let mut more = upload_volume(&mut r, volume, key, &mut res, &mut notices, SHARE);
     let mut syncs = 1;
     while more {
         assert!(r.volume_pending(), "not drawn while part written");
@@ -1522,11 +1523,13 @@ fn an_upload_out_of_memory_is_retried_at_half_or_given_up() {
             2048,
             u32::MAX,
         ),
+        preview: None,
     });
     let generation = res.generation;
     let mut notices = Notices::default();
     r.upload_results.push_back(oom());
-    upload_volume(&mut r, big, 0, &mut res, &mut notices, u64::MAX);
+    let key = (res.generation, 0, Level::Full);
+    upload_volume(&mut r, big, key, &mut res, &mut notices, u64::MAX);
     assert_ne!(res.generation, generation, "rebuilt");
     assert_eq!(
         (res.budget_cap, res.built_frame, res.planned),
@@ -1545,7 +1548,7 @@ fn an_upload_out_of_memory_is_retried_at_half_or_given_up() {
     upload_volume(
         &mut r,
         Arc::clone(&small),
-        0,
+        (res.generation, 0, Level::Full),
         &mut res,
         &mut notices,
         u64::MAX,
@@ -1562,7 +1565,7 @@ fn an_upload_out_of_memory_is_retried_at_half_or_given_up() {
     upload_volume(
         &mut r,
         Arc::clone(&small),
-        0,
+        (res.generation, 0, Level::Full),
         &mut res,
         &mut notices,
         u64::MAX,
@@ -1575,7 +1578,7 @@ fn an_upload_out_of_memory_is_retried_at_half_or_given_up() {
     upload_volume(
         &mut r,
         Arc::clone(&small),
-        0,
+        (res.generation, 0, Level::Full),
         &mut res,
         &mut notices,
         u64::MAX,
@@ -2052,7 +2055,7 @@ fn the_plan_takes_the_format_and_the_limit_from_the_caps() {
         float32: true,
         half_floats: false,
     };
-    let plan = plan_volume(doc, glow, 1, (2, 1, 3));
+    let plan = plan_volume(doc, glow, 1, (2, 1, 3), crate::volume::Level::Full);
     assert_eq!(
         (plan.format, plan.strides, plan.time),
         (TexelFormat::Unorm16, (2, 1, 3), 1)
@@ -2067,7 +2070,7 @@ fn the_plan_takes_the_format_and_the_limit_from_the_caps() {
         float32: false,
         half_floats: true,
     };
-    let plan = plan_volume(doc, small, 0, (1, 1, 1));
+    let plan = plan_volume(doc, small, 0, (1, 1, 1), crate::volume::Level::Full);
     assert_eq!(plan.format, TexelFormat::Float16);
     // The reduction: of the frame's width and height, the volume's depth,
     // and every channel, as the device stores them, within its limit.
@@ -2516,4 +2519,623 @@ fn the_ray_march_takes_its_colours_from_the_luts_and_its_gain_from_the_mode() {
         assert_eq!(p.brightness, gain, "{render:?}, autolevel {auto}");
         assert_eq!(p.albedo_t[..2], [128.0 / 255.0, 1.0], "{render:?}");
     }
+}
+
+// ------------------------------------------------------------- previews
+
+/// The volumes uploaded, in order, as `(dims, the first channel's voxel at
+/// the origin)`: which plane the first slice was built from.
+fn volumes(calls: &[Call]) -> Vec<((u32, u32, u32), f32)> {
+    calls
+        .iter()
+        .filter_map(|c| match c {
+            Call::UploadVolume { dims, corner, .. } => Some((*dims, corner[0])),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Whether the shares handed over drew the volume before meanwhile.
+fn held(calls: &[Call]) -> Vec<bool> {
+    calls
+        .iter()
+        .filter_map(|c| match c {
+            Call::VolumeShare { held, .. } => Some(*held),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Plane `p` of a [`stack_of`] 16-bit stack, as a unorm16 volume holds it.
+fn unorm(p: u32) -> f32 {
+    (sample(p) / 65535.0) as f32
+}
+
+/// A stack whose planes take more than `preview_from` bytes is shown as a
+/// preview first: a volume one plane in eight deep, of the middle plane of
+/// each eight, drawn and said to be a preview, and building still. Then the
+/// full volume, handed over a share a sync while the preview is drawn, the
+/// view never without a volume between the two. Without a preview, the
+/// view showed nothing until the whole of the full pass was built.
+#[test]
+fn a_stack_slow_to_read_shows_a_preview_and_then_the_full_volume() {
+    let mut viewer = opened_as(SampleType::U16, 1, 1, 112);
+    viewer.view_mode = ViewMode::Volume;
+    let mut r = Recorder::default();
+    let mut inputs = FrameInputs::default();
+    inputs.volume.preview_from = 0;
+    inputs.volume.upload_bytes = 32 << 10;
+    let calls = sync_until(&mut viewer, &mut r, &inputs, |v, _| v.volume_built());
+    assert_eq!(volumes(&calls), [((W, H, 14), unorm(3))], "the preview");
+    assert!(viewer.volume_preview());
+    assert!(viewer.volume_building(), "the full volume is still to come");
+    assert_eq!(held(&calls), [false], "nothing up to draw meanwhile");
+
+    let calls = sync_until(&mut viewer, &mut r, &inputs, |v, _| {
+        assert!(v.volume_built(), "a volume to draw all the way");
+        !v.volume_building()
+    });
+    assert_eq!(
+        volumes(&calls),
+        [((W, H, 112), unorm(0))],
+        "the full volume"
+    );
+    let held = held(&calls);
+    assert!(held.len() > 1 && held.iter().all(|&h| h), "{held:?}");
+    assert!(!viewer.volume_preview());
+    assert_eq!(r.held, None, "the preview's memory is back");
+    assert!(!r.volume_pending());
+    assert!(!viewer.sync(&mut r, &inputs).needs_repaint, "settled");
+}
+
+/// A stack whose planes take no more than `preview_from` bytes is built as
+/// it always was: one volume, the full one, and never a preview. The limit
+/// is what the file holds of the planes: 32 x 16 16-bit samples of 112.
+#[test]
+fn a_stack_quick_to_read_has_no_preview() {
+    let source = (W * H * 2 * 112) as u64;
+    for (preview_from, previewed) in [
+        (crate::PREVIEW_THRESHOLD, false),
+        (source, false),
+        (source - 1, true),
+    ] {
+        let mut viewer = opened_as(SampleType::U16, 1, 1, 112);
+        viewer.view_mode = ViewMode::Volume;
+        let mut r = Recorder::default();
+        let mut inputs = FrameInputs::default();
+        inputs.volume.preview_from = preview_from;
+        let mut shown_preview = false;
+        let calls = sync_until(&mut viewer, &mut r, &inputs, |v, _| {
+            shown_preview |= v.volume_preview();
+            v.volume_built() && !v.volume_building()
+        });
+        let got = volumes(&calls);
+        if previewed {
+            assert_eq!(got.len(), 2, "{preview_from}: {got:?}");
+            assert!(shown_preview);
+        } else {
+            assert_eq!(got, [((W, H, 112), unorm(0))], "{preview_from}");
+            assert!(!shown_preview, "{preview_from}");
+        }
+    }
+}
+
+/// A scrub through the timepoints of a 4D stack slow to read shows every
+/// timepoint it stops on long enough as a preview, latest wins, and builds
+/// whole only the one it rests on: the full build of a timepoint left,
+/// asked for once its preview is up, goes with it, cancelled at its next
+/// plane. Previews of one size refill one another in place.
+#[test]
+fn a_scrub_through_time_previews_every_timepoint_and_builds_the_last_whole() {
+    // One channel, sixteen slices, four timepoints: previews two slices deep.
+    let mut viewer = opened_as(SampleType::U16, 1, 16, 4);
+    viewer.view_mode = ViewMode::Volume;
+    let mut r = Recorder::default();
+    let mut inputs = FrameInputs::default();
+    inputs.volume.preview_from = 0;
+    // A full volume many syncs long without threads, so that the one
+    // asked for below is still being built when the scrub moves on.
+    inputs.volume.build_units = 1;
+    let mut all = Vec::new();
+    for t in 0..4u32 {
+        viewer.document_mut().unwrap().set_frame(t as usize);
+        let calls = sync_until(&mut viewer, &mut r, &inputs, |v, _| {
+            v.residency.volume.built_frame == Some(t as usize)
+        });
+        assert!(viewer.volume_preview(), "timepoint {t}");
+        all.extend(calls);
+        // On to the next once this one's full volume is asked for.
+        viewer.sync(&mut r, &inputs);
+        all.extend(r.take());
+        let generation = viewer.residency.volume.generation;
+        assert_eq!(
+            viewer.residency.volume.requested,
+            Some((generation, t as usize, Level::Full)),
+            "timepoint {t}"
+        );
+    }
+    all.extend(sync_until(&mut viewer, &mut r, &inputs, |v, _| {
+        !v.volume_building()
+    }));
+    let preview = |t: u32| ((W, H, 2), unorm(t * 16 + 3));
+    let full = ((W, H, 16), unorm(3 * 16));
+    assert_eq!(
+        volumes(&all),
+        [preview(0), preview(1), preview(2), preview(3), full]
+    );
+    assert_eq!(
+        shares(&all).len(),
+        5,
+        "a preview a sync, and a full volume beside the last"
+    );
+    assert!(!viewer.volume_preview());
+}
+
+/// A preview that cannot be built is not said: the full volume is built in
+/// its place, and says why it cannot be, as a stack without a preview does.
+#[test]
+fn a_preview_that_fails_gives_way_to_the_full_volume() {
+    // Twelve planes, the fourth, the first preview slice's, garbled.
+    let mut viewer = Viewer::new();
+    viewer
+        .load_bytes(garbled_lzw(1, 12, 3), "garbled.tif".into())
+        .unwrap();
+    viewer.view_mode = ViewMode::Volume;
+    let mut r = Recorder::default();
+    let mut inputs = FrameInputs::default();
+    inputs.volume.preview_from = 0;
+    let calls = sync_until(&mut viewer, &mut r, &inputs, |v, _| v.volume_failed());
+    assert!(volume_uploads(&calls).is_empty(), "nothing to upload");
+    assert!(
+        matches!(&volume_notes(&viewer)[..], [VolumeNote::Failed(why)] if why.contains("LZW")),
+        "{:?}",
+        volume_notes(&viewer)
+    );
+    assert_eq!(viewer.residency.volume.planned.unwrap().preview, None);
+    assert!(!viewer.volume_building());
+}
+
+/// A plan of a generation of [`zeroed`] volumes 64 voxels a side whose
+/// volumes may take `budget` bytes, with previews.
+fn planned_at(budget: usize) -> Planned {
+    Planned {
+        budget,
+        reduction: crate::volume::choose_strides(
+            (64, 64, 64),
+            1,
+            TexelFormat::Unorm8,
+            budget,
+            [1.0; 3],
+            2048,
+            u32::MAX,
+        ),
+        preview: Some((1, 1, crate::volume::PREVIEW_DEPTH_STEP)),
+    }
+}
+
+/// Two volumes of a generation of different sizes — the full one after its
+/// preview — are drawn one while the other is handed over when the two fit
+/// in the generation's budget, the VRAM limit's; the preview up is given
+/// back first when they do not, and nothing is said to be up meanwhile.
+#[test]
+fn the_volume_up_is_drawn_while_the_next_is_handed_over_if_both_fit() {
+    let preview = Arc::new(zeroed((64, 64, 8)));
+    let full = Arc::new(zeroed((64, 64, 64)));
+    let both = preview.layout.total_bytes() + full.layout.total_bytes();
+    for (free, kept) in [(both, true), (both - 1, false)] {
+        let mut r = Recorder::default();
+        let mut res = VolumeResidency::default();
+        res.planned = Some(planned_at(free));
+        let mut notices = Notices::default();
+        let key = (res.generation, 0, Level::Preview);
+        upload_volume(
+            &mut r,
+            Arc::clone(&preview),
+            key,
+            &mut res,
+            &mut notices,
+            4 << 10,
+        );
+        while continue_upload(&mut r, &mut res, &mut notices, 4 << 10) {}
+        assert_eq!((res.built_frame, res.preview_up), (Some(0), true));
+        r.take();
+
+        let key = (res.generation, 0, Level::Full);
+        let mut more = upload_volume(
+            &mut r,
+            Arc::clone(&full),
+            key,
+            &mut res,
+            &mut notices,
+            4 << 10,
+        );
+        let calls = r.take();
+        let released = calls.iter().any(|c| matches!(c, Call::ReleaseVolume));
+        assert_eq!(released, !kept, "free {free}");
+        while more {
+            assert_eq!(r.held.is_some(), kept, "free {free}");
+            let up = if kept { Some(0) } else { None };
+            assert_eq!(res.built_frame, up, "free {free}");
+            more = continue_upload(&mut r, &mut res, &mut notices, 4 << 10);
+        }
+        assert_eq!((res.built_frame, res.preview_up), (Some(0), false));
+        assert_eq!(r.held, None);
+    }
+}
+
+/// A preview with no room beside the full volume up, of another timepoint
+/// (a step through time), is not shown: the full volume stays drawn, given
+/// back for nothing, previews go for the generation, each timepoint's as
+/// large, and the full volume asked for next refills its textures in
+/// place. Given back for the preview, the view went blank for the
+/// preview's handover, and again for the full volume's into new textures.
+#[test]
+fn a_preview_with_no_room_beside_the_full_volume_up_is_not_shown() {
+    let preview = Arc::new(zeroed((64, 64, 8)));
+    let full = Arc::new(zeroed((64, 64, 64)));
+    let mut r = Recorder::default();
+    let mut res = VolumeResidency::default();
+    res.planned = Some(planned_at(full.layout.total_bytes()));
+    let mut notices = Notices::default();
+    let key = (res.generation, 0, Level::Full);
+    upload_volume(&mut r, full, key, &mut res, &mut notices, u64::MAX);
+    assert_eq!((res.built_frame, res.preview_up), (Some(0), false));
+    r.take();
+
+    let key = (res.generation, 1, Level::Preview);
+    let more = upload_volume(&mut r, preview, key, &mut res, &mut notices, u64::MAX);
+    assert!(!more);
+    assert!(r.take().is_empty(), "neither given back nor handed over");
+    assert_eq!((res.built_frame, res.preview_up), (Some(0), false));
+    assert!(r.textures.is_some(), "the full volume drawn still");
+    assert_eq!(res.planned.unwrap().preview, None, "no previews after it");
+}
+
+/// So a step through time on a card with no room for a preview beside the
+/// full volume never leaves the view without a volume: the new timepoint's
+/// full volume refills the textures there in one call. The budget is cut
+/// to the full volume's own size to stand for such a card; planned, a
+/// preview always fits beside its full volume (see `plan_levels`).
+#[test]
+fn a_step_through_time_with_no_room_for_a_preview_keeps_a_volume_drawn() {
+    let mut viewer = opened_as(SampleType::U16, 1, 16, 4);
+    viewer.view_mode = ViewMode::Volume;
+    let mut r = Recorder::default();
+    let mut inputs = FrameInputs::default();
+    inputs.volume.preview_from = 0;
+    sync_until(&mut viewer, &mut r, &inputs, |v, _| {
+        v.volume_built() && !v.volume_building()
+    });
+    r.take();
+    let volume = &mut viewer.residency.volume;
+    volume.planned.as_mut().unwrap().budget = volume.uploaded_bytes;
+    for t in [1u32, 2] {
+        viewer.document_mut().unwrap().set_frame(t as usize);
+        let calls = sync_until(&mut viewer, &mut r, &inputs, |v, _| {
+            assert!(
+                v.volume_built(),
+                "timepoint {t}: a volume drawn all the way"
+            );
+            v.residency.volume.built_frame == Some(t as usize) && !v.volume_building()
+        });
+        let released = calls.iter().any(|c| matches!(c, Call::ReleaseVolume));
+        assert!(!released, "timepoint {t}");
+        assert_eq!(volumes(&calls), [((W, H, 16), unorm(t * 16))], "{t}");
+        let (bytes, _) = volume_uploads(&calls)[0];
+        assert_eq!(shares(&calls), [(bytes as u64, true)], "{t}: in place");
+    }
+}
+
+/// The full volume and its preview, on the GPU together while the full one
+/// is handed over beside it, take no more than the VRAM limit allows: the
+/// full volume is planned to the limit less the room a preview takes. At a
+/// limit of a quarter of what the driver reports, the two held together
+/// never pass the generation's budget. Planned to the whole budget, and
+/// held beside it within all the driver reported, they took 147 376 bytes
+/// of a budget of 131 040.
+#[test]
+fn a_volume_and_its_preview_together_keep_to_the_vram_limit() {
+    let mut viewer = opened_as(SampleType::U16, 1, 1, 112);
+    viewer.view_mode = ViewMode::Volume;
+    viewer.vram_share = VramShare::Percent25;
+    let full = VolumeLayout::new((W, H, 112), 1, TexelFormat::Unorm16).total_bytes();
+    let mut r = Recorder {
+        free: Some(4 * full as u64),
+        ..Recorder::default()
+    };
+    let mut inputs = FrameInputs::default();
+    inputs.volume.preview_from = 0;
+    inputs.volume.upload_bytes = 32 << 10;
+    // What the recorder holds after each sync: the textures there, and
+    // those of the volume drawn meanwhile.
+    let bytes = |l: &Option<VolumeLayout>| l.as_ref().map_or(0, VolumeLayout::total_bytes);
+    let mut most = 0;
+    let mut calls = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !(viewer.volume_built() && !viewer.volume_building()) {
+        viewer.sync(&mut r, &inputs);
+        calls.extend(r.take());
+        most = most.max(bytes(&r.textures) + bytes(&r.held));
+        assert!(Instant::now() < deadline, "never came");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let planned = viewer.residency.volume.planned.unwrap();
+    assert!(most <= planned.budget, "{most} > {}", planned.budget);
+    assert_eq!(volumes(&calls).len(), 2, "a preview and the full volume");
+    assert!(held(&calls).contains(&true), "the preview drawn beside it");
+}
+
+/// A full volume that fails to build after its preview is up leaves the
+/// preview drawn, said to be a preview still, the failure said, and
+/// nothing more to wait for: drawn as if it were the volume, the coarse
+/// preview was taken for it, beside a note that the volume had failed.
+/// Plane 0, garbled, is one no slice of the preview reads.
+#[test]
+fn a_full_volume_that_fails_after_its_preview_leaves_the_preview_said() {
+    let mut viewer = Viewer::new();
+    viewer
+        .load_bytes(garbled_lzw(1, 12, 0), "garbled.tif".into())
+        .unwrap();
+    viewer.view_mode = ViewMode::Volume;
+    let mut r = Recorder::default();
+    let mut inputs = FrameInputs::default();
+    inputs.volume.preview_from = 0;
+    let calls = sync_until(&mut viewer, &mut r, &inputs, |v, _| v.volume_failed());
+    assert_eq!(volumes(&calls), [((W, H, 2), (3000.0 / 65535.0) as f32)]);
+    assert!(viewer.volume_built() && viewer.volume_preview());
+    assert!(!viewer.volume_building(), "nothing more to wait for");
+    assert!(
+        matches!(&volume_notes(&viewer)[..], [VolumeNote::Failed(why)] if why.contains("LZW")),
+        "{:?}",
+        volume_notes(&viewer)
+    );
+    for _ in 0..3 {
+        viewer.sync(&mut r, &inputs);
+        assert!(volume_uploads(&r.take()).is_empty(), "not asked for again");
+        assert!(viewer.volume_preview() && !viewer.volume_building());
+    }
+}
+
+/// Previews given up in a generation, the GPU having had no room for one,
+/// stay given up when a change of the VRAM limit keeps the volume: the
+/// next timepoint is built whole, with no preview first.
+#[test]
+fn previews_given_up_stay_given_up_when_the_vram_limit_keeps_the_volume() {
+    let mut viewer = opened_as(SampleType::U16, 1, 16, 4);
+    viewer.view_mode = ViewMode::Volume;
+    let mut r = Recorder::default();
+    r.upload_results.push_back(Err(no_room()));
+    let mut inputs = FrameInputs::default();
+    inputs.volume.preview_from = 0;
+    let calls = sync_until(&mut viewer, &mut r, &inputs, |v, _| {
+        v.volume_built() && !v.volume_building()
+    });
+    let preview = ((W, H, 2), unorm(3));
+    assert_eq!(volumes(&calls), [preview, ((W, H, 16), unorm(0))]);
+    assert_eq!(viewer.residency.volume.planned.unwrap().preview, None);
+    let generation = viewer.residency.volume.generation;
+
+    viewer.vram_share = VramShare::Percent50;
+    viewer.sync(&mut r, &inputs);
+    let volume = &viewer.residency.volume;
+    assert_eq!(volume.generation, generation, "the volume kept");
+    assert_eq!(
+        volume.planned.unwrap().preview,
+        None,
+        "previews still given up"
+    );
+    viewer.document_mut().unwrap().set_frame(1);
+    let calls = sync_until(&mut viewer, &mut r, &inputs, |v, _| {
+        v.residency.volume.built_frame == Some(1) && !v.volume_building()
+    });
+    assert_eq!(volumes(&calls), [((W, H, 16), unorm(16))], "whole at once");
+}
+
+/// The GPU out of memory for a volume handed over beside the one drawn
+/// meanwhile, which goes with it: the volume is handed over again, alone,
+/// the same size, rather than rebuilt at half as a volume alone that did
+/// not fit is.
+#[test]
+fn a_volume_with_no_room_beside_the_one_drawn_is_handed_over_again_alone() {
+    let preview = Arc::new(zeroed((64, 64, 8)));
+    let full = Arc::new(zeroed((64, 64, 64)));
+    let mut r = Recorder::default();
+    let mut res = VolumeResidency::default();
+    // Room for both, as the budget says: the GPU says otherwise.
+    res.planned = Some(planned_at(1 << 30));
+    let mut notices = Notices::default();
+    let key = (res.generation, 0, Level::Preview);
+    upload_volume(&mut r, preview, key, &mut res, &mut notices, u64::MAX);
+    let generation = res.generation;
+    r.take();
+
+    r.upload_results.push_back(Err(no_room()));
+    let key = (res.generation, 0, Level::Full);
+    let more = upload_volume(&mut r, full, key, &mut res, &mut notices, 4 << 10);
+    assert!(more, "to be handed over again");
+    assert_eq!(res.built_frame, None, "nothing up");
+    assert!(!res.uploading.as_ref().expect("kept").held);
+    while continue_upload(&mut r, &mut res, &mut notices, 4 << 10) {}
+    let calls = r.take();
+    assert_eq!(volumes(&calls).len(), 2, "refused, then again");
+    assert!(held(&calls).iter().all(|&h| !h), "alone");
+    assert_eq!(res.generation, generation, "not rebuilt");
+    assert_eq!(res.budget_cap, None);
+    assert_eq!((res.built_frame, res.preview_up), (Some(0), false));
+}
+
+/// The same for a refusal that comes late, as WebGPU's does: the full
+/// volume, refused beside the preview, is handed over again, alone, from
+/// its first share, and is up as the full volume, not rebuilt smaller.
+#[test]
+fn a_late_refusal_beside_the_volume_drawn_hands_it_over_again_alone() {
+    let mut viewer = opened_as(SampleType::U16, 1, 1, 112);
+    viewer.view_mode = ViewMode::Volume;
+    let mut r = Recorder::default();
+    let mut inputs = FrameInputs::default();
+    inputs.volume.preview_from = 0;
+    inputs.volume.upload_bytes = 32 << 10;
+    sync_until(&mut viewer, &mut r, &inputs, |_, calls| {
+        held(calls).contains(&true)
+    });
+    let generation = viewer.residency.volume.generation;
+    r.late = Some((no_room(), 1 << 20));
+    let calls = sync_until(&mut viewer, &mut r, &inputs, |v, _| {
+        v.volume_built() && !v.volume_building()
+    });
+    assert_eq!(volumes(&calls), [((W, H, 112), unorm(0))], "again, alone");
+    assert!(held(&calls).iter().all(|&h| !h));
+    let volume = &viewer.residency.volume;
+    assert_eq!(volume.generation, generation, "not rebuilt");
+    assert_eq!(volume.budget_cap, None);
+    assert!(!viewer.volume_preview());
+}
+
+/// A refusal for want of memory.
+fn no_room() -> VolumeUploadError {
+    VolumeUploadError::OutOfMemory("no room".into())
+}
+
+/// Without threads, a movie of a stack slow to read moves through time a
+/// preview at a time while full volumes cannot keep up: a full build the
+/// clock has moved on from gives way to the preview of the timepoint on
+/// show, and once the movie stops the timepoint it rests on is built whole.
+#[cfg(not(feature = "threads"))]
+#[test]
+fn without_threads_playback_shows_previews_while_full_volumes_lag() {
+    // One channel, sixteen slices, four timepoints. At a unit a sync a
+    // preview is three syncs or so, a full volume twenty, and the clock
+    // moves on every sixth.
+    let mut viewer = opened_as(SampleType::U16, 1, 16, 4);
+    viewer.view_mode = ViewMode::Volume;
+    viewer.playback.play();
+    let mut r = Recorder::default();
+    let mut inputs = FrameInputs::default();
+    inputs.volume.build_units = 1;
+    inputs.volume.preview_from = 0;
+    let mut previews = Vec::new();
+    for sync in 1..=120 {
+        if sync % 6 == 0 {
+            let mut doc = viewer.document_mut().unwrap();
+            let next = (doc.frame() + 1) % 4;
+            doc.set_frame(next);
+        }
+        viewer.sync(&mut r, &inputs);
+        for (dims, _) in volumes(&r.take()) {
+            assert_eq!(dims, (W, H, 2), "sync {sync}: only previews while playing");
+            previews.push(viewer.residency.volume.built_frame.expect("up"));
+        }
+    }
+    assert!(previews.len() >= 12, "{previews:?}");
+    assert!((0..4).all(|t| previews.contains(&t)), "{previews:?}");
+
+    viewer.playback.playing = false;
+    let rest = viewer.document().unwrap().frame() as u32;
+    let calls = sync_until(&mut viewer, &mut r, &inputs, |v, _| !v.volume_building());
+    let full = volumes(&calls);
+    assert_eq!(full.last(), Some(&((W, H, 16), unorm(rest * 16))));
+}
+
+/// A movie of a stack slow to read whose full volumes keep up with the
+/// clock (here it moves on once the timepoint on show is up whole) shows
+/// each timepoint whole, with threads or without: over the whole volume up,
+/// the next timepoint's full volume is asked for first, and refills the
+/// textures there in one call, as a stack without previews does. A preview
+/// at each step showed the movie coarse and sharp in turn, and handed two
+/// volumes over into new textures where one refill does.
+#[test]
+fn playback_whose_full_builds_keep_up_refills_the_volume_in_place() {
+    let mut viewer = opened_as(SampleType::U16, 1, 16, 4);
+    viewer.view_mode = ViewMode::Volume;
+    let mut r = Recorder::default();
+    let mut inputs = FrameInputs::default();
+    inputs.volume.preview_from = 0;
+    sync_until(&mut viewer, &mut r, &inputs, |v, _| {
+        v.volume_built() && !v.volume_building()
+    });
+    r.take();
+    viewer.playback.play();
+    for step in 1..=4u32 {
+        let t = step % 4;
+        viewer.document_mut().unwrap().set_frame(t as usize);
+        let calls = sync_until(&mut viewer, &mut r, &inputs, |v, _| {
+            assert!(v.volume_built(), "step {step}: a volume drawn all the way");
+            assert!(!v.volume_preview(), "step {step}: no preview");
+            v.residency.volume.built_frame == Some(t as usize) && !v.volume_building()
+        });
+        assert_eq!(
+            volumes(&calls),
+            [((W, H, 16), unorm(t * 16))],
+            "step {step}"
+        );
+        let (bytes, _) = volume_uploads(&calls)[0];
+        assert_eq!(
+            shares(&calls),
+            [(bytes as u64, true)],
+            "step {step}: in place"
+        );
+    }
+}
+
+/// A movie whose full volumes cannot keep up with the clock (here it moves
+/// on whenever a full build is asked for, before that can land) moves
+/// through time a preview at a time, with threads or without. Over the
+/// whole volume up, the next timepoint's full volume is asked for first;
+/// once the clock has left it unbuilt, previews follow, each shown as the
+/// timepoint it is of, and the view is never without a volume. Once the
+/// movie stops, the timepoint it rests on is built whole.
+#[test]
+fn playback_whose_full_builds_lag_shows_previews() {
+    let mut viewer = opened_as(SampleType::U16, 1, 16, 4);
+    viewer.view_mode = ViewMode::Volume;
+    let mut r = Recorder::default();
+    let mut inputs = FrameInputs::default();
+    inputs.volume.preview_from = 0;
+    // A full volume many syncs long without threads.
+    inputs.volume.build_units = 1;
+    sync_until(&mut viewer, &mut r, &inputs, |v, _| {
+        v.volume_built() && !v.volume_building()
+    });
+    r.take();
+    let generation = viewer.residency.volume.generation;
+    viewer.playback.play();
+    viewer.document_mut().unwrap().set_frame(1);
+    viewer.sync(&mut r, &inputs);
+    assert_eq!(
+        viewer.residency.volume.requested,
+        Some((generation, 1, Level::Full)),
+        "the full volume first"
+    );
+    let mut previews = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while previews.len() < 8 {
+        let full_asked = viewer
+            .residency
+            .volume
+            .requested
+            .is_some_and(|key| key.2 == Level::Full);
+        if full_asked {
+            let mut doc = viewer.document_mut().unwrap();
+            let next = (doc.frame() + 1) % 4;
+            doc.set_frame(next);
+        }
+        viewer.sync(&mut r, &inputs);
+        assert!(viewer.volume_built(), "a volume drawn all the way");
+        for (dims, corner) in volumes(&r.take()) {
+            assert_eq!(dims, (W, H, 2), "only previews while playing");
+            let t = viewer.residency.volume.built_frame.expect("up") as u32;
+            assert_eq!(corner, unorm(t * 16 + 3), "shown as the timepoint it is of");
+            previews.push(t);
+        }
+        assert!(Instant::now() < deadline, "{previews:?}");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!((0..4).all(|t| previews.contains(&t)), "{previews:?}");
+
+    viewer.playback.playing = false;
+    let rest = viewer.document().unwrap().frame() as u32;
+    let calls = sync_until(&mut viewer, &mut r, &inputs, |v, _| !v.volume_building());
+    let full = volumes(&calls);
+    assert_eq!(full.last(), Some(&((W, H, 16), unorm(rest * 16))));
+    assert!(!viewer.volume_preview());
 }

@@ -31,7 +31,7 @@ use std::sync::Arc;
 /// Never for a tiled frame: a tile row is several consecutive table entries, so
 /// stepping would skip columns as well as rows. Tiled frames narrow by cropping,
 /// which is better anyway.
-fn step_for(frame: &FrameInfo, stride: u32) -> Option<u32> {
+pub(crate) fn step_for(frame: &FrameInfo, stride: u32) -> Option<u32> {
     if frame.is_tiled() {
         return None;
     }

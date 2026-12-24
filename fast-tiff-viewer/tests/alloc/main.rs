@@ -325,7 +325,8 @@ fn building_a_volume_of_an_uncompressed_stack_copies_no_plane() {
         half_floats: false,
     };
     let screen = fast_tiff_viewer::PhysicalPx::UNKNOWN;
-    let build = || fast_tiff_viewer::testing::build_volume(&doc, caps, usize::MAX, 0, screen);
+    let build =
+        || fast_tiff_viewer::testing::build_volume(&doc, caps, usize::MAX, 0, screen, u64::MAX);
     let built = build().expect("built").packed;
     assert_eq!(built.layout.dims, (w, h, planes as u32), "at full size");
     let layout = built.layout.clone();

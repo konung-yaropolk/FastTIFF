@@ -33,12 +33,12 @@ fn a_stack_held_in_memory_is_built_in_the_background() {
     assert!(builder.request(7, plan()));
     let mut answer = None;
     within_seconds("the builder should answer", || {
-        answer = builder.take_matching(7, 0);
+        answer = builder.take_matching((7, 0, Level::Full));
         answer.is_some()
     });
     // Another key gets nothing: the reply was taken, and it was not theirs.
-    assert!(builder.take_matching(7, 0).is_none());
-    assert!(builder.take_matching(8, 0).is_none());
+    assert!(builder.take_matching((7, 0, Level::Full)).is_none());
+    assert!(builder.take_matching((8, 0, Level::Full)).is_none());
 }
 
 // ------------------------------------------------------------- cancelling
@@ -105,12 +105,12 @@ fn the_newest_of_several_requests_is_the_one_answered() {
     }
     let mut answer = None;
     within_seconds("the newest build", || {
-        answer = builder.take_matching(3, 0);
+        answer = builder.take_matching((3, 0, Level::Full));
         answer.is_some()
     });
     assert!(matches!(answer, Some(Ok(_))), "and it built");
-    assert!(builder.take_matching(1, 0).is_none());
-    assert!(builder.take_matching(2, 0).is_none());
+    assert!(builder.take_matching((1, 0, Level::Full)).is_none());
+    assert!(builder.take_matching((2, 0, Level::Full)).is_none());
 }
 
 /// Dropping the builder — closing the file — with a build asked for lets go
@@ -145,6 +145,7 @@ fn plan() -> VolumePlan {
         time: 0,
         format: scivis_render::pack::TexelFormat::Unorm8,
         strides: (1, 1, 1),
+        level: Level::Full,
     }
 }
 
@@ -219,7 +220,13 @@ fn plan_of(
     let view = crate::VolumeSettings::default();
     let inputs = crate::VolumeInputs::default();
     let reduction = crate::sync::plan_reduction(doc, caps, budget, &view, &inputs);
-    crate::sync::plan_volume(doc, caps, time, reduction.strides)
+    crate::sync::plan_volume(
+        doc,
+        caps,
+        time,
+        reduction.strides,
+        crate::volume::Level::Full,
+    )
 }
 
 /// Step `build` with `units` until it is no longer working, finishing it
@@ -860,8 +867,9 @@ fn a_build_counts_the_ifds_it_reads_and_the_bytes_it_decodes() {
         }
         let bytes = writer.finish().unwrap().into_inner();
         let doc = Document::from_bytes(bytes, "stack.tif".into(), false).unwrap();
-        let built = crate::testing::build_volume(&doc, caps, budget, 0, PhysicalPx::UNKNOWN)
-            .expect("built");
+        let built =
+            crate::testing::build_volume(&doc, caps, budget, 0, PhysicalPx::UNKNOWN, u64::MAX)
+                .expect("built");
         let stats = built.stats;
         let counts = (stats.ifd_reads, stats.bytes_decoded, stats.bytes_borrowed);
         (stats, counts, built.packed.layout.dims)
@@ -1165,4 +1173,346 @@ fn a_build_packs_exactly_what_it_packed_voxel_by_voxel() {
             }
         }
     }
+}
+
+// ------------------------------------------------------------- previews
+
+/// The plan of the preview the view shows of `doc`'s timepoint `time`, on a
+/// device that stores `caps`, in a generation of `budget` bytes, whatever
+/// the stack's size; `None` when a preview would be no smaller.
+fn preview_of(
+    doc: &crate::Document,
+    caps: scivis_render::VolumeCaps,
+    budget: usize,
+    time: usize,
+) -> Option<VolumePlan> {
+    let view = crate::VolumeSettings::default();
+    let inputs = crate::VolumeInputs {
+        preview_from: 0,
+        ..Default::default()
+    };
+    let (_, strides) = crate::sync::plan_levels(doc, caps, budget, &view, &inputs);
+    Some(crate::sync::plan_volume(
+        doc,
+        caps,
+        time,
+        strides?,
+        Level::Preview,
+    ))
+}
+
+/// A device that stores every kind at its own width.
+const WIDE: scivis_render::VolumeCaps = scivis_render::VolumeCaps {
+    max_3d_size: 2048,
+    unorm16: true,
+    float32: true,
+    half_floats: false,
+};
+
+/// A preview reads one plane of every channel in each eight along the
+/// depth, the middle one of the eight, and nothing else: of 37 planes of
+/// two channels, ten IFDs, where the full volume reads 74. Each of its
+/// slices is the full volume's slice of that plane, to the bit, through
+/// the frame axis and through Z at a timepoint of a 4D stack, stepped or
+/// built in one go.
+#[test]
+fn a_preview_reads_one_plane_in_eight_and_is_those_planes_to_the_bit() {
+    use fast_tiff_lib::SampleType;
+    for ty in [SampleType::U8, SampleType::U16, SampleType::I16] {
+        for (shape, time) in [((2, 1, 37), 0), ((2, 37, 2), 1)] {
+            let what = format!("{ty:?} {shape:?} at {time}");
+            let doc = document_of(ty, (37, 21), shape);
+            let plan = preview_of(&doc, WIDE, usize::MAX, time).expect("a preview");
+            assert_eq!(plan.strides, (1, 1, PREVIEW_DEPTH_STEP), "{what}");
+            let preview = build_volume(&doc.tiff, &plan, &CancelToken::never())
+                .expect("not cancelled")
+                .expect("built");
+            let depth = 37u32;
+            let slices = depth.div_ceil(PREVIEW_DEPTH_STEP);
+            assert_eq!(preview.packed.layout.dims, (37, 21, slices), "{what}");
+            assert_eq!(preview.stats.ifd_reads, 2 * slices as u64, "{what}");
+            assert!(preview.stats.ifd_reads <= 2 * depth.div_ceil(8) as u64);
+            let build = VolumeBuild::new(&doc.tiff, &plan).expect("a volume");
+            let (by_steps, _, _) = stepped(&doc.tiff, build, 1, None);
+            assert_same_bits(&by_steps.packed, &preview.packed, &what);
+
+            let whole_plan = plan_of(&doc, WIDE, usize::MAX, time);
+            let whole = build_volume(&doc.tiff, &whole_plan, &CancelToken::never())
+                .expect("not cancelled")
+                .expect("built");
+            assert_eq!(whole.stats.ifd_reads, 2 * depth as u64);
+            let layout = &preview.packed.layout;
+            for oz in 0..slices {
+                let from = oz * PREVIEW_DEPTH_STEP;
+                let to = (from + PREVIEW_DEPTH_STEP).min(depth);
+                let middle = from + (to - from - 1) / 2;
+                for t in 0..layout.textures.len() {
+                    let n = layout.slice_bytes(t);
+                    let got = &preview.packed.levels[t][0][oz as usize * n..][..n];
+                    let want = &whole.packed.levels[t][0][middle as usize * n..][..n];
+                    assert!(got == want, "{what}: slice {oz} is not plane {middle}");
+                }
+            }
+        }
+    }
+}
+
+/// A preview is planned a whole multiple of eight planes deep a slice, and
+/// in x and y to fit 32 MiB, or an eighth of the budget where that is less:
+/// of a 2048 x 2048 x 256 16-bit stack, at most 32 MiB in a budget of 768,
+/// and 8 MiB in one of 64. None for a stack too shallow to give it two
+/// slices, or whose full volume is no larger than it would be.
+#[test]
+fn a_preview_is_coarse_in_depth_and_small() {
+    use scivis_render::pack::TexelFormat;
+    let format = TexelFormat::Unorm16;
+    let bytes = |dims| VolumeLayout::new(dims, 1, format).total_bytes();
+    let dims = (2048, 2048, 256);
+    for (budget, most) in [(768usize << 20, 32usize << 20), (64 << 20, 8 << 20)] {
+        let full = choose_strides(dims, 1, format, budget, [1.0; 3], 2048, 4096);
+        let (sx, sy, sz) = preview_strides(dims, 1, format, budget, [1.0; 3], (2048, 4096), &full)
+            .expect("a preview");
+        assert_eq!(sz % PREVIEW_DEPTH_STEP, 0, "{budget}");
+        let out = (
+            2048u32.div_ceil(sx),
+            2048u32.div_ceil(sy),
+            256u32.div_ceil(sz),
+        );
+        assert!(bytes(out) <= most, "{budget}: {out:?}");
+        assert!(
+            out.2 >= 2 && out.0 > 64,
+            "{budget}: {out:?} shows the stack"
+        );
+    }
+    // Planned beside its preview's room, the full volume of this stack, and
+    // of a 1024 x 1024 x 512 one, is the volume planned to the whole budget
+    // of 768 MiB: the room costs detail only where the budget is tight.
+    for dims in [(2048, 2048, 256), (1024, 1024, 512)] {
+        let budget = 768 << 20;
+        let whole = choose_strides(dims, 1, format, budget, [1.0; 3], 2048, 4096);
+        let room = budget - preview_room(budget);
+        let beside = choose_strides(dims, 1, format, room, [1.0; 3], 2048, 4096);
+        assert_eq!(beside, whole, "{dims:?}");
+    }
+    // Too shallow for two slices of eight.
+    let full = choose_strides((64, 64, 8), 1, format, 1 << 30, [1.0; 3], 2048, 4096);
+    assert_eq!(
+        preview_strides(
+            (64, 64, 8),
+            1,
+            format,
+            1 << 30,
+            [1.0; 3],
+            (2048, 4096),
+            &full
+        ),
+        None
+    );
+    // A full volume already as small as the preview would be.
+    let tiny = choose_strides((64, 64, 64), 1, format, 1 << 30, [1.0; 3], 2048, 4096);
+    let coarse = VolumeReduction {
+        dims: (64, 64, 8),
+        ..tiny
+    };
+    assert_eq!(
+        preview_strides(
+            (64, 64, 64),
+            1,
+            format,
+            1 << 30,
+            [1.0; 3],
+            (2048, 4096),
+            &coarse
+        ),
+        None
+    );
+    assert!(preview_strides(
+        (64, 64, 64),
+        1,
+        format,
+        1 << 30,
+        [1.0; 3],
+        (2048, 4096),
+        &tiny
+    )
+    .is_some());
+}
+
+/// What decides a preview is what the volume's planes take in the file:
+/// their samples where they are stored as they are, their pieces as stored
+/// where they are compressed, and of a 4D stack only the timepoint's.
+#[test]
+fn the_bytes_that_decide_a_preview_are_the_files() {
+    use fast_tiff_lib::{Compression, SampleType, StackMetaWrite, TiffWriter, WriterOptions};
+    let doc = document_of(SampleType::U16, (37, 21), (2, 1, 5));
+    let plan = plan_of(&doc, WIDE, usize::MAX, 0);
+    assert_eq!(source_bytes(&doc.tiff, &plan), 2 * 5 * 37 * 21 * 2);
+    // Four slices of three timepoints: one timepoint's planes.
+    let doc = document_of(SampleType::U16, (37, 21), (1, 4, 3));
+    let plan = plan_of(&doc, WIDE, usize::MAX, 2);
+    assert_eq!(source_bytes(&doc.tiff, &plan), 4 * 37 * 21 * 2);
+
+    // Compressed: what the pieces take, every one of them.
+    let opts = WriterOptions::new(64, 64, SampleType::U16)
+        .compression(Compression::Lzw)
+        .rows_per_strip(16)
+        .metadata(StackMetaWrite::new(1, 1));
+    let mut wr = TiffWriter::new(std::io::Cursor::new(Vec::new()), opts).expect("writer");
+    for f in 0..6u16 {
+        wr.write_frame_u16(&[f * 3 + 1; 64 * 64]).expect("frame");
+    }
+    let bytes = wr.finish().expect("finish").into_inner();
+    let doc = crate::Document::from_bytes(bytes, "lzw.tif".into(), false).expect("opens");
+    let stored: u64 = doc
+        .tiff
+        .frames
+        .iter()
+        .flat_map(|f| f.strip_byte_counts.iter().copied())
+        .sum();
+    assert_eq!(doc.tiff.frames[0].strip_byte_counts.len(), 4);
+    let plan = plan_of(&doc, WIDE, usize::MAX, 0);
+    assert_eq!(source_bytes(&doc.tiff, &plan), stored);
+    assert!(stored < 6 * 64 * 64 * 2, "a flat plane compresses");
+}
+
+/// A stack stored a row or two a strip, previewed three or more strips to
+/// an output row, decodes only the strip at the top of each row's box, and
+/// averages it: a third of each plane, or a fifth, where all of it would be
+/// read otherwise, and each output row the mean of its strip's rows of the
+/// middle plane. A plane that ends inside a box gives that box what is
+/// there of its strip.
+#[test]
+fn a_preview_of_a_stack_in_thin_strips_decodes_a_strip_of_each_box() {
+    use fast_tiff_lib::{SampleType, TiffWriter, WriterOptions};
+    let (w, h, depth) = (40u32, 62u32, 16u32);
+    // Sample (x, y) of plane f: f * 100 + y.
+    for (per, sy) in [(1u32, 3u32), (2, 6), (1, 5)] {
+        let what = format!("{per} rows a strip, {sy} to an output row");
+        let opts = WriterOptions::new(w, h, SampleType::U16).rows_per_strip(per);
+        let mut wr = TiffWriter::new(std::io::Cursor::new(Vec::new()), opts).expect("writer");
+        for f in 0..depth {
+            let plane: Vec<u16> = (0..w * h).map(|i| (f * 100 + i / w) as u16).collect();
+            wr.write_frame_u16(&plane).expect("frame");
+        }
+        let tiff = TiffStack::from_bytes(wr.finish().expect("finish").into_inner()).expect("ok");
+        let plan = VolumePlan {
+            strides: (1, sy, PREVIEW_DEPTH_STEP),
+            level: Level::Preview,
+            ..u16_plan(depth as usize)
+        };
+        let built = build_volume(&tiff, &plan, &CancelToken::never())
+            .expect("not cancelled")
+            .expect("built");
+        let oh = h.div_ceil(sy);
+        assert_eq!(built.packed.layout.dims, (w, oh, 2), "{what}");
+        // The rows of the strip at the top of each box, the last cut short
+        // where the plane ends.
+        let rows: Vec<u32> = (0..oh).map(|oy| per.min(h - oy * sy)).collect();
+        let read = built.stats.bytes_decoded + built.stats.bytes_borrowed;
+        let decoded_rows: u32 = rows.iter().sum();
+        assert_eq!(read, 2 * (decoded_rows * w * 2) as u64, "{what}");
+        assert!(decoded_rows * 2 < h, "{what}: a fraction of each plane");
+        let voxels = level0(&built.packed);
+        for oz in 0..2u32 {
+            let middle = oz * PREVIEW_DEPTH_STEP + (PREVIEW_DEPTH_STEP - 1) / 2;
+            for oy in 0..oh {
+                let top = oy * sy;
+                let n = rows[oy as usize];
+                let mean = (0..n).map(|r| (middle * 100 + top + r) as f32).sum::<f32>() / n as f32;
+                for x in [0, w - 1] {
+                    let got = voxels[((oz * oh + oy) * w + x) as usize] * 65535.0;
+                    assert!(
+                        (got - mean).abs() <= 0.51,
+                        "{what}: ({x}, {oy}, {oz}) {got} for {mean}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// A preview that decodes a strip of each box pays for the rows it decodes,
+/// not for its planes' rows: of 1024 x 512 16-bit planes stored a row a
+/// strip, previewed three rows to an output row, a plane read is one unit
+/// where all of it would be two, so a step of two units reads both of the
+/// preview's planes where whole planes would pay for one. Charged a whole
+/// plane, a browser's step of a preview read one plane however little of
+/// it was decoded.
+#[test]
+fn a_preview_that_decodes_a_strip_of_each_box_pays_for_those_rows() {
+    use fast_tiff_lib::{SampleType, TiffWriter, WriterOptions};
+    let (w, h, depth) = (1024u32, 512u32, 16u32);
+    let opts = WriterOptions::new(w, h, SampleType::U16).rows_per_strip(1);
+    let mut wr = TiffWriter::new(std::io::Cursor::new(Vec::new()), opts).expect("writer");
+    for f in 0..depth {
+        wr.write_frame_u16(&vec![f as u16; (w * h) as usize])
+            .expect("frame");
+    }
+    let tiff = TiffStack::from_bytes(wr.finish().expect("finish").into_inner()).expect("ok");
+    let plan = |level| VolumePlan {
+        strides: (1, 3, PREVIEW_DEPTH_STEP),
+        level,
+        ..u16_plan(depth as usize)
+    };
+    let full = VolumeBuild::new(&tiff, &plan(Level::Full)).expect("a volume");
+    assert_eq!(full.shape.read_cost, 2, "a whole plane");
+    let preview = VolumeBuild::new(&tiff, &plan(Level::Preview)).expect("a volume");
+    assert!(preview.shape.sampled.is_some(), "a strip of each box");
+    assert_eq!(preview.shape.read_cost, 1, "171 rows of 1024 samples");
+    let (built, _, reads) = stepped(&tiff, preview, 2, None);
+    assert_eq!(reads[0], 2, "{reads:?}");
+    assert_eq!(built.stats.ifd_reads, 2);
+}
+
+/// Cancelling works in both passes: a preview, as a full build, told to
+/// stop after its first plane reads none of the others.
+#[test]
+fn a_cancelled_build_of_either_pass_stops_at_the_next_plane() {
+    const DEPTH: u32 = 64;
+    let tiff = u16_stack(8, 8, DEPTH, |f, i| (f * 64 + i) as u16);
+    for (level, strides) in [
+        (Level::Preview, (1, 1, PREVIEW_DEPTH_STEP)),
+        (Level::Full, (1, 1, 1)),
+    ] {
+        let plan = VolumePlan {
+            strides,
+            level,
+            ..u16_plan(DEPTH as usize)
+        };
+        let (token, asked) = crate::worker::CancelToken::after(1);
+        assert_eq!(
+            build_volume(&tiff, &plan, &token).map(|_| ()),
+            Err(Cancelled),
+            "{level:?}"
+        );
+        let asked = asked.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(asked >= 2, "{level:?}: asked again after its one plane");
+        #[cfg(not(feature = "threads"))]
+        assert_eq!(asked, 2, "{level:?}");
+    }
+}
+
+/// The builder answers a preview and the full volume of one timepoint under
+/// keys of their own: asked for the full volume while its preview builds,
+/// it answers the full volume, and nothing is left for the preview's key.
+#[cfg(feature = "threads")]
+#[test]
+fn the_full_volume_asked_for_after_its_preview_is_the_one_answered() {
+    let stack = Arc::new(u16_stack(64, 64, 64, |f, i| (f * 7 + i) as u16));
+    let builder = VolumeBuilder::new(stack).expect("the thread should spawn");
+    let preview = VolumePlan {
+        strides: (1, 1, PREVIEW_DEPTH_STEP),
+        level: Level::Preview,
+        ..u16_plan(64)
+    };
+    assert!(builder.request(1, preview));
+    assert!(builder.request(1, u16_plan(64)));
+    let mut answer = None;
+    within_seconds("the full volume", || {
+        answer = builder.take_matching((1, 0, Level::Full));
+        answer.is_some()
+    });
+    let built = answer.expect("answered").expect("built");
+    assert_eq!(built.packed.layout.dims, (64, 64, 64));
+    assert!(builder.take_matching((1, 0, Level::Preview)).is_none());
 }

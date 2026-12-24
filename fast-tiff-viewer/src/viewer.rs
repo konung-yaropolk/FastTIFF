@@ -704,13 +704,31 @@ impl Viewer {
 
     /// Whether a volume of the stack as it stands is on the GPU, for the 3D
     /// view to draw: of some timepoint, the previous one's while 4D playback
-    /// builds the next. False until the first build lands — a frontend shows
-    /// a loading state meanwhile — and from the moment the axes are
-    /// reassigned, which makes it another volume.
+    /// builds the next, and a coarse preview of it while the full volume
+    /// builds ([`volume_preview`](Self::volume_preview)). False until the
+    /// first build lands — a frontend shows a loading state meanwhile — and
+    /// from the moment the axes are reassigned, which makes it another
+    /// volume.
     pub fn volume_built(&self) -> bool {
         self.document
             .as_ref()
             .is_some_and(|s| self.residency.volume.built_for(s.display.revision().layout))
+    }
+
+    /// Whether the volume on the GPU is a coarse preview, drawn while the
+    /// full volume is built: a stack slow to read
+    /// ([`VolumeInputs::preview_from`](crate::VolumeInputs::preview_from))
+    /// is shown so at once, then whole. A frontend may say so over the view.
+    /// While this is true the volume is [building](Self::volume_building),
+    /// unless the full volume could not be built
+    /// ([`volume_failed`](Self::volume_failed)): the preview is then what
+    /// there is to draw, and stays, a preview still.
+    pub fn volume_preview(&self) -> bool {
+        self.document.as_ref().is_some_and(|s| {
+            self.residency
+                .volume
+                .preview_for(s.display.revision().layout)
+        })
     }
 
     /// What the 3D view shows of the stack: the volume's size, how many of
@@ -733,9 +751,15 @@ impl Viewer {
     /// [`sync`](Self::sync). Or landed, and still being handed to the GPU a
     /// share a sync, as a volume that needs new textures is (see
     /// [`VolumeInputs::upload_bytes`](crate::VolumeInputs::upload_bytes)).
+    /// Or a preview is shown, and the full volume is yet to be asked for
+    /// ([`volume_preview`](Self::volume_preview)), unless it failed to build.
     pub fn volume_building(&self) -> bool {
         let volume = &self.residency.volume;
-        volume.requested.is_some() || volume.uploading.is_some()
+        let awaits_full = self
+            .document
+            .as_ref()
+            .is_some_and(|s| volume.awaits_full_for(s.display.revision().layout));
+        volume.requested.is_some() || volume.uploading.is_some() || awaits_full
     }
 
     /// Whether the volume of the timepoint on show could not be built — a

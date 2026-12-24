@@ -140,6 +140,22 @@ impl ViewerApp {
             let painter = ui.painter().with_clip_rect(panel_rect);
             self.draw_coord_box(&painter, panel_rect);
         }
+        // A coarse preview, shown while the full volume builds, or in its
+        // place where that could not be built: said, so that its blur is
+        // not taken for the data's.
+        if self.core.volume_preview() {
+            ui.painter().with_clip_rect(panel_rect).text(
+                panel_rect.left_bottom() + egui::vec2(8.0, -8.0),
+                egui::Align2::LEFT_BOTTOM,
+                if self.core.volume_failed() {
+                    "Preview — the full volume could not be built"
+                } else {
+                    "Preview — building the full volume…"
+                },
+                egui::FontId::proportional(13.0),
+                egui::Color32::from_gray(170),
+            );
+        }
         // Keep repainting while a drag or held key keeps the camera moving.
         if animating {
             ui.ctx().request_repaint();

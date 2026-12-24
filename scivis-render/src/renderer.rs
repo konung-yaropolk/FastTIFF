@@ -168,6 +168,19 @@ pub trait VolumeRenderer: ImageRenderer {
     /// [`upload_packed_volume`](Self::upload_packed_volume) does: written a
     /// share at a time, the volume on screen would be two timepoints at once.
     ///
+    /// What is drawn meanwhile is `meanwhile`'s to say, on a volume's first
+    /// call (the calls after go on as it said): nothing, the textures there
+    /// let go of before the new ones are made, so the two volumes are never in
+    /// memory together ([`Meanwhile::Nothing`]); or the complete volume there,
+    /// until the new one takes its place ([`Meanwhile::Previous`]): with its
+    /// last share, or, where the device says late whether there was room
+    /// for it (WebGPU), at the first call after it has, `More` until then.
+    /// A volume part written, or one the device has yet to say there was
+    /// room for, is not complete: nothing is drawn meanwhile then either
+    /// way. Out of memory, the volume drawn meanwhile
+    /// goes too, as every volume does (placeholders, and no volume): a host
+    /// that hands the new one over again, alone, may find room for it.
+    ///
     /// Another volume handed over before the last one's shares are all
     /// written replaces it, from its first share. So does a call to
     /// [`upload_packed_volume`](Self::upload_packed_volume), and
@@ -182,15 +195,16 @@ pub trait VolumeRenderer: ImageRenderer {
     /// to them.
     ///
     /// The default is the whole upload in one call, for a backend that has
-    /// nothing to gain from shares.
+    /// nothing to gain from shares: there is no meanwhile.
     ///
     /// [`UploadCursor::slabs`]: crate::pack::UploadCursor::slabs
     fn upload_packed_volume_sliced(
         &mut self,
         volume: &Arc<PackedVolume>,
         max_bytes: u64,
+        meanwhile: Meanwhile,
     ) -> Result<UploadProgress, VolumeUploadError> {
-        let _ = max_bytes;
+        let _ = (max_bytes, meanwhile);
         self.upload_packed_volume(volume)
             .map(|()| UploadProgress::Done)
     }
@@ -234,8 +248,9 @@ pub trait VolumeRenderer: ImageRenderer {
     /// Whether the volume is waiting for the device to say there was room for
     /// it (WebGPU only; see [`take_late_upload_error`]), or for the rest of
     /// its shares ([`upload_packed_volume_sliced`]). It is not drawn until
-    /// then, and nothing but the host can ask for the frame that draws it:
-    /// keep frames coming while this is true.
+    /// then — the one before it may be, meanwhile — and nothing but the host
+    /// can ask for the frame that draws it: keep frames coming while this is
+    /// true.
     ///
     /// [`take_late_upload_error`]: Self::take_late_upload_error
     /// [`upload_packed_volume_sliced`]: Self::upload_packed_volume_sliced
@@ -273,10 +288,10 @@ pub trait VolumeRenderer: ImageRenderer {
     /// [`CAPTURE_TILE`](crate::CAPTURE_TILE) pixels, so that no one GPU job
     /// runs long enough for the system to reset the GPU. One at a time.
     ///
-    /// Not of a volume part written
-    /// ([`upload_packed_volume_sliced`](Self::upload_packed_volume_sliced)):
-    /// wgpu starts the capture once all of it is in, glow, which renders
-    /// here and now, refuses it.
+    /// Not while a volume is part written
+    /// ([`upload_packed_volume_sliced`](Self::upload_packed_volume_sliced)),
+    /// whatever is drawn meanwhile: wgpu starts the capture once all of it is
+    /// in, glow, which renders here and now, refuses it.
     fn capture_volume(&mut self, width: u32, height: u32) -> Result<(), String>;
 
     /// The picture [`capture_volume`](Self::capture_volume) asked for, once
@@ -284,6 +299,20 @@ pub trait VolumeRenderer: ImageRenderer {
     /// a frame or more later, glow at once), or when none was asked for. Call
     /// once a frame until it answers.
     fn take_volume_capture(&mut self) -> Option<Result<VolumeImage, String>>;
+}
+
+/// What a renderer draws while a volume that needs new textures is handed
+/// over a share at a time ([`VolumeRenderer::upload_packed_volume_sliced`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Meanwhile {
+    /// Nothing: the volume there is let go of before the new one's textures
+    /// are made, so the two are never in memory together.
+    #[default]
+    Nothing,
+    /// The complete volume there, until the new one is all written and takes
+    /// its place: both in memory meanwhile. For a host that shows a coarse
+    /// volume while the full one is on its way, and has room for both.
+    Previous,
 }
 
 /// How far [`VolumeRenderer::upload_packed_volume_sliced`] has got with a

@@ -208,3 +208,97 @@ fn volume_uniform_is_laid_out_as_the_shader_reads_it() {
         "VolParams",
     );
 }
+
+// ------------------------------------------------- a volume beside the one drawn
+
+/// The one wgpu device of this test process, made the first time it is
+/// asked for (several side by side hang on some drivers): `None` without a
+/// hardware adapter, where the tests that need one skip.
+fn device() -> Option<&'static (wgpu::Device, wgpu::Queue)> {
+    static DEVICE: std::sync::OnceLock<Option<(wgpu::Device, wgpu::Queue)>> =
+        std::sync::OnceLock::new();
+    DEVICE
+        .get_or_init(|| {
+            let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+                backends: wgpu::Backends::PRIMARY,
+                ..wgpu::InstanceDescriptor::new_without_display_handle()
+            });
+            let adapter =
+                pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                    power_preference: wgpu::PowerPreference::HighPerformance,
+                    ..Default::default()
+                }))
+                .ok()?;
+            if adapter.get_info().device_type == wgpu::DeviceType::Cpu {
+                return None;
+            }
+            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+                label: Some("scivis-render unit tests"),
+                required_features: optional_features(&adapter),
+                ..Default::default()
+            }))
+            .ok()
+        })
+        .as_ref()
+}
+
+/// A one-channel 8-bit volume of `dims`, every voxel 0, finished.
+fn zeroed(dims: (u32, u32, u32)) -> Arc<PackedVolume> {
+    let mut volume =
+        PackedVolume::new(crate::pack::VolumeLayout::new(dims, 1, TexelFormat::Unorm8));
+    volume.finish();
+    Arc::new(volume)
+}
+
+/// A volume written beside the one drawn ([`Meanwhile::Previous`]) takes
+/// its place only once the device has said there was room for its
+/// textures, which WebGPU says late: until then the one drawn stays drawn
+/// and the upload is not done, rather than leaving nothing to draw while
+/// the answer comes. Both volumes' textures are counted meanwhile. A
+/// refusal ends both, as running out of memory does. Natively the answer
+/// is in at once; here it is made to wait, as WebGPU's does.
+#[test]
+fn a_volume_written_beside_the_one_drawn_waits_for_the_devices_answer() {
+    let Some((device, queue)) = device() else {
+        return;
+    };
+    let coarse = zeroed((16, 16, 4));
+    let full = zeroed((16, 16, 32));
+    let (coarse_bytes, full_bytes) = (
+        coarse.layout.total_bytes() as u64,
+        full.layout.total_bytes() as u64,
+    );
+    for room in [true, false] {
+        let mut r = ImageRenderResources::new(
+            device.clone(),
+            queue.clone(),
+            wgpu::TextureFormat::Rgba8Unorm,
+        );
+        r.upload_packed_volume(&coarse).expect("it fits");
+        assert!(r.volume_drawable());
+        let first = r.upload_packed_volume_sliced(&full, 1, Meanwhile::Previous);
+        assert_eq!(first.expect("it fits"), UploadProgress::More);
+        assert_eq!(r.volume_texture_bytes(), coarse_bytes + full_bytes);
+        // No answer yet about the new textures, as WebGPU leaves it.
+        let answer = LateCheck::default();
+        let staged = r.upload.as_mut().and_then(|up| up.staged.as_mut());
+        staged.expect("written beside").checks[0] = Some(answer.clone());
+        let written = r.upload_packed_volume_sliced(&full, u64::MAX, Meanwhile::Previous);
+        assert_eq!(written.expect("it fits"), UploadProgress::More, "{room}");
+        assert!(r.volume_pending(), "{room}");
+        assert!(r.volume_drawable(), "{room}: the one before drawn still");
+        assert_eq!(r.volume.resident_bytes(), coarse_bytes, "{room}");
+
+        *answer.lock().unwrap() = Some((!room).then(|| "no room".to_string()));
+        let answered = r.upload_packed_volume_sliced(&full, u64::MAX, Meanwhile::Previous);
+        if room {
+            assert_eq!(answered.expect("it fits"), UploadProgress::Done);
+            assert_eq!(r.volume_texture_bytes(), full_bytes, "the new one alone");
+            assert!(r.volume_drawable() && !r.volume_pending());
+        } else {
+            assert!(matches!(answered, Err(VolumeUploadError::OutOfMemory(_))));
+            assert_eq!(r.volume_texture_bytes(), 0, "neither");
+            assert!(!r.volume_drawable() && !r.volume_pending());
+        }
+    }
+}

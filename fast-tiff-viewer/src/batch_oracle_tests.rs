@@ -257,7 +257,8 @@ fn volume_cases(doc: &Document, h: &mut Fnv) -> usize {
         for (caps, reduce) in [(full, true), (halves, false)] {
             let full =
                 crate::sync::plan_reduction(doc, caps, DEFAULT_VOLUME_BUDGET, &view, &inputs);
-            let plan = crate::sync::plan_volume(doc, caps, time, full.strides);
+            let plan =
+                crate::sync::plan_volume(doc, caps, time, full.strides, crate::volume::Level::Full);
             let built = build_volume(&doc.tiff, &plan, &CancelToken::never())
                 .expect("not cancelled")
                 .ok()
@@ -283,7 +284,13 @@ fn volume_cases(doc: &Document, h: &mut Fnv) -> usize {
                     &view,
                     &inputs,
                 );
-                let small = crate::sync::plan_volume(doc, caps, time, small.strides);
+                let small = crate::sync::plan_volume(
+                    doc,
+                    caps,
+                    time,
+                    small.strides,
+                    crate::volume::Level::Full,
+                );
                 let reduced = build_volume(&doc.tiff, &small, &CancelToken::never())
                     .expect("not cancelled")
                     .ok()

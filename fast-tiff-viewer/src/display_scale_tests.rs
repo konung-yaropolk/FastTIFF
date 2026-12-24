@@ -321,7 +321,7 @@ fn the_bands_of_a_window_are_on_one_scale() {
 
 /// The volume of `doc`, at full size, on a GPU with `caps`.
 fn volume(doc: &Document, caps: VolumeCaps) -> scivis_render::pack::PackedVolume {
-    let plan = crate::sync::plan_volume(doc, caps, 0, (1, 1, 1));
+    let plan = crate::sync::plan_volume(doc, caps, 0, (1, 1, 1), crate::volume::Level::Full);
     build_volume(&doc.tiff, &plan, &CancelToken::never())
         .expect("not cancelled")
         .expect("built")
@@ -477,7 +477,13 @@ fn sixty_four_bit_integers_stay_finite_in_a_volume() {
 fn the_volume_budget_counts_its_float_texels() {
     let doc = two_spans();
     for (float32, format) in [(true, TexelFormat::Float32), (false, TexelFormat::Float16)] {
-        let plan = crate::sync::plan_volume(&doc, caps(float32), 0, (1, 1, 1));
+        let plan = crate::sync::plan_volume(
+            &doc,
+            caps(float32),
+            0,
+            (1, 1, 1),
+            crate::volume::Level::Full,
+        );
         assert_eq!(plan.format, format);
         // Room for the volume at two bytes a voxel, with its mip chain, and
         // not at four.
@@ -1080,6 +1086,43 @@ fn the_volume_grows_a_float_track_to_its_brightest_voxel() {
             assert!(near(s.bounds.hi, top, top * 1e-6), "{what}");
         }
     }
+}
+
+/// A preview grows the track too, so that a timepoint on show as a preview,
+/// while a movie plays, can be reached from the slider then: to values the
+/// data holds, each of its voxels an average of samples. Of sixteen float
+/// planes, plane 3, the one the preview's first slice reads, holds 9000,
+/// and the others the opening plane's 0..127: the track reaches 9000 while
+/// the preview is up, before the full volume is.
+#[test]
+fn a_preview_grows_the_track_to_what_it_holds() {
+    let first: Vec<f64> = (0..N).map(|i| i as f64).collect();
+    let frames: Vec<Vec<f64>> = (0..16)
+        .map(|f| {
+            if f == 3 {
+                vec![9000.0; N]
+            } else {
+                first.clone()
+            }
+        })
+        .collect();
+    let mut viewer = viewer_of(SampleType::F32, &frames);
+    viewer.view_mode = ViewMode::Volume;
+    let mut gpu = Recorder {
+        caps: caps(true),
+        ..Recorder::default()
+    };
+    let mut inputs = FrameInputs::default();
+    inputs.volume.preview_from = 0;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !viewer.volume_preview() {
+        assert!(!viewer.volume_built(), "the preview comes first");
+        viewer.sync(&mut gpu, &inputs);
+        assert!(std::time::Instant::now() < deadline, "no preview");
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    let s = viewer.document().expect("open").display.settings()[0];
+    assert!(near(s.bounds.hi, 9000.0, 9000.0 * 1e-6), "{:?}", s.bounds);
 }
 
 /// The pinned half-float fixtures open as float channels: an `R32F` texture
