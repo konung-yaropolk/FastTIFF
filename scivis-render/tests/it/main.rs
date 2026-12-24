@@ -26,6 +26,8 @@ mod gl;
 mod glsl;
 #[cfg(feature = "backend-glow")]
 mod headless;
+#[cfg(feature = "backend-glow")]
+mod ledger;
 mod markers;
 #[cfg(all(feature = "backend-glow", feature = "backend-wgpu"))]
 mod parity;

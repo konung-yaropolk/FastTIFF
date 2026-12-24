@@ -33,6 +33,7 @@ use crate::viewer::{DecodeMode, ViewMode, Viewer, VolumeSettings};
 use crate::volume::{BuildKey, Level, ReductionCause, Step, StepBudget, VolumeBuild, VolumePlan};
 use crate::window;
 use crate::worker::{CancelToken, Cancelled};
+use scivis_render::budget::{Class, GpuLedger};
 use scivis_render::{
     ChannelKind, ChannelUniform, ImageRenderer, Meanwhile, UploadProgress, VolumeCaps,
     VolumeRenderer, MAX_CHANNELS,
@@ -140,10 +141,21 @@ impl Viewer {
             .map_or((0, 0), |f| (f.width, f.height));
         let large_mode = self.large_image_mode;
         let max_2d = renderer.max_2d_texture_size();
-        if self.view_mode == ViewMode::Volume && (pending.new_volume || residency.roi.is_some()) {
+        // Whether the 2D textures were given back in this sync.
+        let mut released = false;
+        if self.view_mode == ViewMode::Volume
+            && (pending.new_volume
+                || residency.roi.is_some()
+                || renderer.gpu_ledger().used(Class::Frame2d) > 0)
+        {
             // The volume contains every slice. Give the inactive 2D textures
-            // back before measuring headroom for the 3D build.
-            renderer.ensure_size(1, 1, &[]);
+            // back before measuring headroom for the 3D build: freed by then,
+            // so the driver counts them free, as the ledger does, and the
+            // volume is sized in their place. Any textures held at all, those
+            // nothing was shown in yet included: still waiting on WebGPU's
+            // word, or sized for a frame whose decode failed.
+            renderer.release_image();
+            released = true;
             residency.roi = None;
             residency.frame = None;
             discard_image_work(loaded, residency);
@@ -151,11 +163,15 @@ impl Viewer {
         if self.vram_share != residency.vram_share && residency.volume.planned.is_some() {
             let volume = &mut residency.volume;
             let caps = renderer.volume_caps();
+            // Of what the driver said when the generation was planned, or
+            // since: not asked again. The ledger adds what is held to it, so
+            // the volume up does not count against itself.
+            let ledger = renderer.gpu_ledger();
+            set_gpu_total(ledger, self.vram_share);
             let mut planned = plan_generation(
                 loaded,
                 caps,
-                self.vram_share,
-                volume.available_vram,
+                volume_grant(ledger),
                 volume.budget_cap,
                 &self.volume,
                 &inputs.volume,
@@ -190,13 +206,24 @@ impl Viewer {
             }
             volume.planned = Some(planned);
         }
-        if residency.image_budget.is_none() {
-            residency.image_available = renderer.image_memory_available();
-        }
         if residency.image_budget.is_none() || self.vram_share != residency.vram_share {
-            let free = residency.image_available;
+            if residency.image_budget.is_none() {
+                // Asked once a layout; a change of the limit is worked out
+                // of what the driver said last. The old layout's textures
+                // hold planes this one cannot show: given back first, so the
+                // driver counts them free, as the ledger does, and they are
+                // never on the GPU beside the ones made in their place.
+                if !released {
+                    renderer.release_image();
+                }
+                renderer
+                    .gpu_ledger()
+                    .observe_driver(renderer.gpu_headroom());
+            }
+            let ledger = renderer.gpu_ledger();
+            set_gpu_total(ledger, self.vram_share);
             let bpt = texel_bytes(kinds);
-            let bytes = self.vram_share.image_budget(free).max(bpt);
+            let bytes = image_grant(ledger, self.vram_share).max(bpt);
             if residency.image_budget.is_some_and(|old| bytes < old) {
                 // An older worker result or retained overview can bypass the
                 // new plan. Keep the current pixels if they still fit.
@@ -215,7 +242,10 @@ impl Viewer {
             }
             residency.vram_share = self.vram_share;
             residency.image_budget = Some(bytes);
-            log::debug!("2D texture ceiling {bytes} bytes, available GPU memory {free:?}");
+            log::debug!(
+                "2D texture ceiling {bytes} bytes; GPU memory {}",
+                renderer.gpu_ledger().report()
+            );
         }
         // Size only the window being shown. A finer one may still be under
         // construction. A failed allocation lowers the budget before we
@@ -1315,10 +1345,15 @@ fn sync_volume<R: VolumeRenderer>(
         let planned = match res.planned {
             Some(planned) => planned,
             None => {
-                res.available_vram = renderer.volume_memory_available();
-                let free = res.available_vram;
-                let planned =
-                    plan_generation(loaded, caps, share, free, res.budget_cap, view, inputs);
+                let ledger = renderer.gpu_ledger();
+                ledger.observe_driver(renderer.gpu_headroom());
+                set_gpu_total(ledger, share);
+                let vram = volume_grant(ledger);
+                log::debug!(
+                    "3D volume ceiling {vram} bytes; GPU memory {}",
+                    ledger.report()
+                );
+                let planned = plan_generation(loaded, caps, vram, res.budget_cap, view, inputs);
                 notices.volume_planned(planned.reduction);
                 *res.planned.insert(planned)
             }
@@ -1865,25 +1900,24 @@ fn log_build(volume: &crate::volume::BuiltVolume, (_, time, level): BuildKey) {
 }
 
 /// What a volume generation of `loaded` is built to on a renderer with
-/// `caps`: the budget under the VRAM limit `share` ([`volume_budget`]), of
-/// `free`, what the renderer reported free for it, and the reductions of
-/// its full volumes and of their previews that fit it together
-/// ([`plan_levels`]). A reduction the budget forced says which of its
-/// limits did ([`budget_cause`]).
+/// `caps`: the budget ([`volume_budget`]) of `vram`, what the GPU memory
+/// ledger grants a volume under the VRAM limit ([`volume_grant`]), and the
+/// reductions of its full volumes and of their previews that fit it
+/// together ([`plan_levels`]). A reduction the budget forced says which of
+/// its limits did ([`budget_cause`]).
 fn plan_generation(
     loaded: &Document,
     caps: VolumeCaps,
-    share: roi::VramShare,
-    free: Option<u64>,
+    vram: usize,
     cap: Option<usize>,
     view: &VolumeSettings,
     inputs: &VolumeInputs,
 ) -> Planned {
     let ram = crate::available_memory();
-    let budget = volume_budget(share, free, ram, cap);
+    let budget = volume_budget(vram, ram, cap);
     let (mut reduction, preview) = plan_levels(loaded, caps, budget, view, inputs);
     if reduction.cause == ReductionCause::Budget {
-        reduction.cause = budget_cause(share, free, ram, cap);
+        reduction.cause = budget_cause(vram, ram, cap);
     }
     Planned {
         budget,
@@ -1894,14 +1928,9 @@ fn plan_generation(
 
 /// Which of [`volume_budget`]'s limits a volume over it was reduced to fit,
 /// the tightest one: the cap left by an upload that ran out of GPU memory,
-/// the RAM the volume is built in, or the VRAM limit's share of the GPU.
-fn budget_cause(
-    share: roi::VramShare,
-    free: Option<u64>,
-    ram: Option<u64>,
-    cap: Option<usize>,
-) -> ReductionCause {
-    let vram = share.budget(free, crate::volume::DEFAULT_VOLUME_BUDGET);
+/// the RAM the volume is built in, or `vram`, what the VRAM limit leaves it
+/// of the GPU ([`volume_grant`]).
+fn budget_cause(vram: usize, ram: Option<u64>, cap: Option<usize>) -> ReductionCause {
     let ram = crate::volume::ram_limit(ram);
     match cap {
         Some(cap) if cap < vram.min(ram) => ReductionCause::OutOfMemory,
@@ -1917,18 +1946,61 @@ fn fits_a_voxel(loaded: &Document, caps: VolumeCaps, budget: usize) -> bool {
     crate::volume::fits_a_voxel(budget, channels, volume_format(loaded, caps))
 }
 
-/// The selected VRAM ceiling, limited by host staging space and any
-/// smaller retry after an allocation failure. Never round a low limit up.
-fn volume_budget(
-    share: roi::VramShare,
-    free: Option<u64>,
-    ram: Option<u64>,
-    cap: Option<usize>,
-) -> usize {
-    share
-        .budget(free, crate::volume::DEFAULT_VOLUME_BUDGET)
-        .min(crate::volume::ram_limit(ram))
+/// `vram`, what the VRAM limit leaves a volume of the GPU
+/// ([`volume_grant`]), limited by host staging space and any smaller retry
+/// after an allocation failure. Never round a low limit up.
+fn volume_budget(vram: usize, ram: Option<u64>, cap: Option<usize>) -> usize {
+    vram.min(crate::volume::ram_limit(ram))
         .min(cap.unwrap_or(usize::MAX))
+}
+
+/// Hold `ledger`, the renderer's GPU memory ledger, to the VRAM limit
+/// `share` of what the driver last said this process could have of the
+/// GPU's memory ([`GpuLedger::capacity`]): the limit is the ledger's total.
+/// Each view's textures are sized to it less what else is leased (the LUTs,
+/// a reduced render, anything else on the device), in the place of the
+/// other view's ([`image_grant`], [`volume_grant`]): so what both views
+/// share is held to it with either, but a volume kept for the way back to
+/// the 3D view and the 2D textures beside it may hold up to about twice it
+/// together. Where the driver cannot say (in a browser, on Metal, on most
+/// GL drivers), of [`DEFAULT_VOLUME_BUDGET`] at the default limit, as much
+/// less at a lower one.
+///
+/// [`DEFAULT_VOLUME_BUDGET`]: crate::volume::DEFAULT_VOLUME_BUDGET
+pub(crate) fn set_gpu_total(ledger: &GpuLedger, share: roi::VramShare) {
+    let total = share.budget(ledger.capacity(), crate::volume::DEFAULT_VOLUME_BUDGET);
+    ledger.set_total(total as u64);
+}
+
+/// What the 2D view's textures may take of `ledger` under the VRAM limit
+/// `share`, whose total it is held to ([`set_gpu_total`]): what is free, and
+/// what the 2D textures and the volume hold, which the textures made next
+/// take the place of. At a new layout the 2D textures there were given back
+/// before the driver was asked; at a change of the limit they are made
+/// again at another size. The volume is not drawn while the 2D view is; it
+/// is kept, for a way back to the 3D view, and given back with the layout it
+/// was built for. Where the driver cannot say how much memory there is, no
+/// more than [`DEFAULT_IMAGE_BUDGET`](roi::DEFAULT_IMAGE_BUDGET) at the
+/// default limit.
+fn image_grant(ledger: &GpuLedger, share: roi::VramShare) -> usize {
+    let grant = ledger.grantable_in_place_of(Class::Frame2d, Class::Volume);
+    let grant = usize::try_from(grant).unwrap_or(usize::MAX);
+    match ledger.capacity() {
+        Some(_) => grant,
+        None => grant.min(share.image_budget(None)),
+    }
+}
+
+/// What a volume may take of `ledger` under the VRAM limit whose total it is
+/// held to ([`set_gpu_total`]): what is free, and what the volume textures
+/// and the 2D textures hold, which a new volume takes the place of. The 2D
+/// textures are given back on entering the 3D view, before the driver is
+/// asked ([`ImageRenderer::release_image`]); the volume textures, those of
+/// one written beside the volume drawn included, are made again or
+/// refilled.
+fn volume_grant(ledger: &GpuLedger) -> usize {
+    let grant = ledger.grantable_in_place_of(Class::Volume, Class::Frame2d);
+    usize::try_from(grant).unwrap_or(usize::MAX)
 }
 
 /// Start uploading `volume`, the build `key` asked for, `max_bytes` of it

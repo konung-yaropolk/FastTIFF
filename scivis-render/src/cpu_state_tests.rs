@@ -68,19 +68,22 @@ fn the_textures_are_remade_only_on_a_change() {
     assert!(!a.update(8, 8, &many), "past the last slot");
 }
 
+/// What a renderer leases for a volume's textures: every level of each, the
+/// components it packs (four and one of five channels), at the format's
+/// width; nothing for a texture the volume does not use.
 #[test]
 fn volume_usage_includes_packed_components_and_all_mips() {
-    let mut v = VolumeState {
-        layout: Some(crate::pack::VolumeLayout::new(
-            (8, 8, 8),
-            5,
-            TexelFormat::Unorm16,
-        )),
-        ..VolumeState::default()
-    };
-    assert_eq!(v.resident_bytes(), (512 + 64 + 8 + 1) * (4 + 1) * 2);
-    v.forget();
-    assert_eq!(v.resident_bytes(), 0);
+    let layout = crate::pack::VolumeLayout::new((8, 8, 8), 5, TexelFormat::Unorm16);
+    let levels = 512 + 64 + 8 + 1;
+    assert_eq!(layout.texture_bytes(0), levels * 4 * 2);
+    assert_eq!(layout.texture_bytes(1), levels * 2);
+    assert_eq!(layout.texture_bytes(2), 0);
+    assert_eq!(
+        layout.texture_bytes(0) + layout.texture_bytes(1),
+        layout.total_bytes() as u64
+    );
+    let one = crate::pack::VolumeLayout::new((8, 8, 8), 1, TexelFormat::Unorm16);
+    assert_eq!(one.texture_bytes(1), 0, "a placeholder");
 }
 
 fn params(window_max: f32) -> VolumeParams {
@@ -157,7 +160,7 @@ fn the_acceleration_follows_the_volume_and_the_switches() {
     v.mip_levels = false;
     assert_eq!(v.accel(&p, 100)[1..], [0.0, crate::pack::BRICK as f32, 0.0]);
     v.forget();
-    assert_eq!((v.resident_bytes(), v.accel(&p, 100)[1]), (0, 0.0));
+    assert_eq!((v.layout.is_none(), v.accel(&p, 100)[1]), (true, 0.0));
 }
 
 /// A capture starts only with params to render, at a size the device can

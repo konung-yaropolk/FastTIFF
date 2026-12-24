@@ -527,6 +527,18 @@ impl VolumeLayout {
         self.dims.0 as usize * self.dims.1 as usize * self.texel_bytes(t)
     }
 
+    /// Every byte the GPU holds for texture `t` of this volume, every level
+    /// of it: `0` for one the volume does not use, where a placeholder
+    /// stands. What a renderer leases for it ([`crate::budget`]).
+    pub fn texture_bytes(&self, t: usize) -> u64 {
+        if t >= self.textures.len() {
+            return 0;
+        }
+        (0..self.levels)
+            .map(|l| self.level_bytes(t, l) as u64)
+            .sum()
+    }
+
     /// Every byte the GPU will hold for this volume, every level of every
     /// texture.
     pub fn total_bytes(&self) -> usize {

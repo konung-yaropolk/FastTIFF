@@ -21,6 +21,7 @@
 use fast_tiff_viewer::fast_tiff_lib::{
     Compression, MetadataFormat, SampleType, StackMetaWrite, TiffWriter, WriterOptions,
 };
+use fast_tiff_viewer::scivis_render::budget::GpuLedger;
 use fast_tiff_viewer::scivis_render::pack::PackedVolume;
 use fast_tiff_viewer::scivis_render::{
     ChannelUniform, VolumeCaps, VolumeImage, VolumeInterp, VolumeParams, VolumeUploadError,
@@ -30,7 +31,7 @@ use fast_tiff_viewer::{
 };
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 /// Counts allocations of at least [`AT_LEAST`] bytes.
 struct Counting;
@@ -80,12 +81,15 @@ const PLANE_BYTES: usize = SIDE as usize * SIDE as usize * 2;
 /// backend's queue does: an upload is a copy into it.
 struct Staging {
     planes: Vec<Vec<u8>>,
+    /// Nothing is leased from it.
+    ledger: Arc<GpuLedger>,
 }
 
 impl Staging {
     fn new() -> Self {
         Staging {
             planes: vec![vec![0; PLANE_BYTES]; CHANNELS],
+            ledger: Arc::default(),
         }
     }
 
@@ -113,6 +117,9 @@ impl ImageRenderer for Staging {
     }
     fn upload_lut(&mut self, _: usize, _: &Lut) {}
     fn set_params(&mut self, _: &[ChannelUniform], _: u32, _: [f32; 2], _: [f32; 2]) {}
+    fn gpu_ledger(&self) -> &Arc<GpuLedger> {
+        &self.ledger
+    }
 }
 
 impl VolumeRenderer for Staging {
@@ -123,9 +130,6 @@ impl VolumeRenderer for Staging {
             float32: true,
             half_floats: false,
         }
-    }
-    fn volume_memory_available(&self) -> Option<u64> {
-        None
     }
     fn upload_packed_volume(&mut self, _: &PackedVolume) -> Result<(), VolumeUploadError> {
         Ok(())

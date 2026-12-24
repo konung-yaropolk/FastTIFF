@@ -196,6 +196,7 @@ pub fn assert_no_error(gl: &glow::Context, what: &str) {
 /// The wgpu device the tests share.
 #[cfg(feature = "backend-wgpu")]
 pub struct Wgpu {
+    pub adapter: wgpu::Adapter,
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
 }
@@ -234,7 +235,11 @@ pub fn wgpu() -> Option<&'static Wgpu> {
         }))
         .ok()?;
         say(format_args!("wgpu on {} ({:?})", info.name, info.backend));
-        Some(Wgpu { device, queue })
+        Some(Wgpu {
+            adapter,
+            device,
+            queue,
+        })
     });
     if device.is_none() {
         say(format_args!("no hardware wgpu adapter; skipping"));

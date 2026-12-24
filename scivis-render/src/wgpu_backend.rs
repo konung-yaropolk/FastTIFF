@@ -29,6 +29,7 @@
 //! [`ImageRenderResources::set_volume_target`]), into a texture `paint_volume`
 //! then scales up.
 
+use crate::budget::{Class, GpuLedger, Lease, RendererClaim};
 use crate::cpu_state::{ChannelAllocation, VolumeState};
 use crate::pack::{PackedVolume, TexelFormat, UploadCursor};
 use crate::renderer::{ImageRenderer, Meanwhile, UploadProgress, VolumeCaps, VolumeRenderer};
@@ -117,8 +118,26 @@ pub struct ImageRenderResources {
     /// WebGPU resolves the allocation check asynchronously. Keep the old
     /// bind group valid until the new textures have passed the check.
     pending_image: Option<Box<(ImageTextures, LateCheck)>>,
+    /// 2D textures given back ([`ImageRenderer::release_image`]) that the
+    /// GPU may still hold, by a submission made after every one that could
+    /// have drawn them: wgpu frees them once it knows that one is done.
+    /// Textures made in their place wait for it first
+    /// ([`make_room`](Self::make_room)), which costs nothing once it is.
+    given_back: Option<wgpu::SubmissionIndex>,
     /// The device's 2D-texture limit, asked once.
     max_2d: u32,
+    /// What every texture here takes of the GPU's memory, leased beside it
+    /// (see [`crate::budget`]): by the bytes their formats pack, the 1x1
+    /// placeholders bound where nothing is left out, as are the two uniform
+    /// buffers, a few hundred bytes made once, and a capture's readback
+    /// buffer, which is the host's memory.
+    ledger: Arc<GpuLedger>,
+    _claim: RendererClaim,
+    /// The channel textures' ([`ChannelAllocation::resident_bytes`]); the
+    /// lease of textures still waiting on the device's word
+    /// ([`pending_image`](Self::pending_image)) is theirs until installed.
+    frame_lease: Lease,
+    _lut_lease: Lease,
 
     // --- 3D volume ---------------------------------------------------------
     volume_pipeline: wgpu::RenderPipeline,
@@ -131,6 +150,12 @@ pub struct ImageRenderResources {
     volume_textures: [wgpu::Texture; 2],
     /// One texel per brick of the volume: whether a ray must sample there.
     occupancy_texture: wgpu::Texture,
+    /// Each volume texture's, every level ([`VolumeLayout::texture_bytes`]),
+    /// and the occupancy texture's: none for a placeholder.
+    ///
+    /// [`VolumeLayout::texture_bytes`]: crate::pack::VolumeLayout::texture_bytes
+    volume_leases: [Lease; 2],
+    occupancy_lease: Lease,
     /// What is uploaded, the params it is drawn with, and the host's
     /// switches; its `occupancy_for` is what `occupancy_texture` holds.
     volume: VolumeState,
@@ -205,12 +230,16 @@ struct TextureSpec {
 struct Staged {
     textures: [wgpu::Texture; 2],
     checks: [Option<LateCheck>; 2],
+    /// Each texture's, as `volume_leases`: given back with them, or taking
+    /// the place of the volume's when they do.
+    leases: [Lease; 2],
 }
 
 /// The 3D view rendered at reduced size, and the bind group that reads it.
 struct LowRes {
     texture: wgpu::Texture,
     bind_group: wgpu::BindGroup,
+    _lease: Lease,
 }
 
 /// One tile's worth of render target, and the buffer it is read back through.
@@ -219,6 +248,7 @@ struct CaptureTarget {
     buffer: wgpu::Buffer,
     /// Bytes per row in `buffer`: a tile's row padded to wgpu's copy alignment.
     padded_row: u32,
+    _lease: Lease,
 }
 
 /// An off-screen capture under way, a tile at a time (see [`CAPTURE_TILE`]).
@@ -247,7 +277,29 @@ impl ImageRenderResources {
     ///
     /// Both handles are kept (cheap refcounted clones); the host does not need
     /// to hand them back on later calls.
+    ///
+    /// Its GPU memory is leased from a ledger of its own
+    /// ([`ImageRenderer::gpu_ledger`]); [`with_ledger`](Self::with_ledger)
+    /// leases from one the host made.
     pub fn new(gpu: wgpu::Device, queue: wgpu::Queue, target_format: wgpu::TextureFormat) -> Self {
+        Self::with_ledger(gpu, queue, target_format, Arc::default())
+    }
+
+    /// [`new`](Self::new), leasing what it makes from `ledger`: one made
+    /// before the renderer, for the device's other users (a registration, an
+    /// atlas) to lease from under classes of their own.
+    ///
+    /// # Panics
+    ///
+    /// When another renderer leases from `ledger`: a ledger is one
+    /// renderer's ([`GpuLedger::claim_for_renderer`]).
+    pub fn with_ledger(
+        gpu: wgpu::Device,
+        queue: wgpu::Queue,
+        target_format: wgpu::TextureFormat,
+        ledger: Arc<GpuLedger>,
+    ) -> Self {
+        let _claim = ledger.claim_for_renderer();
         let device = &gpu;
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("FastTIFFcomposite shader"),
@@ -361,6 +413,11 @@ impl ImageRenderResources {
 
         let volume = create_volume_resources(device, target_format, &lut_texture, &sampler);
         let (blit_pipeline, blit_bind_group_layout) = create_blit_pipeline(device, target_format);
+        // The channel textures and the volume's are placeholders: nothing.
+        let frame_lease = ledger.lease(Class::Frame2d, 0);
+        let _lut_lease = ledger.lease(Class::Shared, texture_bytes(&lut_texture));
+        let volume_leases = [(); 2].map(|()| ledger.lease(Class::Volume, 0));
+        let occupancy_lease = ledger.lease(Class::Volume, 0);
         let limits = device.limits();
         let caps = VolumeCaps {
             max_3d_size: limits.max_texture_dimension_3d,
@@ -391,13 +448,20 @@ impl ImageRenderResources {
             sampler,
             channels: ChannelAllocation::default(),
             pending_image: None,
+            given_back: None,
             max_2d: limits.max_texture_dimension_2d,
+            ledger,
+            _claim,
+            frame_lease,
+            _lut_lease,
             volume_pipeline: volume.pipeline,
             volume_bind_group_layout: volume.layout,
             volume_bind_group: volume.bind_group,
             volume_uniform_buffer: volume.uniform_buffer,
             volume_textures: volume.textures,
             occupancy_texture: volume.occupancy,
+            volume_leases,
+            occupancy_lease,
             volume: VolumeState::default(),
             volume_checks: [None, None],
             volume_lost: None,
@@ -415,39 +479,18 @@ impl ImageRenderResources {
         }
     }
 
-    /// Bytes charged to the 2D texture budget by the current image or crop.
-    pub fn image_texture_bytes(&self) -> u64 {
-        self.channels.resident_bytes()
-    }
-
-    /// Bytes charged to the 3D texture budget, including all mip levels: of
-    /// the volume drawn, and of one being written into textures of its own
-    /// beside it ([`Meanwhile::Previous`]), whose textures are there too.
-    pub fn volume_texture_bytes(&self) -> u64 {
-        self.volume.resident_bytes() + self.staged_bytes()
-    }
-
-    /// What the textures of a volume being written beside the one drawn
-    /// take ([`SlicedUpload::staged`]): `0` when there are none.
-    fn staged_bytes(&self) -> u64 {
-        self.upload
-            .as_ref()
-            .filter(|up| up.staged.is_some())
-            .map_or(0, |up| up.volume.layout.total_bytes() as u64)
-    }
-
     // --- 3D volume ---------------------------------------------------------
 
     /// Hand over the adapter the device came from, so the renderer can ask
     /// the driver how much GPU memory there is
-    /// ([`VolumeRenderer::volume_memory_available`]). Optional: without it
-    /// the answer is "unknown".
+    /// ([`ImageRenderer::gpu_headroom`]). Optional: without it the answer is
+    /// "unknown".
     pub fn set_adapter(&mut self, adapter: wgpu::Adapter) {
         self.adapter = Some(adapter);
     }
 
-    /// Drop the volume: placeholders in its place and nothing bound that a
-    /// failed upload left half made.
+    /// Drop the volume: placeholders in its place, the occupancy texture's
+    /// included, and nothing bound that a failed upload left half made.
     fn clear_volume(&mut self) {
         for (t, label) in ["FastTIFFvol a", "FastTIFFvol b"].into_iter().enumerate() {
             self.volume_textures[t] = create_volume_texture(
@@ -457,6 +500,7 @@ impl ImageRenderResources {
                 1,
                 label,
             );
+            self.volume_leases[t].resize(0);
             write_volume_region(
                 &self.queue,
                 &self.volume_textures[t],
@@ -468,6 +512,16 @@ impl ImageRenderResources {
                 &[0],
             );
         }
+        // Nothing reads it until the next volume's is worked out, which
+        // makes it again at that volume's brick grid.
+        self.occupancy_texture = create_volume_texture(
+            &self.device,
+            (1, 1, 1),
+            wgpu::TextureFormat::R8Unorm,
+            1,
+            "FastTIFFvol occupancy",
+        );
+        self.occupancy_lease.resize(0);
         self.volume.forget();
         self.volume_checks = [None, None];
         self.upload = None;
@@ -530,7 +584,7 @@ impl ImageRenderResources {
             let bytes = if staged {
                 staged_bytes
             } else {
-                self.volume.resident_bytes() as usize
+                self.volume_leases.iter().map(Lease::bytes).sum::<u64>() as usize
             };
             self.clear_volume();
             self.volume_lost = Some((VolumeUploadError::OutOfMemory(why), bytes));
@@ -573,6 +627,7 @@ impl ImageRenderResources {
             );
             self.rebuild_volume_bind_group();
         }
+        self.occupancy_lease.resize(occ.bytes.len() as u64);
         write_volume_level(
             &self.queue,
             &self.occupancy_texture,
@@ -654,6 +709,9 @@ impl ImageRenderResources {
         if fits {
             return;
         }
+        // The old one let go of first, so the two are never on the books
+        // together.
+        self.lowres = None;
         let texture = self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("FastTIFFvolume reduced"),
             size: wgpu::Extent3d {
@@ -684,6 +742,7 @@ impl ImageRenderResources {
             ],
         });
         self.lowres = Some(LowRes {
+            _lease: self.ledger.lease(Class::Capture, texture_bytes(&texture)),
             texture,
             bind_group,
         });
@@ -845,6 +904,9 @@ impl ImageRenderResources {
             mapped_at_creation: false,
         });
         CaptureTarget {
+            // The tile: the readback buffer is mapped for reading, the
+            // host's memory, not the GPU's.
+            _lease: self.ledger.lease(Class::Capture, texture_bytes(&texture)),
             texture,
             buffer,
             padded_row,
@@ -860,14 +922,21 @@ impl ImageRenderResources {
     }
 }
 
+/// Each channel's integer and float texture.
+type TexturePairs = ([wgpu::Texture; MAX_CHANNELS], [wgpu::Texture; MAX_CHANNELS]);
+
 struct ImageTextures {
     layout: ChannelAllocation,
     int: [wgpu::Texture; MAX_CHANNELS],
     float: [wgpu::Texture; MAX_CHANNELS],
+    /// What they take ([`ChannelAllocation::resident_bytes`]), from when
+    /// they are made: the old textures' while both are in memory, until
+    /// these are installed in their place.
+    lease: Lease,
 }
 
 impl ImageTextures {
-    fn new(device: &wgpu::Device, layout: ChannelAllocation) -> Self {
+    fn new(device: &wgpu::Device, layout: ChannelAllocation, ledger: &Arc<GpuLedger>) -> Self {
         let want = layout.textures();
         let int = std::array::from_fn(|c| {
             // R8Uint or R16Uint, both sampled through the same
@@ -884,15 +953,25 @@ impl ImageTextures {
             let (w, h) = want[c].float_size;
             create_float_texture(device, w, h, &format!("FastTIFFchannel-f {c}"))
         });
-        Self { layout, int, float }
+        let lease = ledger.lease(Class::Frame2d, layout.resident_bytes());
+        Self {
+            layout,
+            int,
+            float,
+            lease,
+        }
     }
 }
 
 impl ImageRenderResources {
-    fn install_image(&mut self, textures: ImageTextures) {
+    /// Bind `textures` in the place of the channel textures there, whose
+    /// lease goes with them; returned, integer and float, as nothing binds
+    /// them now.
+    fn install_image(&mut self, textures: ImageTextures) -> TexturePairs {
         self.channels = textures.layout;
-        self.channel_textures = textures.int;
-        self.channel_ftextures = textures.float;
+        let int = std::mem::replace(&mut self.channel_textures, textures.int);
+        let float = std::mem::replace(&mut self.channel_ftextures, textures.float);
+        self.frame_lease = textures.lease;
         self.bind_group = build_bind_group(
             &self.device,
             &self.bind_group_layout,
@@ -902,6 +981,42 @@ impl ImageRenderResources {
             &self.lut_texture,
             &self.sampler,
         );
+        (int, float)
+    }
+
+    /// Wait until the GPU has done the work submitted so far, which frees
+    /// what was destroyed or dropped meanwhile: wgpu frees a texture only
+    /// once the submissions that used it are known to be done, at a later
+    /// submit or here. Nothing in a browser, where the device is polled for
+    /// us.
+    ///
+    /// All of it: the device's other users (a registration's compute
+    /// batches, on a device shared with TurboReg or suite2p) submit to the
+    /// same queue, so the UI thread can wait here for one of their batches.
+    /// Hence only where a figure or an allocation turns on it: before the
+    /// driver is asked (FastTIFF's viewer asks once a layout and once a
+    /// volume generation) and before a volume's textures are made again. Textures made in the place of 2D
+    /// ones given back wait only for the work that could have drawn those
+    /// ([`make_room`](Self::make_room)).
+    fn wait_idle(&self) {
+        let _ = self.device.poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: None,
+        });
+    }
+
+    /// Before textures are made: wait until the GPU has freed the 2D
+    /// textures given back ([`given_back`](Self::given_back)), so the two
+    /// are never in memory together. Only for the work submitted before they
+    /// were given back, which a frame or two later is long done, so that
+    /// returning to a view costs no wait.
+    fn make_room(&mut self) {
+        if let Some(index) = self.given_back.take() {
+            let _ = self.device.poll(wgpu::PollType::Wait {
+                submission_index: Some(index),
+                timeout: None,
+            });
+        }
     }
 }
 
@@ -910,16 +1025,42 @@ impl ImageRenderer for ImageRenderResources {
         self.max_2d
     }
 
-    fn image_memory_available(&self) -> Option<u64> {
-        Some(crate::vram::wgpu_budget(self.adapter.as_ref()?)?.headroom())
-    }
-
     fn ensure_size(&mut self, width: u32, height: u32, kinds: &[ChannelKind]) {
         let mut layout = self.channels;
         if layout.update(width, height, kinds) {
             self.pending_image = None;
-            self.install_image(ImageTextures::new(&self.device, layout));
+            if layout.resident_bytes() > 0 {
+                self.make_room();
+            }
+            self.install_image(ImageTextures::new(&self.device, layout, &self.ledger));
         }
+    }
+
+    /// Placeholders bound, and the textures there and any still waiting on
+    /// the device's word destroyed. Not waited on: wgpu frees them once the
+    /// work that drew them is known to be done, at a later frame's submit,
+    /// [`gpu_headroom`](ImageRenderer::gpu_headroom), or textures made in
+    /// their place, which wait for it first. So giving them back costs no
+    /// wait where nothing follows, as on returning to the 3D view with its
+    /// volume kept.
+    fn release_image(&mut self) {
+        let pending = self.pending_image.take();
+        if self.channels == ChannelAllocation::default() && pending.is_none() {
+            return;
+        }
+        let placeholders =
+            ImageTextures::new(&self.device, ChannelAllocation::default(), &self.ledger);
+        let (int, float) = self.install_image(placeholders);
+        let pending = pending.map(|p| (p.0.int, p.0.float));
+        for (int, float) in std::iter::once((int, float)).chain(pending) {
+            for texture in int.iter().chain(&float) {
+                texture.destroy();
+            }
+        }
+        // Submitted after every submission that could have drawn them: done,
+        // they are freed. Nothing to submit, so this costs a fence signal,
+        // and frees at once what is done already.
+        self.given_back = Some(self.queue.submit([]));
     }
 
     fn try_ensure_size(
@@ -949,10 +1090,13 @@ impl ImageRenderer for ImageRenderResources {
                 }
             }
         }
+        if layout.resident_bytes() > 0 {
+            self.make_room();
+        }
         // An allocation that runs out of memory returns an invalid texture.
         // Check before creating views, binding, or writing any of the planes.
         let scope = OutOfMemoryScope::push(&self.device);
-        let textures = ImageTextures::new(&self.device, layout);
+        let textures = ImageTextures::new(&self.device, layout, &self.ledger);
         match scope.pop() {
             Ok(None) => {
                 self.install_image(textures);
@@ -1047,6 +1191,26 @@ impl ImageRenderer for ImageRenderResources {
         self.queue
             .write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&block));
     }
+
+    /// Every texture the renderer makes but the 1x1 placeholders, by the
+    /// bytes their formats pack (see `texture_bytes`), and a capture's
+    /// readback buffer.
+    fn gpu_ledger(&self) -> &Arc<GpuLedger> {
+        &self.ledger
+    }
+
+    /// Asks `VK_EXT_memory_budget` on Vulkan and DXGI on DX12 (see
+    /// [`crate::vram`]), through the adapter handed over with
+    /// [`set_adapter`](ImageRenderResources::set_adapter): `None` without
+    /// one, on Metal and in the browser, which have no way to ask, and for an
+    /// integrated GPU. Waits on the GPU first: a texture dropped or given
+    /// back ([`release_image`](ImageRenderer::release_image)) since the last
+    /// frame's submit is still the driver's to count until then.
+    fn gpu_headroom(&self) -> Option<u64> {
+        let adapter = self.adapter.as_ref()?;
+        self.wait_idle();
+        Some(crate::vram::wgpu_budget(adapter)?.headroom())
+    }
 }
 
 impl VolumeRenderer for ImageRenderResources {
@@ -1057,18 +1221,6 @@ impl VolumeRenderer for ImageRenderResources {
     /// float.
     fn volume_caps(&self) -> VolumeCaps {
         self.caps
-    }
-
-    /// Asks `VK_EXT_memory_budget` on Vulkan and DXGI on DX12 (see
-    /// [`crate::vram`]), through the adapter handed over with
-    /// [`set_adapter`](ImageRenderResources::set_adapter): `None` without
-    /// one, on Metal and in the browser, which have no way to ask, and for an
-    /// integrated GPU.
-    fn volume_memory_available(&self) -> Option<u64> {
-        Some(
-            self.image_memory_available()?
-                .saturating_add(self.volume_texture_bytes()),
-        )
     }
 
     /// Textures whose size and format are unchanged (a 4D timepoint step) are
@@ -1383,6 +1535,7 @@ impl ImageRenderResources {
     /// memory these go, and so does the volume drawn: placeholders, and no
     /// volume, as there.
     fn stage_volume(&mut self, volume: &PackedVolume) -> Result<Staged, VolumeUploadError> {
+        self.make_room();
         let layout = &volume.layout;
         let specs = self.texture_specs(layout);
         let mut textures = Vec::with_capacity(2);
@@ -1427,6 +1580,9 @@ impl ImageRenderResources {
         Ok(Staged {
             textures: [a, b],
             checks,
+            leases: std::array::from_fn(|t| {
+                self.ledger.lease(Class::Volume, layout.texture_bytes(t))
+            }),
         })
     }
 
@@ -1434,10 +1590,16 @@ impl ImageRenderResources {
     /// whose textures go, and is recorded as the volume, drawn once the
     /// device has said there was room for it (`volume_checks`).
     fn swap_in(&mut self, staged: Staged, volume: &PackedVolume) {
-        let Staged { textures, checks } = staged;
+        let Staged {
+            textures,
+            checks,
+            leases,
+        } = staged;
         for old in std::mem::replace(&mut self.volume_textures, textures) {
             old.destroy();
         }
+        // The old textures' leases go with them.
+        self.volume_leases = leases;
         self.volume_checks = checks;
         self.volume.layout = Some(volume.layout.clone());
         self.volume.bricks = Some(volume.bricks.clone());
@@ -1458,17 +1620,17 @@ impl ImageRenderResources {
             // Let go of the textures being replaced before asking for room for
             // their successors, and wait until the GPU has: the old volume and
             // the new are then never in memory together. A budget counts the
-            // old one as free (`volume_memory_available`), and holding both
+            // old one as free (`GpuLedger::grantable`), and holding both
             // would spend the margin it leaves.
             for (t, spec) in specs.iter().enumerate() {
                 if spec.stale {
                     self.volume_textures[t].destroy();
+                    self.volume_leases[t].resize(0);
                 }
             }
-            let _ = self.device.poll(wgpu::PollType::Wait {
-                submission_index: None,
-                timeout: None,
-            });
+            // Any 2D textures given back are freed with them.
+            self.wait_idle();
+            self.given_back = None;
         }
 
         let mut rebind = false;
@@ -1508,6 +1670,7 @@ impl ImageRenderResources {
                     }
                 }
                 self.volume_textures[t] = texture;
+                self.volume_leases[t].resize(layout.texture_bytes(t));
                 rebind = true;
                 if layout.textures.get(t).is_none() {
                     write_volume_region(
@@ -1524,9 +1687,9 @@ impl ImageRenderResources {
             }
         }
         // Recorded now, though nothing of it may be written yet: the
-        // textures hold its memory from here, which a budget asks of
-        // `volume_memory_available`, and what a refusal that comes late says
-        // was lost. It is not drawn until it is all written.
+        // textures hold its memory from here, as their leases say, and it is
+        // what a refusal that comes late says was lost. It is not drawn until
+        // it is all written.
         self.volume.layout = Some(layout.clone());
         self.volume.bricks = Some(volume.bricks.clone());
         self.volume.occupancy_for = None;
@@ -1705,6 +1868,19 @@ fn create_lut_texture(device: &wgpu::Device) -> wgpu::Texture {
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
     })
+}
+
+/// What `texture` takes of the GPU's memory, every level of every layer, as
+/// its format packs it: what it is leased for (see [`crate::budget`]).
+fn texture_bytes(texture: &wgpu::Texture) -> u64 {
+    let texel = u64::from(texture.format().block_copy_size(None).unwrap_or(4));
+    let texels: u64 = (0..texture.mip_level_count())
+        .map(|level| {
+            let size = texture.size().mip_level_size(level, texture.dimension());
+            u64::from(size.width) * u64::from(size.height) * u64::from(size.depth_or_array_layers)
+        })
+        .sum();
+    texels * texel
 }
 
 fn build_bind_group(

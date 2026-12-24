@@ -68,12 +68,14 @@ pub(crate) struct Residency {
     /// Whether the full frame exceeds the device's per-axis limit or the
     /// texture memory budget across all channels. Worked out on every sync.
     pub(crate) over_texture_limit: bool,
-    /// Reuse the initial estimate when changing the ceiling. A new query
-    /// would count the currently displayed image against its own budget.
-    pub(crate) image_available: Option<u64>,
+    /// The VRAM limit [`image_budget`](Self::image_budget) was worked out
+    /// under: a change of it works it out again, of what the driver said
+    /// last, which the renderer's GPU memory ledger keeps.
     pub(crate) vram_share: VramShare,
     /// Effective ceiling after any allocation failures. Zero means even
-    /// a 1x1 texture failed. None triggers a fresh query on the next sync.
+    /// a 1x1 texture failed. None asks the driver afresh on the next sync:
+    /// the ledger adds what the renderer holds to what it says is free, so
+    /// the image on show does not count against its own budget.
     pub(crate) image_budget: Option<usize>,
     /// The window of the frame the 2D textures are cut to. `None` until a
     /// frame has been uploaded under this layout.
@@ -146,7 +148,6 @@ impl Default for Residency {
             // what this device can hold.
             gpu_stride: 1,
             over_texture_limit: false,
-            image_available: None,
             vram_share: VramShare::default(),
             image_budget: None,
             roi: None,
@@ -225,7 +226,6 @@ impl Residency {
             // shape. A new document arrives the same way, its revisions never
             // having been seen.
             self.layout = Some(now.layout);
-            self.image_available = None;
             self.image_budget = None;
             self.roi = None;
             self.frame = None;
@@ -342,14 +342,16 @@ pub(crate) struct VolumeResidency {
     /// show is known before a build lands. `None` until the generation's
     /// first 3D sync. Worked out again when the VRAM limit changes.
     pub(crate) planned: Option<Planned>,
-    /// Snapshot before the first upload. Percentage changes use the same
-    /// baseline even while the current volume occupies GPU memory.
-    pub(crate) available_vram: Option<u64>,
     /// Reuse an upload when changing the ceiling leaves its resolution intact.
     pub(crate) uploaded_dims: Option<(u32, u32, u32)>,
     /// What the volume last uploaded takes on the GPU, every level of every
     /// texture: what drawing it while the next is handed over beside it
-    /// costs (see `sync::upload_volume`).
+    /// costs (see `sync::upload_volume`). A figure of the plan, not of the
+    /// GPU memory ledger's books: it is held with the next volume's layout
+    /// to [`Planned::budget`], which the plan fitted a volume and its
+    /// preview to together by their layouts' bytes. The ledger's `Volume`
+    /// class holds the occupancy textures besides, which the plan leaves
+    /// out, and while a volume is handed over its textures too.
     pub(crate) uploaded_bytes: usize,
     /// The most bytes the volume may take after an upload ran out of GPU
     /// memory: half the volume that failed, so the next one is smaller
@@ -442,7 +444,6 @@ impl Default for VolumeResidency {
             inline: None,
             failed: None,
             planned: None,
-            available_vram: None,
             uploaded_dims: None,
             uploaded_bytes: 0,
             budget_cap: None,

@@ -3,6 +3,8 @@
 
 use super::*;
 use fast_tiff_viewer::roi::VramShare;
+use fast_tiff_viewer::scivis_render::budget::Class;
+use fast_tiff_viewer::ImageRenderer as _;
 
 /// What laying the bottom bar out leaves for the rest of the frame, beside the
 /// commands its controls queued.
@@ -512,10 +514,11 @@ impl ViewerApp {
                     }
                     vram_selector(ui, &mut vram_share, view, vram_limit, || {
                         let resources = self.render.as_ref()?.lock().ok()?;
-                        Some(match view {
-                            ViewMode::Movie => resources.image_texture_bytes(),
-                            ViewMode::Volume => resources.volume_texture_bytes(),
-                        })
+                        let class = match view {
+                            ViewMode::Movie => Class::Frame2d,
+                            ViewMode::Volume => Class::Volume,
+                        };
+                        Some(resources.gpu_ledger().used(class))
                     });
 
                     // The two pop-up toggles. They flow with the rest of the

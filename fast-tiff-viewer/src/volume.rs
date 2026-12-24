@@ -89,9 +89,13 @@ use scivis_render::pack::{self, BrickMaxima, PackedVolume, TexelFormat, VolumeLa
 use scivis_render::{ChannelKind, MAX_CHANNELS};
 use std::sync::Arc;
 
-/// The GPU memory a volume may take when the frontend could not find out how
-/// much there is. Every level of every packed texture counts against it.
-pub(crate) const DEFAULT_VOLUME_BUDGET: usize = 768 << 20;
+/// The GPU memory a volume may take at the default VRAM limit when the
+/// driver cannot say how much there is: the GPU memory ledger's total then
+/// (see `sync::set_gpu_total`), of which the volume may have all but what
+/// the rest of the renderer holds. Every level of every packed texture counts
+/// against it.
+pub(crate) const DEFAULT_VOLUME_BUDGET: usize =
+    scivis_render::budget::GpuLedger::DEFAULT_TOTAL as usize;
 
 /// The least a budget is cut to by retries after the GPU ran out of memory:
 /// below this there is no volume worth showing.

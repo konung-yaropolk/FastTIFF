@@ -147,12 +147,6 @@ impl Default for VolumeState {
 }
 
 impl VolumeState {
-    /// Bytes the uploaded volume holds on the GPU, every level of every
-    /// texture: what a new volume would free, since it replaces this one.
-    pub(crate) fn resident_bytes(&self) -> u64 {
-        self.layout.as_ref().map_or(0, |l| l.total_bytes() as u64)
-    }
-
     /// Forget the volume: placeholders are bound now.
     pub(crate) fn forget(&mut self) {
         self.layout = None;

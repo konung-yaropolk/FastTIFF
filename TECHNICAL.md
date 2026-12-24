@@ -477,19 +477,35 @@ beside a file. Details are in [`oir-reader/README.md`](oir-reader/README.md).
   one byte for unsigned 8-bit data (4-bit too), two for other integers up
   to 16 bits, signed 8-bit among them, and four for a channel drawn from
   its values (floats of any depth, 32- and 64-bit integers). On the first
-  render of each file or new channel layout, it measures how much
-  dedicated GPU memory the driver reports as available. The **VRAM limit**
-  in the expanded bottom panel sets a ceiling of 95% (default), 75%, 50%,
-  or 25% of that amount. FastTIFF allocates only the textures the image
-  needs. Lower the limit if other apps or FastTIFF windows run low on
-  VRAM. Changes apply to the current image, 3D volumes and subsequent
-  files in the same window.
+  render of each file or new channel layout, it gives back the textures
+  of the one before and then asks the driver how much dedicated GPU
+  memory FastTIFF could have: what is free, plus what its own textures
+  still hold. Entering 3D asks again for each new volume, the 2D
+  textures given back first. The **VRAM limit** in the expanded bottom
+  panel sets a ceiling of 95% (default), 75%, 50%, or 25% of that
+  amount. The 2D image's textures and a 3D volume are each held to it,
+  less what both views share (the colour tables, the 3D view's reduced
+  render while it moves), which comes off both; each is sized in the
+  place of the other view's. So in 2D, the volume kept for a quick return
+  to 3D and the image's textures can together hold up to about twice the
+  limit. FastTIFF allocates only the textures the image needs. Lower the
+  limit if other apps or FastTIFF windows run low on VRAM. Changes apply
+  to the current image, 3D volumes and subsequent files in the same
+  window. A change does not ask the driver again: both views go by what
+  it said last. On Vulkan, wgpu can keep part of a large image's memory
+  for reuse after giving the image back (64 MiB of a 256 MiB one, seen on
+  a 2 GB card), and the driver counts that part as used when asked next,
+  on entering 3D or at the next file. So after a visit to 3D, moving the
+  limit and putting it back can leave the 2D ceiling lower than it was
+  (about 61 MiB at 95% there): lower, never higher.
 
   Hover over **VRAM limit** to see texture usage and the effective ceiling
   in MiB for the active view. The 2D figure counts every allocated channel
   in the current image or crop. The 3D figure includes all packed textures
-  and their mip levels. Both exclude temporary uploads, driver overhead,
-  and memory used by other views or applications.
+  and their mip levels, the small texture that marks the volume's empty
+  bricks, and, while a new volume is written beside the one shown, both.
+  Both exclude temporary uploads, driver overhead, and memory used by
+  other views or applications.
 
   Without a usable estimate, the default ceiling is 512 MiB and lower
   settings reduce it proportionally. Panning and zooming keep the budget

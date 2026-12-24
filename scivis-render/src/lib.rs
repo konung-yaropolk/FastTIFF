@@ -48,7 +48,13 @@
 //!
 //! Everything that changes what the renderer holds takes `&mut self`, the
 //! uploads included (see [`ImageRenderer`] for why).
+//!
+//! What a renderer holds on the GPU is leased from a [`budget::GpuLedger`]
+//! ([`ImageRenderer::gpu_ledger`]), which the host holds to one total, so
+//! that what is built for it — the 2D view's textures, a volume — is sized
+//! to what the rest leaves of it.
 
+pub mod budget;
 #[cfg(any(feature = "backend-wgpu", feature = "backend-glow"))]
 mod cpu_state;
 #[cfg(feature = "backend-glow")]

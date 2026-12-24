@@ -18,6 +18,7 @@
 //! bound framebuffer) for the target rect — that setup is the host's job, and
 //! this backend deliberately does not second-guess it.
 
+use crate::budget::{Class, GpuLedger, Lease, RendererClaim};
 use crate::cpu_state::{ChannelAllocation, VolumeState};
 use crate::pack::{PackedVolume, TexelFormat, UploadCursor, VolumeLayout};
 use crate::renderer::{ImageRenderer, Meanwhile, UploadProgress, VolumeCaps, VolumeRenderer};
@@ -55,6 +56,14 @@ pub struct ImageRenderResources {
     channels: ChannelAllocation,
     /// The driver's 2D-texture limit, asked once.
     max_2d: u32,
+    /// What every texture here takes of the GPU's memory, leased beside it
+    /// (see [`crate::budget`]), by the bytes their internal formats pack:
+    /// the 1x1 placeholders bound where nothing is are left out.
+    ledger: Arc<GpuLedger>,
+    _claim: RendererClaim,
+    /// The channel textures' ([`ChannelAllocation::resident_bytes`]).
+    frame_lease: Lease,
+    _lut_lease: Lease,
 
     /// The two sampler arrays, `ch_tex` and `ch_ftex`.
     u_ch_tex: Option<glow::NativeUniformLocation>,
@@ -90,6 +99,15 @@ struct VolumeGl {
     /// What each texture is allocated as: size, internal format, levels.
     tex_alloc: [((u32, u32, u32), u32, u32); 2],
     occupancy_dims: (u32, u32, u32),
+    /// Each volume texture's, every level
+    /// ([`VolumeLayout::texture_bytes`]); those of the textures a volume is
+    /// written into beside it ([`SlicedUpload::staged`]); the occupancy
+    /// texture's; and the reduced render's. None for a placeholder, or for
+    /// what is not there.
+    leases: [Lease; 2],
+    staged_leases: [Lease; 2],
+    occupancy_lease: Lease,
+    lowres_lease: Lease,
     /// What is uploaded, the params it is drawn with, and the host's
     /// switches; its `occupancy_for` is what `occupancy` holds.
     state: VolumeState,
@@ -150,7 +168,7 @@ struct SlicedUpload {
 }
 
 impl VolumeGl {
-    unsafe fn new(gl: &glow::Context) -> Self {
+    unsafe fn new(gl: &glow::Context, ledger: &Arc<GpuLedger>) -> Self {
         let program = link_program(gl, &shaders::volume_glsl());
         let blit_program = link_program(gl, &shaders::blit_glsl());
         let placeholder = || {
@@ -167,6 +185,10 @@ impl VolumeGl {
             occupancy: placeholder(),
             tex_alloc: [((1, 1, 1), glow::R8, 1); 2],
             occupancy_dims: (1, 1, 1),
+            leases: [(); 2].map(|()| ledger.lease(Class::Volume, 0)),
+            staged_leases: [(); 2].map(|()| ledger.lease(Class::Volume, 0)),
+            occupancy_lease: ledger.lease(Class::Volume, 0),
+            lowres_lease: ledger.lease(Class::Capture, 0),
             state: VolumeState::default(),
             // OpenGL 3 filters 16-bit unorm and 32-bit float textures as core,
             // so every kind keeps its own width.
@@ -207,7 +229,8 @@ impl VolumeGl {
     }
 
     /// Put 1x1x1 placeholders in place of every volume texture that is not
-    /// one already, and forget the volume, and any being written.
+    /// one already, the occupancy texture's included, and forget the volume,
+    /// and any being written.
     unsafe fn clear(&mut self, gl: &glow::Context) {
         self.drop_upload(gl);
         for t in 0..2 {
@@ -217,9 +240,27 @@ impl VolumeGl {
                 alloc_volume_dummy(gl);
                 self.tex_alloc[t] = ((1, 1, 1), glow::R8, 1);
             }
+            self.leases[t].resize(0);
         }
+        // Nothing reads it until the next volume's is worked out, which
+        // makes it again at that volume's brick grid.
+        if self.occupancy_dims != (1, 1, 1) {
+            self.occupancy = renew_texture(gl, self.occupancy);
+            set_volume_filter(gl, glow::NEAREST as i32, 1);
+            alloc_volume_dummy(gl);
+            self.occupancy_dims = (1, 1, 1);
+        }
+        self.occupancy_lease.resize(0);
         drain_errors(gl);
         self.state.forget();
+    }
+
+    /// The leases of the textures a volume is written into beside the
+    /// volume's own: of `layout`'s, or none.
+    fn lease_staged(&mut self, layout: Option<&VolumeLayout>) {
+        for (t, lease) in self.staged_leases.iter_mut().enumerate() {
+            lease.resize(layout.map_or(0, |l| l.texture_bytes(t)));
+        }
     }
 
     /// End the upload under way, if one is, its own textures deleted.
@@ -234,6 +275,7 @@ impl VolumeGl {
                 for t in tex {
                     gl.delete_texture(t);
                 }
+                self.lease_staged(None);
                 false
             }
             Some(_) => true,
@@ -306,6 +348,7 @@ impl VolumeGl {
             }
             *slot = Self::alloc_for(layout, t);
         }
+        self.lease_staged(Some(layout));
         Ok(([made[0], made[1]], alloc))
     }
 
@@ -323,7 +366,11 @@ impl VolumeGl {
             gl.delete_texture(self.tex[t]);
             gl.bind_texture(glow::TEXTURE_3D, Some(tex[t]));
             set_volume_filter(gl, gl_filter(self.state.interp), alloc[t].2);
+            // The old textures' leases go with them, and the new ones' are
+            // the volume's.
+            self.leases[t].resize(volume.layout.texture_bytes(t));
         }
+        self.lease_staged(None);
         self.tex = tex;
         self.tex_alloc = alloc;
         self.state.layout = Some(volume.layout.clone());
@@ -352,6 +399,7 @@ impl VolumeGl {
                     alloc_volume_dummy(gl);
                     self.tex_alloc[t] = ((1, 1, 1), glow::R8, 1);
                 }
+                self.leases[t].resize(0);
                 continue;
             };
             let (internal, fmt, ty) = gl_format(layout.format, tex.components);
@@ -380,11 +428,12 @@ impl VolumeGl {
                 }
             }
             self.tex_alloc[t] = want;
+            self.leases[t].resize(layout.texture_bytes(t));
             made = true;
         }
         // Recorded now, though nothing of it may be written yet: the
-        // textures hold its memory from here, which a budget asks of
-        // `volume_memory_available`. It is not drawn until it is all written.
+        // textures hold its memory from here, as their leases say. It is not
+        // drawn until it is all written.
         self.state.layout = Some(layout.clone());
         self.state.bricks = Some(volume.bricks.clone());
         self.state.occupancy_for = None;
@@ -464,7 +513,24 @@ const SLAB_BYTES: u64 = 32 << 20;
 impl ImageRenderResources {
     /// Build every program and texture on `gl`. The `Arc` is kept so later
     /// uploads don't need the context passed back in.
+    ///
+    /// Its GPU memory is leased from a ledger of its own
+    /// ([`ImageRenderer::gpu_ledger`]); [`with_ledger`](Self::with_ledger)
+    /// leases from one the host made.
     pub fn new(gl: Arc<glow::Context>) -> Self {
+        Self::with_ledger(gl, Arc::default())
+    }
+
+    /// [`new`](Self::new), leasing what it makes from `ledger`: one made
+    /// before the renderer, for the GPU's other users to lease from under
+    /// classes of their own.
+    ///
+    /// # Panics
+    ///
+    /// When another renderer leases from `ledger`: a ledger is one
+    /// renderer's ([`GpuLedger::claim_for_renderer`]).
+    pub fn with_ledger(gl: Arc<glow::Context>, ledger: Arc<GpuLedger>) -> Self {
+        let _claim = ledger.claim_for_renderer();
         let ctx = Arc::clone(&gl);
         let gl: &glow::Context = &ctx;
         unsafe {
@@ -473,6 +539,11 @@ impl ImageRenderResources {
             let channel_textures = std::array::from_fn(|_| create_int_texture(gl, 1, 1));
             let channel_ftextures = std::array::from_fn(|_| create_float_texture(gl, 1, 1));
             let lut_texture = create_lut_texture(gl);
+            // The channel textures are placeholders: nothing.
+            let frame_lease = ledger.lease(Class::Frame2d, 0);
+            let lut_bytes = LUT_WIDTH as u64 * MAX_CHANNELS as u64 * 4;
+            let _lut_lease = ledger.lease(Class::Shared, lut_bytes);
+            let volume = VolumeGl::new(gl, &ledger);
 
             let u = |name: &str| uniform(gl, program, name);
 
@@ -485,6 +556,10 @@ impl ImageRenderResources {
                 lut_texture,
                 channels: ChannelAllocation::default(),
                 max_2d: gl.get_parameter_i32(glow::MAX_TEXTURE_SIZE).max(0) as u32,
+                ledger,
+                _claim,
+                frame_lease,
+                _lut_lease,
                 u_ch_tex: u("ch_tex"),
                 u_ch_ftex: u("ch_ftex"),
                 u_lut: u("lut_tex"),
@@ -493,7 +568,7 @@ impl ImageRenderResources {
                 u_uv_offset: u("uv_offset"),
                 u_uv_scale: u("uv_scale"),
                 params: CompositeParams::default(),
-                volume: VolumeGl::new(gl),
+                volume,
                 capture: None,
             }
         }
@@ -564,25 +639,8 @@ impl ImageRenderResources {
                 );
             }
         }
+        v.occupancy_lease.resize(occ.bytes.len() as u64);
         v.state.occupancy_for = Some(occ.vis);
-    }
-
-    /// Bytes charged to the 2D texture budget by the current image or crop.
-    pub fn image_texture_bytes(&self) -> u64 {
-        self.channels.resident_bytes()
-    }
-
-    /// Bytes charged to the 3D texture budget, including all mip levels: of
-    /// the volume drawn, and of one being written into textures of its own
-    /// beside it ([`Meanwhile::Previous`]), allocated in full already.
-    pub fn volume_texture_bytes(&self) -> u64 {
-        let staged = self
-            .volume
-            .upload
-            .as_ref()
-            .filter(|up| up.staged.is_some())
-            .map_or(0, |up| up.volume.layout.total_bytes() as u64);
-        self.volume.state.resident_bytes() + staged
     }
 
     /// Draw the 3D view into the viewport the host has set (egui_glow sets it
@@ -659,6 +717,7 @@ impl ImageRenderResources {
             gl.delete_framebuffer(fb);
             gl.delete_texture(tex);
             self.volume.lowres = None;
+            self.volume.lowres_lease.resize(0);
         }
         let tex = gl.create_texture().ok()?;
         gl.bind_texture(glow::TEXTURE_2D, Some(tex));
@@ -705,6 +764,9 @@ impl ImageRenderResources {
             return None;
         }
         self.volume.lowres = Some((fb, tex, size));
+        self.volume
+            .lowres_lease
+            .resize(size.0 as u64 * size.1 as u64 * 4);
         Some((fb, tex))
     }
 
@@ -776,6 +838,11 @@ impl ImageRenderResources {
         let scissor = gl.is_enabled(glow::SCISSOR_TEST);
 
         let texture = gl.create_texture()?;
+        // Held for the call, which is the tile texture's life.
+        let _tile = self.ledger.lease(
+            Class::Capture,
+            CAPTURE_TILE as u64 * CAPTURE_TILE as u64 * 4,
+        );
         gl.bind_texture(glow::TEXTURE_2D, Some(texture));
         gl.tex_image_2d(
             glow::TEXTURE_2D,
@@ -918,10 +985,6 @@ impl ImageRenderer for ImageRenderResources {
         self.max_2d
     }
 
-    fn image_memory_available(&self) -> Option<u64> {
-        self.free_video_memory()
-    }
-
     fn try_ensure_size(
         &mut self,
         width: u32,
@@ -961,6 +1024,16 @@ impl ImageRenderer for ImageRenderResources {
                 alloc_float(gl, w, h);
             }
         }
+        // Storage replaced in place: the old is the driver's to free.
+        self.frame_lease.resize(self.channels.resident_bytes());
+    }
+
+    /// The storage replaced in place by 1x1 placeholders, which the driver
+    /// frees by the time the call returns, as far as its own figure says:
+    /// `GL_NVX_gpu_memory_info` on the P620 gave a 256 MiB frame back at
+    /// once, with or without a `glFinish`.
+    fn release_image(&mut self) {
+        self.ensure_size(1, 1, &[]);
     }
 
     fn upload_channel_u8(&mut self, channel: usize, width: u32, height: u32, samples: &[u8]) {
@@ -1045,6 +1118,17 @@ impl ImageRenderer for ImageRenderResources {
     ) {
         self.params = CompositeParams::new(channels, num_channels, uv_offset, uv_scale);
     }
+
+    /// Every texture the renderer makes but the 1x1(x1) placeholders, by the
+    /// bytes their internal formats pack; a capture's tile for the call that
+    /// renders through it.
+    fn gpu_ledger(&self) -> &Arc<GpuLedger> {
+        &self.ledger
+    }
+
+    fn gpu_headroom(&self) -> Option<u64> {
+        self.free_video_memory()
+    }
 }
 
 impl ImageRenderResources {
@@ -1093,13 +1177,6 @@ impl VolumeRenderer for ImageRenderResources {
         self.volume.caps
     }
 
-    fn volume_memory_available(&self) -> Option<u64> {
-        Some(
-            self.free_video_memory()?
-                .saturating_add(self.volume_texture_bytes()),
-        )
-    }
-
     /// When a texture's size and format are unchanged (a 4D timepoint step),
     /// its storage is refilled with `tex_sub_image_3d` instead of
     /// reallocated. Out of memory is what `glGetError` says after a level.
@@ -1121,6 +1198,7 @@ impl VolumeRenderer for ImageRenderResources {
                         alloc_volume_dummy(gl);
                         v.tex_alloc[t] = ((1, 1, 1), glow::R8, 1);
                     }
+                    v.leases[t].resize(0);
                     continue;
                 };
                 let (internal, fmt, ty) = gl_format(layout.format, tex.components);
@@ -1171,6 +1249,7 @@ impl VolumeRenderer for ImageRenderResources {
                     break;
                 }
                 v.tex_alloc[t] = want;
+                v.leases[t].resize(layout.texture_bytes(t));
             }
             if out_of_memory {
                 // Nothing half-made stays bound: placeholders, and no volume.
@@ -1244,6 +1323,7 @@ impl VolumeRenderer for ImageRenderResources {
                 for t in tex {
                     unsafe { gl.delete_texture(t) };
                 }
+                self.volume.lease_staged(None);
             }
             return Err(e);
         }

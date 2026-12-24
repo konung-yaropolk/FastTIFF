@@ -21,6 +21,7 @@ use crate::roi::{Roi, VramShare};
 use crate::units::Window;
 use crate::{FrameInputs, Viewer};
 use fast_tiff_lib::{SampleType, StackMetaWrite, TiffWriter, WriterOptions};
+use scivis_render::budget::{Class, GpuLedger};
 use scivis_render::pack::{PackedVolume, TexelFormat, VolumeLayout};
 use scivis_render::uniforms::{ChannelParams, CompositeParams};
 use scivis_render::{VolumeCaps, VolumeInterp, VolumeParams, VolumeUploadError};
@@ -130,7 +131,7 @@ fn image_budget_tracks_the_device_once_per_document() {
     let mut viewer = opened();
     viewer.vram_share = VramShare::Percent50;
     let mut r = Recorder {
-        free: Some(1024),
+        memory: Some(1024),
         ..Default::default()
     };
     let mut inputs = FrameInputs::default();
@@ -143,17 +144,20 @@ fn image_budget_tracks_the_device_once_per_document() {
     );
     assert!(viewer.over_texture_limit());
 
-    r.free = Some(4096);
+    r.memory = Some(4096);
     inputs.image.uv_scale = [0.5; 2];
     viewer.sync(&mut r, &inputs);
     assert_eq!(viewer.image_texture_budget(), Some(512));
-    assert_eq!(r.image_memory_asks.get(), 1);
+    assert_eq!(r.driver_asks.get(), 1);
 
     viewer
         .load_bytes(stack_of(SampleType::U16, 2, 1, 3), "next.tif".into())
         .unwrap();
     viewer.sync(&mut r, &inputs);
-    assert_eq!(r.image_memory_asks.get(), 2);
+    assert_eq!(r.driver_asks.get(), 2);
+    // The first file's textures given back before the driver was asked:
+    // half of all 4096 bytes.
+    assert_eq!(r.frame_at_ask.get(), Some(0));
     assert_eq!(viewer.image_texture_budget(), Some(2048));
     assert!(!viewer.over_texture_limit());
     assert_eq!(viewer.resident_window().unwrap().texture_size(), (W, H));
@@ -163,7 +167,7 @@ fn image_budget_tracks_the_device_once_per_document() {
 fn a_small_image_uses_only_its_own_pixels_at_every_vram_limit() {
     let mut viewer = opened();
     let mut r = Recorder {
-        free: Some(1 << 30),
+        memory: Some(1 << 30),
         ..Default::default()
     };
     for (i, share) in VramShare::ALL.into_iter().enumerate() {
@@ -171,7 +175,7 @@ fn a_small_image_uses_only_its_own_pixels_at_every_vram_limit() {
         viewer.sync(&mut r, &FrameInputs::default());
         assert_eq!(
             viewer.image_texture_budget(),
-            Some(share.image_budget(r.free))
+            Some(share.image_budget(r.memory))
         );
         assert_eq!(viewer.resident_window(), Some(Roi::full(W, H)));
         assert_eq!(
@@ -180,7 +184,7 @@ fn a_small_image_uses_only_its_own_pixels_at_every_vram_limit() {
         );
         assert_eq!(uploads(&r.take()).len(), if i == 0 { 2 } else { 0 });
     }
-    assert_eq!(r.image_memory_asks.get(), 1);
+    assert_eq!(r.driver_asks.get(), 1);
 }
 
 #[test]
@@ -189,7 +193,7 @@ fn changing_the_limit_replans_the_open_frame_in_both_directions() {
         let mut viewer = opened();
         viewer.large_image_mode = mode;
         let mut r = Recorder {
-            free: Some(2400),
+            memory: Some(2400),
             ..Default::default()
         };
         let inputs = FrameInputs::default();
@@ -198,8 +202,9 @@ fn changing_the_limit_replans_the_open_frame_in_both_directions() {
         assert!(!viewer.over_texture_limit());
         assert_eq!(viewer.resident_window(), Some(Roi::full(W, H)));
 
-        // The image itself now occupies most of the original headroom.
-        r.free = Some(352);
+        // Another process takes most of the GPU: a change of the limit is
+        // worked out of what the driver said when the frame was planned.
+        r.memory = Some(352);
         viewer.vram_share = VramShare::Percent25;
         viewer.sync(&mut r, &inputs);
         assert_eq!(viewer.image_texture_budget(), Some(600));
@@ -209,7 +214,7 @@ fn changing_the_limit_replans_the_open_frame_in_both_directions() {
         viewer.sync(&mut r, &inputs);
         assert_eq!(viewer.resident_window(), Some(Roi::full(W, H)));
         assert!(!viewer.over_texture_limit());
-        assert_eq!(r.image_memory_asks.get(), 1);
+        assert_eq!(r.driver_asks.get(), 1);
     }
 }
 
@@ -218,7 +223,7 @@ fn a_lower_limit_cannot_reuse_an_oversized_preloaded_overview() {
     let mut viewer = opened();
     viewer.large_image_mode = roi::LargeImageMode::Preload;
     let mut r = Recorder {
-        free: Some(1600),
+        memory: Some(1600),
         ..Default::default()
     };
     let inputs = FrameInputs::default();
@@ -249,7 +254,7 @@ fn a_refused_texture_is_replanned_before_any_upload() {
         assert!(viewer.resident_window().is_none());
         viewer.sync(&mut r, &inputs);
         assert_eq!(viewer.image_texture_budget(), Some(1024));
-        assert_eq!(r.image_memory_asks.get(), 1);
+        assert_eq!(r.driver_asks.get(), 1);
         assert_eq!(
             viewer.resident_window().unwrap().texture_size(),
             (W / 2, H / 2)
@@ -292,14 +297,14 @@ fn a_failed_zoom_replans_the_crop_and_drops_oversized_work() {
     inputs.image.uv_scale = [0.125, 0.125];
     sync_until(&mut viewer, &mut r, &inputs, |v, _| v.gpu_stride() == 1);
     assert_eq!(viewer.image_texture_budget(), Some(512));
-    assert_eq!(r.image_memory_asks.get(), 1);
+    assert_eq!(r.driver_asks.get(), 1);
 }
 
 #[test]
 fn even_the_smallest_failed_image_is_not_retried_forever() {
     let mut viewer = opened();
     let mut r = Recorder {
-        free: Some(0),
+        memory: Some(0),
         ..Default::default()
     };
     r.image_results
@@ -339,6 +344,7 @@ fn kinds(calls: &[Call]) -> Vec<&'static str> {
             Call::Lut { .. } => "lut",
             Call::Params(_) => "params",
             Call::ReleaseVolume => "release volume",
+            Call::ReleaseImage => "release image",
             Call::UploadVolume { .. } => "upload volume",
             Call::VolumeShare { .. } => "volume share",
             Call::VolumeInterp(_) => "volume interp",
@@ -505,6 +511,7 @@ fn a_first_sync_sizes_colours_and_fills_the_textures_then_sets_the_shader() {
         kinds(&calls),
         [
             "release volume",
+            "release image",
             "size",
             "lut",
             "lut",
@@ -517,7 +524,7 @@ fn a_first_sync_sizes_colours_and_fills_the_textures_then_sets_the_shader() {
         width,
         height,
         kinds: sized,
-    } = &calls[1]
+    } = &calls[2]
     else {
         unreachable!()
     };
@@ -879,7 +886,7 @@ fn the_volume_uses_the_selected_share_and_sets_the_shader_every_frame() {
         let mut viewer = opened();
         viewer.view_mode = ViewMode::Volume;
         let mut r = Recorder {
-            free,
+            memory: free,
             ..Recorder::default()
         };
         let mut inputs = FrameInputs::default();
@@ -936,7 +943,11 @@ fn the_volume_uses_the_selected_share_and_sets_the_shader_every_frame() {
             p.max_steps,
             inputs.volume.max_steps(2, VolumeInterp::Linear)
         );
-        assert_eq!(r.memory_asks.get(), 1, "the free memory, asked once");
+        assert_eq!(
+            r.driver_asks.get(),
+            2,
+            "the free memory, asked once for the 2D textures, once for the volume"
+        );
         assert_eq!(p.enabled[..2], [1.0, 1.0]);
         // The windows in the volume's units: a 16-bit channel's divided by
         // 65535, as its unorm texels are.
@@ -952,7 +963,7 @@ fn a_small_volume_stays_uploaded_at_every_ceiling() {
     let mut viewer = opened();
     viewer.view_mode = ViewMode::Volume;
     let mut r = Recorder {
-        free: Some(100_000),
+        memory: Some(100_000),
         ..Default::default()
     };
     let inputs = FrameInputs::default();
@@ -971,7 +982,11 @@ fn a_small_volume_stays_uploaded_at_every_ceiling() {
             .iter()
             .any(|c| matches!(c, Call::UploadVolume { .. } | Call::ReleaseVolume)));
     }
-    assert_eq!(r.memory_asks.get(), 1);
+    assert_eq!(
+        r.driver_asks.get(),
+        2,
+        "once for the 2D textures, once for the volume"
+    );
 }
 
 #[test]
@@ -980,7 +995,7 @@ fn live_volume_changes_replace_only_the_resolution_that_no_longer_fits() {
     viewer.view_mode = ViewMode::Volume;
     let inputs = FrameInputs::default();
     let mut r = Recorder {
-        free: Some(8_000),
+        memory: Some(8_000),
         ..Default::default()
     };
     let full = VolumeLayout::new((W, H, 3), 2, TexelFormat::Unorm16).total_bytes();
@@ -1000,10 +1015,16 @@ fn live_volume_changes_replace_only_the_resolution_that_no_longer_fits() {
         assert_eq!(bytes == full, share == VramShare::Percent95);
         assert_ne!(previous, Some(bytes));
         previous = Some(bytes);
-        // Driver pressure from our own volume must not change the baseline.
-        r.free = Some(0);
+        // What the driver says is free falls as the volume is made (the
+        // recorder's headroom is its memory less what it holds); the
+        // baseline must not, nor must another process taking the rest.
+        r.memory = Some(0);
     }
-    assert_eq!(r.memory_asks.get(), 1);
+    assert_eq!(
+        r.driver_asks.get(),
+        2,
+        "once for the 2D textures, once for the volume"
+    );
     viewer.view_mode = ViewMode::Movie;
     viewer.vram_share = VramShare::Percent25;
     viewer.sync(&mut r, &inputs);
@@ -1016,7 +1037,7 @@ fn a_volume_with_no_budget_never_uploads_over_the_limit() {
     let mut viewer = opened();
     viewer.view_mode = ViewMode::Volume;
     let mut r = Recorder {
-        free: Some(0),
+        memory: Some(0),
         ..Default::default()
     };
     for _ in 0..2 {
@@ -1065,14 +1086,14 @@ fn a_volume_refused_late_is_rebuilt_at_half_its_size() {
     let mut viewer = opened();
     viewer.view_mode = ViewMode::Volume;
     let mut r = Recorder {
-        free: Some(4 << 30),
+        memory: Some(4 << 30),
         ..Recorder::default()
     };
     let inputs = FrameInputs::default();
     sync_until(&mut viewer, &mut r, &inputs, uploaded_a_volume);
     let identity = viewer.volume_identity();
     let generation = viewer.residency.volume.generation;
-    assert!(viewer.volume_texture_budget().unwrap() <= VramShare::Percent95.image_budget(r.free));
+    assert!(viewer.volume_texture_budget().unwrap() <= VramShare::Percent95.image_budget(r.memory));
 
     r.late = Some((VolumeUploadError::OutOfMemory("no room".into()), 512 * MB));
     let outcome = viewer.sync(&mut r, &inputs);
@@ -1092,7 +1113,7 @@ fn a_volume_refused_late_is_rebuilt_at_half_its_size() {
 
     let calls = sync_until(&mut viewer, &mut r, &inputs, uploaded_a_volume);
     assert!(viewer.volume_texture_budget().unwrap() <= 256 * MB);
-    assert_eq!(r.memory_asks.get(), 2, "asked again for the rebuild, once");
+    assert_eq!(r.driver_asks.get(), 3, "asked again for the rebuild, once");
     assert_eq!(volume_uploads(&calls).len(), 1);
     assert!(viewer.volume_built());
     assert_eq!(
@@ -1393,7 +1414,7 @@ fn a_lower_limit_while_a_volume_is_handed_over_replaces_it_if_it_no_longer_fits(
     let mut viewer = opened();
     viewer.view_mode = ViewMode::Volume;
     let mut r = Recorder {
-        free: Some(10_000),
+        memory: Some(10_000),
         ..Default::default()
     };
     let mut inputs = FrameInputs::default();
@@ -1685,7 +1706,7 @@ fn a_timepoint_that_fails_leaves_the_others_and_their_note_as_they_were() {
     // 32 x 16 x 4 at 16 bits: some 4.6 KB with the mips, against the VRAM
     // limit's 95% of 4 KB.
     let mut r = Recorder {
-        free: Some(4096),
+        memory: Some(4096),
         ..Recorder::default()
     };
     let inputs = FrameInputs::default();
@@ -1927,7 +1948,7 @@ fn a_vram_limit_that_plans_the_same_volume_keeps_the_build_under_way() {
     let mut viewer = opened_as(SampleType::U16, 1, 1, 40);
     viewer.view_mode = ViewMode::Volume;
     let mut r = Recorder {
-        free: Some(100_000),
+        memory: Some(100_000),
         ..Recorder::default()
     };
     let mut inputs = FrameInputs::default();
@@ -2011,32 +2032,377 @@ fn with_no_document_nothing_is_sent() {
     assert!(!outcome.needs_repaint);
 }
 
+/// What the GPU memory ledger grants a volume under the VRAM limit `share`
+/// on a device whose driver says `free` is free, with nothing leased.
+fn vram(share: VramShare, free: Option<u64>) -> usize {
+    let ledger = GpuLedger::default();
+    ledger.observe_driver(free);
+    set_gpu_total(&ledger, share);
+    volume_grant(&ledger)
+}
+
 #[test]
 fn volume_budget_respects_the_share_host_ram_and_recovery_cap() {
     use VramShare::*;
-    assert_eq!(volume_budget(Percent95, None, None, None), 768 * MB);
+    assert_eq!(volume_budget(vram(Percent95, None), None, None), 768 * MB);
     assert_eq!(
-        volume_budget(Percent25, None, None, None),
+        volume_budget(vram(Percent25, None), None, None),
         (768u64 * MB as u64 * 25 / 95) as usize
     );
     for share in VramShare::ALL {
-        let free = Some(1000 << 20);
+        let vram = vram(share, Some(1000 << 20));
+        assert_eq!(volume_budget(vram, None, None), share as usize * 10 * MB);
+        assert_eq!(volume_budget(vram, Some(400 << 20), None), 200 * MB);
         assert_eq!(
-            volume_budget(share, free, None, None),
-            share as usize * 10 * MB
-        );
-        assert_eq!(volume_budget(share, free, Some(400 << 20), None), 200 * MB);
-        assert_eq!(
-            volume_budget(share, free, Some(400 << 20), Some(100 * MB)),
+            volume_budget(vram, Some(400 << 20), Some(100 * MB)),
             100 * MB
         );
-        assert_eq!(volume_budget(share, Some(0), None, None), 0);
-        assert_eq!(volume_budget(share, free, Some(0), None), 0);
+        assert_eq!(volume_budget(self::vram(share, Some(0)), None, None), 0);
+        assert_eq!(volume_budget(vram, Some(0), None), 0);
     }
     #[cfg(target_pointer_width = "64")]
     assert_eq!(
-        volume_budget(Percent75, Some(16 << 30), Some(32 << 30), None),
+        volume_budget(vram(Percent75, Some(16 << 30)), Some(32 << 30), None),
         12 << 30
+    );
+}
+
+/// The ledger's budgets against the VRAM limit's figures before it kept the
+/// books, `share` of what the driver said: the 2D view's, of the headroom
+/// asked once a layout, with what the process held counted as used; a
+/// volume's, of that headroom with the volume there added back, as a new
+/// one takes its place. Equal where those are what is held: nothing, for
+/// the 2D view, whose textures the sync gives back before it asks (see
+/// `a_new_layout_gives_the_old_textures_back_before_the_driver_is_asked`);
+/// nothing or a volume, for a volume, which the 3D view sizes in the 2D
+/// textures' place once it has given them back. Each view's fallback where
+/// the driver cannot say. What else is held (the LUTs, a reduced render,
+/// another user of the device) is a change: it comes off both views'
+/// budgets at all of its size, where it came off the old figures at the
+/// limit's share of it, as part of what the driver said was used, and where
+/// the driver cannot say it used to cost nothing.
+#[test]
+fn the_ledgers_budgets_against_the_vram_limits_figures() {
+    use crate::volume::DEFAULT_VOLUME_BUDGET;
+    let heads: &[Option<u64>] = &[None, Some(0), Some(1000 << 20), Some(3 << 30), Some(12_345)];
+    for share in VramShare::ALL {
+        for &head in heads {
+            for volume in [0, 300 << 20, 1 << 20] {
+                let ledger = Arc::new(GpuLedger::new(0));
+                let _volume = ledger.lease(Class::Volume, volume);
+                ledger.observe_driver(head);
+                set_gpu_total(&ledger, share);
+                let what = format!("{share:?}, {head:?} free, a {volume}-byte volume held");
+                assert_eq!(
+                    volume_grant(&ledger),
+                    share.budget(head.map(|h| h + volume), DEFAULT_VOLUME_BUDGET),
+                    "the volume's, {what}"
+                );
+                if volume == 0 {
+                    assert_eq!(
+                        image_grant(&ledger, share),
+                        share.image_budget(head),
+                        "the 2D view's, {what}"
+                    );
+                }
+
+                // The LUTs and a reduced render, which the driver counted
+                // as used when it was asked.
+                let other = (6 << 10) + (3 << 20);
+                let _other = ledger.lease(Class::Capture, other);
+                ledger.observe_driver(head);
+                set_gpu_total(&ledger, share);
+                let other = other as usize;
+                // Where the driver said, it costs all of itself, not the
+                // limit's share of it: more by the rest of it, give or take
+                // a byte of rounding, or all that was left.
+                let more = other - other * share as usize / 100;
+                let changed = |new: usize, old: usize, what: &str| {
+                    assert!(new <= old, "{what}: {old} -> {new}");
+                    if new > 0 {
+                        assert!(
+                            (more - 1..=more).contains(&(old - new)),
+                            "{what}: {old} -> {new}"
+                        );
+                    } else {
+                        assert!(old <= more, "{what}: {old} -> {new}");
+                    }
+                };
+                let what = format!("{what}, and {other} besides");
+                let volume_was = share.budget(head.map(|h| h + volume), DEFAULT_VOLUME_BUDGET);
+                match head {
+                    // All of it, where it cost nothing.
+                    None => assert_eq!(
+                        volume_grant(&ledger),
+                        volume_was - other,
+                        "the volume's, {what}"
+                    ),
+                    Some(_) => changed(volume_grant(&ledger), volume_was, &what),
+                }
+                if volume == 0 {
+                    let image_was = share.image_budget(head);
+                    match head {
+                        // Only past what the fallback total leaves beside
+                        // the 2D view's own fallback, which is lower.
+                        None => assert_eq!(
+                            image_grant(&ledger, share),
+                            image_was.min(volume_was - other),
+                            "the 2D view's, {what}"
+                        ),
+                        Some(_) => changed(image_grant(&ledger, share), image_was, &what),
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Where the driver cannot say how much memory there is, a volume's budget
+/// is the VRAM limit's share of 768 MiB less what else the ledger holds: a
+/// registration's 512 MiB batch on the same device leaves it 256 MiB, where
+/// it was 768 MiB whatever else was resident before one ledger kept the
+/// books. Given back, the next plan has it all again.
+#[test]
+fn without_the_drivers_word_what_else_is_leased_shrinks_the_volume() {
+    let ram = crate::volume::ram_limit(crate::available_memory());
+    let mut viewer = opened();
+    viewer.view_mode = ViewMode::Volume;
+    let mut r = Recorder::default();
+    assert_eq!(r.memory, None);
+    let batch = r.ledger.lease(Class::Compute, 512 << 20);
+    let inputs = FrameInputs::default();
+    sync_until(&mut viewer, &mut r, &inputs, uploaded_a_volume);
+    assert_eq!(viewer.volume_texture_budget(), Some((256 * MB).min(ram)));
+    drop(batch);
+    viewer.vram_share = VramShare::Percent50;
+    viewer.sync(&mut r, &inputs);
+    let half = (768u64 * MB as u64 * 50 / 95) as usize;
+    assert_eq!(viewer.volume_texture_budget(), Some(half.min(ram)));
+}
+
+/// The 2D textures leased as the sync sizes them, and the volume's: what
+/// anything else on the device may have shrinks by them, and what else is
+/// leased (a registration's batch on the shared device) comes off both
+/// views' budgets the next time they are worked out, a change of the VRAM
+/// limit included. Neither view's own textures count against the other's
+/// budget: the 3D view gives back the 2D textures before it asks for a
+/// volume, and a volume kept in the 2D view goes with the layout it was
+/// built for.
+#[test]
+fn budgets_shrink_as_the_ledger_fills() {
+    const MEMORY: u64 = 1 << 20;
+    let mut viewer = opened();
+    let mut r = Recorder {
+        memory: Some(MEMORY),
+        ..Default::default()
+    };
+    let inputs = FrameInputs::default();
+    viewer.sync(&mut r, &inputs);
+    let ledger = Arc::clone(&r.ledger);
+    let total = MEMORY * 95 / 100;
+    assert_eq!(ledger.total(), total);
+    assert_eq!(viewer.image_texture_budget(), Some(total as usize));
+    let frame = ledger.used(Class::Frame2d);
+    assert_eq!(frame, W as u64 * H as u64 * 4, "two 16-bit channels");
+    assert_eq!(ledger.grantable(Class::Compute), total - frame);
+
+    // A registration on the same device takes 100 KiB of it.
+    let batch = ledger
+        .try_lease(Class::Compute, 100 << 10)
+        .expect("there is room");
+    assert_eq!(ledger.grantable(Class::Compute), total - frame);
+    viewer.vram_share = VramShare::Percent75;
+    viewer.sync(&mut r, &inputs);
+    let total = MEMORY * 75 / 100;
+    assert_eq!(ledger.total(), total);
+    assert_eq!(
+        viewer.image_texture_budget(),
+        Some((total - (100 << 10)) as usize),
+        "the 2D view's, less the batch, not less its own textures"
+    );
+
+    // The 3D view: the 2D textures given back before the driver is asked.
+    viewer.view_mode = ViewMode::Volume;
+    sync_until(&mut viewer, &mut r, &inputs, uploaded_a_volume);
+    assert_eq!(ledger.used(Class::Frame2d), 0);
+    let volume = ledger.used(Class::Volume);
+    assert!(volume > 0);
+    assert_eq!(r.driver_asks.get(), 2);
+    assert_eq!(
+        viewer.volume_texture_budget(),
+        Some((total - (100 << 10)) as usize),
+        "the volume's, less the batch"
+    );
+    // Its own textures do not count against it at another limit.
+    viewer.vram_share = VramShare::Percent50;
+    viewer.sync(&mut r, &inputs);
+    let total = MEMORY / 2;
+    assert_eq!(
+        viewer.volume_texture_budget(),
+        Some((total - (100 << 10)) as usize)
+    );
+    drop(batch);
+    assert_eq!(ledger.grantable(Class::Compute), total - volume);
+    assert_eq!(r.driver_asks.get(), 2, "a change of the limit asks nothing");
+}
+
+/// A new layout (here another file) gives the old one's 2D textures back
+/// before the driver is asked, and they are freed by then: so what it says
+/// is free counts them, the new file's budget is what it would have been
+/// had it been opened first, and its textures are never on the GPU beside
+/// the old ones. Before one ledger kept the books, the driver was asked with
+/// them still there, and the new file had the limit's share of what they
+/// left: here 95% of 952 bytes, 904, too few for its 1024-byte frame.
+#[test]
+fn a_new_layout_gives_the_old_textures_back_before_the_driver_is_asked() {
+    const MEMORY: u64 = 3000;
+    let mut viewer = opened();
+    let mut r = Recorder {
+        memory: Some(MEMORY),
+        ..Default::default()
+    };
+    let inputs = FrameInputs::default();
+    viewer.sync(&mut r, &inputs);
+    let first = r.ledger.used(Class::Frame2d);
+    assert_eq!(first, 2048);
+    let budget = VramShare::Percent95.image_budget(Some(MEMORY));
+    assert_eq!(viewer.image_texture_budget(), Some(budget));
+
+    viewer
+        .load_bytes(stack_of(SampleType::U8, 2, 1, 3), "next.tif".into())
+        .unwrap();
+    viewer.sync(&mut r, &inputs);
+    assert_eq!(r.driver_asks.get(), 2);
+    assert_eq!(r.frame_at_ask.get(), Some(0), "given back before the ask");
+    assert_eq!(viewer.image_texture_budget(), Some(budget));
+    let next = r.ledger.used(Class::Frame2d);
+    assert_eq!(next, 1024);
+    assert_eq!(viewer.resident_window(), Some(Roi::full(W, H)));
+    assert!(!viewer.over_texture_limit());
+    assert_eq!(
+        r.peak.get(),
+        first,
+        "never both on the GPU: {first} + {next}"
+    );
+    let then = VramShare::Percent95.image_budget(Some(MEMORY - first));
+    assert!(then == 904 && (then as u64) < next);
+}
+
+/// A change of the VRAM limit after a visit to the 3D view works the 2D
+/// budget out of what the driver said when the volume was planned, after
+/// the 2D textures were given back on entering 3D and freed: so it counts
+/// them free, and the limit put back where it was gives the 2D view what it
+/// had. (Had the driver been asked before wgpu freed them, it would have
+/// counted them used while the ledger did not, and the 2D view would have
+/// had 95% of 3072 bytes less its own 2048, 972, and a frame cut in two.)
+#[test]
+fn a_change_of_the_limit_after_a_visit_to_3d_keeps_the_2d_budget() {
+    const MEMORY: u64 = 3072;
+    let mut viewer = opened();
+    let mut r = Recorder {
+        memory: Some(MEMORY),
+        ..Default::default()
+    };
+    let inputs = FrameInputs::default();
+    viewer.sync(&mut r, &inputs);
+    let at_open = VramShare::Percent95.image_budget(Some(MEMORY));
+    assert_eq!(viewer.image_texture_budget(), Some(at_open));
+    assert_eq!(viewer.resident_window(), Some(Roi::full(W, H)));
+
+    viewer.view_mode = ViewMode::Volume;
+    sync_until(&mut viewer, &mut r, &inputs, uploaded_a_volume);
+    assert_eq!(r.frame_at_ask.get(), Some(0), "given back before the ask");
+    assert_eq!(r.ledger.capacity(), Some(MEMORY), "and freed");
+
+    viewer.view_mode = ViewMode::Movie;
+    viewer.sync(&mut r, &inputs);
+    for share in [VramShare::Percent75, VramShare::Percent95] {
+        viewer.vram_share = share;
+        viewer.sync(&mut r, &inputs);
+        assert_eq!(
+            viewer.image_texture_budget(),
+            Some(share.image_budget(Some(MEMORY))),
+            "{share:?}"
+        );
+        assert_eq!(viewer.resident_window(), Some(Roi::full(W, H)), "{share:?}");
+        assert!(!viewer.over_texture_limit(), "{share:?}");
+    }
+    assert_eq!(viewer.image_texture_budget(), Some(at_open));
+    assert_eq!(r.driver_asks.get(), 2);
+}
+
+/// 2D textures the device is still to say there was room for (WebGPU's, for
+/// a frame or two after they are made) are given back on entering the 3D
+/// view as textures shown in are: the volume is sized in their place, so
+/// they must not stay beside it. Nothing was shown in them, so nothing else
+/// says they are there.
+#[test]
+fn textures_still_waiting_on_the_device_are_given_back_on_entering_3d() {
+    let mut viewer = opened();
+    let mut r = Recorder {
+        memory: Some(1 << 20),
+        ..Default::default()
+    };
+    r.image_results.push_back(Poll::Pending);
+    let inputs = FrameInputs::default();
+    assert!(viewer.sync(&mut r, &inputs).needs_repaint);
+    assert!(viewer.resident_window().is_none());
+    let frame = W as u64 * H as u64 * 4;
+    assert_eq!(r.ledger.used(Class::Frame2d), frame, "held meanwhile");
+    r.take();
+
+    viewer.view_mode = ViewMode::Volume;
+    let calls = sync_until(&mut viewer, &mut r, &inputs, uploaded_a_volume);
+    assert!(
+        matches!(calls.first(), Some(Call::ReleaseImage)),
+        "{:?}",
+        kinds(&calls)
+    );
+    assert_eq!(r.frame_at_ask.get(), Some(0), "given back before the ask");
+    assert_eq!(r.ledger.used(Class::Frame2d), 0);
+    let volume = r.ledger.used(Class::Volume);
+    assert!(volume > 0);
+    assert_eq!(r.peak.get(), frame.max(volume), "never both on the GPU");
+}
+
+/// Back in the 3D view with the volume kept from the last visit, the 2D
+/// textures are given back without a wait on the GPU: nothing is asked of
+/// the driver and nothing made in their place, and a wait would hold the UI
+/// thread up for whatever else is in flight on the device, a registration's
+/// batch included. wgpu frees them at a later frame's submit.
+#[test]
+fn returning_to_3d_with_its_volume_kept_waits_on_nothing() {
+    let mut viewer = opened();
+    let mut r = Recorder {
+        memory: Some(1 << 20),
+        ..Default::default()
+    };
+    let inputs = FrameInputs::default();
+    viewer.sync(&mut r, &inputs);
+    viewer.view_mode = ViewMode::Volume;
+    sync_until(&mut viewer, &mut r, &inputs, |v, _| {
+        v.volume_built() && !v.volume_building()
+    });
+    viewer.view_mode = ViewMode::Movie;
+    viewer.sync(&mut r, &inputs);
+    assert!(r.ledger.used(Class::Frame2d) > 0, "the frame shown again");
+    r.take();
+    let (asks, waits) = (r.driver_asks.get(), r.waits.get());
+
+    viewer.view_mode = ViewMode::Volume;
+    viewer.sync(&mut r, &inputs);
+    let calls = r.take();
+    assert!(
+        matches!(calls.first(), Some(Call::ReleaseImage)),
+        "{:?}",
+        kinds(&calls)
+    );
+    assert!(volume_uploads(&calls).is_empty(), "the volume kept");
+    assert_eq!(r.ledger.used(Class::Frame2d), 0);
+    assert_eq!(
+        (r.driver_asks.get(), r.waits.get()),
+        (asks, waits),
+        "nothing asked of the driver, nor waited on"
     );
 }
 
@@ -2281,7 +2647,11 @@ fn a_scrub_through_time_keeps_the_reduction_planned_for_the_first_timepoint() {
         assert_eq!(dims, first, "timepoint {t}");
         assert_eq!(viewer.volume_reduction().map(|r| r.dims), Some(first));
     }
-    assert_eq!(r.memory_asks.get(), 1, "the free memory, asked once");
+    assert_eq!(
+        r.driver_asks.get(),
+        2,
+        "the free memory, asked once for the 2D textures, once for the volumes"
+    );
 }
 
 /// A `w` x `h` 8-bit stack of `frames` frames, open in the 3D view.
@@ -2322,7 +2692,7 @@ fn a_volume_over_budget_is_said_to_be_subsampled_before_it_lands() {
     // Two channels of 32 x 16 x 3 at 16 bits: some 7 KB with the mips,
     // against the VRAM limit's 95% of 4 KB.
     let mut r = Recorder {
-        free: Some(4096),
+        memory: Some(4096),
         ..Recorder::default()
     };
     let inputs = FrameInputs::default();
@@ -2356,7 +2726,7 @@ fn a_lower_vram_limit_is_said_to_subsample_the_volume_and_a_higher_one_not() {
     viewer.view_mode = ViewMode::Volume;
     // Some 7 KB with the mips (see above): within 95% of 8 KB, not 50%.
     let mut r = Recorder {
-        free: Some(8192),
+        memory: Some(8192),
         ..Recorder::default()
     };
     let inputs = FrameInputs::default();
@@ -2398,7 +2768,7 @@ fn a_volume_planned_again_after_running_out_of_memory_says_its_size() {
     let mut viewer = opened();
     viewer.view_mode = ViewMode::Volume;
     let mut r = Recorder {
-        free: Some(1 << 30),
+        memory: Some(1 << 30),
         ..Recorder::default()
     };
     let inputs = FrameInputs::default();
@@ -2426,10 +2796,13 @@ fn a_volume_planned_again_after_running_out_of_memory_says_its_size() {
 #[test]
 fn a_reduction_is_put_down_to_the_tightest_of_the_budgets_limits() {
     const MIB: u64 = 1 << 20;
-    let share = VramShare::Percent95;
     let free = Some(1024 * MIB);
     let cause = |ram: Option<u64>, cap: Option<u64>| {
-        budget_cause(share, free, ram, cap.map(|c| c as usize))
+        budget_cause(
+            vram(VramShare::Percent95, free),
+            ram,
+            cap.map(|c| c as usize),
+        )
     };
     use crate::ReductionCause::{Budget, HostMemory, OutOfMemory};
     assert_eq!(cause(Some(64 * 1024 * MIB), None), Budget);
@@ -2441,7 +2814,7 @@ fn a_reduction_is_put_down_to_the_tightest_of_the_budgets_limits() {
     assert_eq!(cause(None, Some(2048 * MIB)), Budget);
     // At 25% the VRAM limit is the tighter of the two again.
     assert_eq!(
-        budget_cause(VramShare::Percent25, free, Some(1024 * MIB), None),
+        budget_cause(vram(VramShare::Percent25, free), Some(1024 * MIB), None),
         Budget
     );
 }
@@ -2840,7 +3213,7 @@ fn a_volume_and_its_preview_together_keep_to_the_vram_limit() {
     viewer.vram_share = VramShare::Percent25;
     let full = VolumeLayout::new((W, H, 112), 1, TexelFormat::Unorm16).total_bytes();
     let mut r = Recorder {
-        free: Some(4 * full as u64),
+        memory: Some(4 * full as u64),
         ..Recorder::default()
     };
     let mut inputs = FrameInputs::default();

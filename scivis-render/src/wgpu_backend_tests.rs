@@ -278,7 +278,7 @@ fn a_volume_written_beside_the_one_drawn_waits_for_the_devices_answer() {
         assert!(r.volume_drawable());
         let first = r.upload_packed_volume_sliced(&full, 1, Meanwhile::Previous);
         assert_eq!(first.expect("it fits"), UploadProgress::More);
-        assert_eq!(r.volume_texture_bytes(), coarse_bytes + full_bytes);
+        assert_eq!(r.ledger.used(Class::Volume), coarse_bytes + full_bytes);
         // No answer yet about the new textures, as WebGPU leaves it.
         let answer = LateCheck::default();
         let staged = r.upload.as_mut().and_then(|up| up.staged.as_mut());
@@ -287,17 +287,25 @@ fn a_volume_written_beside_the_one_drawn_waits_for_the_devices_answer() {
         assert_eq!(written.expect("it fits"), UploadProgress::More, "{room}");
         assert!(r.volume_pending(), "{room}");
         assert!(r.volume_drawable(), "{room}: the one before drawn still");
-        assert_eq!(r.volume.resident_bytes(), coarse_bytes, "{room}");
+        assert_eq!(
+            r.volume.layout.as_ref().map(|l| l.total_bytes() as u64),
+            Some(coarse_bytes),
+            "{room}"
+        );
 
         *answer.lock().unwrap() = Some((!room).then(|| "no room".to_string()));
         let answered = r.upload_packed_volume_sliced(&full, u64::MAX, Meanwhile::Previous);
         if room {
             assert_eq!(answered.expect("it fits"), UploadProgress::Done);
-            assert_eq!(r.volume_texture_bytes(), full_bytes, "the new one alone");
+            assert_eq!(
+                r.ledger.used(Class::Volume),
+                full_bytes,
+                "the new one alone"
+            );
             assert!(r.volume_drawable() && !r.volume_pending());
         } else {
             assert!(matches!(answered, Err(VolumeUploadError::OutOfMemory(_))));
-            assert_eq!(r.volume_texture_bytes(), 0, "neither");
+            assert_eq!(r.ledger.used(Class::Volume), 0, "neither");
             assert!(!r.volume_drawable() && !r.volume_pending());
         }
     }

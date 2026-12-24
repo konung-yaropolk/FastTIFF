@@ -37,11 +37,13 @@
 
 use super::*;
 use egui::{Event, Key, Modifiers, PointerButton, Pos2, Rect, Vec2, ViewportCommand, ViewportId};
+use fast_tiff_viewer::scivis_render::budget::GpuLedger;
 use fast_tiff_viewer::scivis_render::pack::PackedVolume;
 use fast_tiff_viewer::scivis_render::{
     ChannelUniform, VolumeCaps, VolumeImage, VolumeParams, VolumeUploadError,
 };
 use fast_tiff_viewer::{ChannelKind, ImageRenderer, Lut, VolumeInterp, VolumeRenderer};
+use std::sync::Arc;
 
 /// The frame time: a 60 Hz display. Also the `predicted_dt` every frame is
 /// given, which egui takes off each delay a frame asks for its next one after
@@ -157,7 +159,11 @@ impl Headless {
     /// renderer, with a device that stores volumes as `caps` says and reports
     /// `free` bytes of memory free (see [`StandInGpu`]).
     pub(super) fn with_gpu(mut self, caps: VolumeCaps, free: Option<u64>) -> Self {
-        self.gpu = Some(StandInGpu { caps, free });
+        self.gpu = Some(StandInGpu {
+            caps,
+            free,
+            ledger: Arc::default(),
+        });
         self
     }
 
@@ -497,12 +503,14 @@ impl Headless {
 }
 
 /// A GPU for the core's sync that takes whatever it is sent and holds none
-/// of it: every texture fits, every upload succeeds, and nothing is drawn.
-/// What it says of itself — how it stores a volume, how much memory is
-/// free — is the test's to choose, which is what the sync plans by.
+/// of it: every texture fits, every upload succeeds, and nothing is drawn,
+/// or leased. What it says of itself — how it stores a volume, how much
+/// memory is free — is the test's to choose, which is what the sync plans
+/// by.
 pub(super) struct StandInGpu {
     caps: VolumeCaps,
     free: Option<u64>,
+    ledger: Arc<GpuLedger>,
 }
 
 impl ImageRenderer for StandInGpu {
@@ -515,14 +523,17 @@ impl ImageRenderer for StandInGpu {
     fn upload_channel_f32(&mut self, _: usize, _: u32, _: u32, _: &[f32]) {}
     fn upload_lut(&mut self, _: usize, _: &Lut) {}
     fn set_params(&mut self, _: &[ChannelUniform], _: u32, _: [f32; 2], _: [f32; 2]) {}
+    fn gpu_ledger(&self) -> &Arc<GpuLedger> {
+        &self.ledger
+    }
+    fn gpu_headroom(&self) -> Option<u64> {
+        self.free
+    }
 }
 
 impl VolumeRenderer for StandInGpu {
     fn volume_caps(&self) -> VolumeCaps {
         self.caps
-    }
-    fn volume_memory_available(&self) -> Option<u64> {
-        self.free
     }
     fn upload_packed_volume(&mut self, _: &PackedVolume) -> Result<(), VolumeUploadError> {
         Ok(())

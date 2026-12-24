@@ -124,6 +124,11 @@ let mut r = wgpu_backend::ImageRenderResources::new(device.clone(), queue.clone(
 let mut r = glow_backend::ImageRenderResources::new(gl.clone());
 ```
 
+Each leases what it allocates from a GPU memory ledger of its own (see GPU
+memory below). `with_ledger(..., ledger)`, on both, takes the host's instead:
+one made first, for the device's other users to lease from too. A ledger is
+one renderer's: a second `with_ledger` on it panics.
+
 ## Shared types
 
 | Type | Meaning |
@@ -156,6 +161,19 @@ fn ensure_size(&mut self, width: u32, height: u32, kinds: &[ChannelKind])
 Allocate for an image of `width × height` with one `ChannelKind` per display
 channel. Channels past `kinds.len()` become unused (1×1 dummies). No-op when
 nothing changed; otherwise reallocates and **invalidates all uploaded pixels**.
+
+```rust,ignore
+fn release_image(&mut self)
+```
+Give the 2D textures back (1×1 dummies in their place), freed by the time the
+driver is next asked (`gpu_headroom`) and before textures are made in their
+place, so the two are never on the GPU together. wgpu destroys them, and
+frees a texture only once the work that drew it is done: it waits on the GPU
+for that only where one of those follows, so giving them back with nothing
+to follow (entering the 3D view with its volume kept) costs no wait. For a
+host whose textures hold nothing of further use — another file or channel
+layout, or the 3D view — before it asks the driver how much memory there is,
+and before it makes their successors.
 
 ```rust,ignore
 fn upload_channel_u8 (&mut self, channel: usize, width: u32, height: u32, samples: &[u8])
@@ -302,8 +320,8 @@ trait's default is the whole upload in one call.
 `Meanwhile::Previous` keeps the complete volume there drawn while the new one
 is written: into textures of its own beside it, which take its place once the
 last share is in (on WebGPU, once the device has also said there was room for
-them: `More` until then), the old ones freed then. `volume_texture_bytes`
-counts both meanwhile. A host showing a coarse preview
+them: `More` until then), the old ones freed then. The ledger's `Volume`
+class holds both meanwhile. A host showing a coarse preview
 while the full volume goes up asks for this when the two fit together. A
 capture still waits for the new volume. If the GPU has no room for the new
 one beside the old, both go (`OutOfMemory`, nothing drawn): hand it over
@@ -329,21 +347,8 @@ the volume took: the volume is gone, as after a failed upload. Ask once a
 frame. Always `None` elsewhere. While `volume_pending` says the answer is not
 in, keep frames coming: nothing else asks for the one that draws the volume.
 
-Size the volume against:
-
-```rust,ignore
-fn volume_memory_available(&self) -> Option<u64>
-fn set_adapter(&mut self, adapter: wgpu::Adapter)   // wgpu only, inherent: what to ask
-```
-GPU memory a new volume could take: the driver's budget less what the process
-uses, plus what the current volume holds (a new one replaces it). wgpu asks
-`VK_EXT_memory_budget` on Vulkan and DXGI on DX12 (and DXGI for Vulkan on
-Windows when the extension is missing); glow asks `GL_NVX_gpu_memory_info` or
-`GL_ATI_meminfo`. `None` where there's no way to ask (Metal, the browser), the
-wgpu adapter wasn't handed over, or the GPU is integrated: its memory is the
-host's RAM, which the volume already takes once on the CPU side, and the
-drivers' figures for it are the carve-out (or nothing). Take a share of it,
-not all of it.
+Size the volume from the GPU memory ledger (below): what it grants the
+`Volume` class.
 
 ### Drawing it
 
@@ -423,6 +428,59 @@ costs, however large the picture. Drawn in one go, an 8192-pixel frame of a
 large volume can run long enough for Windows to reset the GPU, which loses the
 device. GPU memory holds one tile, not the whole picture. `capture_tiles` and
 `tile_params` are public if you want to render the tiles yourself.
+
+## GPU memory
+
+```rust,ignore
+fn gpu_ledger(&self) -> &Arc<budget::GpuLedger>
+fn gpu_headroom(&self) -> Option<u64>
+fn set_adapter(&mut self, adapter: wgpu::Adapter)   // wgpu only, inherent: what to ask
+```
+Every texture a backend makes but its 1×1 placeholders is leased from its
+ledger, as its format packs it (every mip level), for as long as it is held
+(not wgpu's capture readback buffer, which is the host's memory, mapped for
+reading): a `budget::Lease` held beside it,
+under a `budget::Class` — `Frame2d` (the 2D channel textures), `Volume`
+(the packed volume textures, those of one written beside it meanwhile, and
+the occupancy texture), `Capture` (the reduced render and a capture's
+targets), `Shared` (the LUT array), and `Atlas` and `Compute` for other users
+of the device. A frame that keeps what it has makes no call to it. So
+`used(class)` is what each holds, and `report()` all of it at once, as a
+sentence for a log.
+
+The ledger holds everything leased to one **total**, the host's to set
+(`set_total`; 768 MiB until it does). What the driver says this process can
+still have is `gpu_headroom`: wgpu asks `VK_EXT_memory_budget` on Vulkan and
+DXGI on DX12 (and DXGI for Vulkan on Windows when the extension is missing);
+glow asks `GL_NVX_gpu_memory_info` or `GL_ATI_meminfo`. `None` where there's
+no way to ask (Metal, the browser), the wgpu adapter wasn't handed over, or
+the GPU is integrated: its memory is the host's RAM, which the volume already
+takes once on the CPU side, and the drivers' figures for it are the
+carve-out (or nothing). What the renderer gave back counts as free: wgpu's
+waits on the GPU before it asks, as it frees a dropped texture only once the
+work that drew it is done. That wait is for everything on the queue, a
+registration's batch on a shared device included, so ask only where a
+figure decides something. `observe_driver(headroom)` adds what the ledger
+holds to it, the process's `capacity`, which stands as textures come and go; a
+host sets the total to a share of that (FastTIFF's viewer: its VRAM limit's),
+not all of it, and asks again when a figure is about to decide something,
+not once a frame. Ask with nothing held that is about to be replaced
+(`release_image` first): a small texture may be carved out of memory wgpu
+holds already, which the driver's figure does not show, so the ledger would
+count it twice.
+
+What sizes itself to the GPU asks what its class may hold: `grantable(class)`,
+the total less what every other class holds, or `grantable_in_place_of(class,
+other)`, with what `other` holds not counted either, for a view shown in
+another's place (FastTIFF sizes its volume in the 2D textures' place, as the
+3D view gives them back). Grants are by class, so what a class holds is
+taken for the caller's: a ledger is one renderer's (`claim_for_renderer`,
+which each backend takes), and the device's other users lease from it under
+`Atlas` or `Compute`. `try_lease` takes only what is free, and says what
+stood in the way when it is not: for an atlas or a registration's batch that
+would rather be refused than crowd the views out. Nothing here is a wgpu
+memory budget threshold: the driver still says whether there was room
+(`OutOfMemory`), and the ledger is what a host plans by before asking.
 
 ## Backend-specific extras
 
@@ -530,7 +588,7 @@ backends whatever features are asked for, and checks:
   exactly `MAX_CHANNELS` channels, each line one channel's alone, and read each
   from where the volume packer put it (`tests/it/unrolled.rs`).
 
-None of these needs a GPU. Three more do. `tests/it/gl.rs` has the glow backend
+None of these needs a GPU. Four more do. `tests/it/gl.rs` has the glow backend
 build its programs on the machine's own OpenGL driver (a headless WGL context
 on Windows, surfaceless EGL on Linux, GL 3.1 or later) and draw a fixed scene
 in every mode, with no GL error. `tests/it/parity.rs` draws that scene, a 2D
@@ -542,7 +600,15 @@ mean the same thing. That one also needs a hardware wgpu adapter.
 reports (set in its own `new`, which nothing else reads), and draws the
 scene's volume as 16-bit and as float samples standing for the same values,
 held to the 8-bit picture: the only draw of those volume textures in the
-suites. Without what they need, these skip, saying so on the test run's
+suites. `tests/it/ledger.rs` holds what each backend leases, at every step
+from a frame to a volume written beside another, a reduced render and a
+capture, to the bytes worked out from what it was asked to make, and a run
+of frames that change nothing to no change of the ledger, that a second
+renderer is refused its ledger, and (wgpu, where the driver can say and
+there is room) that what is given back is free by the time the driver is
+next asked; its ignored
+`ledger_against_the_driver` puts the ledger beside the driver's own figure
+for the process. Without what they need, these skip, saying so on the test run's
 output whether it passes or not; with `SCIVIS_RENDER_REQUIRE_GL=1` in the
 environment, a missing GL context fails them instead, as the Linux CI job has
 it.

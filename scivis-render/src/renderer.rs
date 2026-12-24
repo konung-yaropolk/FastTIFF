@@ -20,6 +20,7 @@
 //! records into the host's command encoder. Those stay inherent, and are named
 //! only where a host hands the renderer to its drawing layer.
 
+use crate::budget::GpuLedger;
 use crate::pack::{self, PackedVolume, TexelFormat, VolumeLayout};
 use crate::{
     ChannelKind, ChannelUniform, Lut, VolumeImage, VolumeInterp, VolumeKind, VolumeParams,
@@ -56,14 +57,6 @@ pub trait ImageRenderer {
     /// instead, as FastTIFF's viewer does (`fast-tiff-viewer/src/roi.rs`).
     fn max_2d_texture_size(&self) -> u32;
 
-    /// Bytes of dedicated GPU memory currently available for image textures.
-    /// The existing image and volume may still be in use. Do not count either
-    /// as free. Query once per document, since this can call the driver.
-    /// `None` means the device has shared memory or cannot report its budget.
-    fn image_memory_available(&self) -> Option<u64> {
-        None
-    }
-
     /// Like [`ensure_size`](Self::ensure_size), with a chance to retry a
     /// smaller size if the device runs out of memory. WebGPU may need another
     /// frame to answer. Until ready, leave the pixels alone and call again.
@@ -84,6 +77,25 @@ pub trait ImageRenderer {
     /// `kinds.len()` are unused (both 1x1). No-op when nothing changed, so a
     /// host may call it every frame; otherwise every uploaded pixel is gone.
     fn ensure_size(&mut self, width: u32, height: u32, kinds: &[ChannelKind]);
+
+    /// Give the 2D textures' GPU memory back: 1x1 placeholders in their
+    /// place, until the next [`ensure_size`](Self::ensure_size) makes them
+    /// again. Free by the time the driver is next asked
+    /// ([`gpu_headroom`](Self::gpu_headroom)), which then counts it free,
+    /// and before any textures are made in its place, which are never on
+    /// the GPU beside the ones they replace, where the backend can see to
+    /// it. Not by the time it returns: wgpu frees it once the work that drew
+    /// it is done, and waits for that only where one of those follows, so
+    /// that a host giving the textures back with nothing to follow (on
+    /// entering a view that draws none) never waits on the GPU. The default
+    /// is `ensure_size(1, 1, &[])`.
+    ///
+    /// For a host whose 2D textures hold nothing of further use: another
+    /// document or channel layout, whose planes they cannot show, or the 3D
+    /// view, which does not draw them.
+    fn release_image(&mut self) {
+        self.ensure_size(1, 1, &[]);
+    }
 
     /// Upload one `Int8` channel's raw 8-bit samples, `width * height` of
     /// them, row-major. No widening on the CPU: the window is in 0..255
@@ -117,6 +129,38 @@ pub trait ImageRenderer {
         uv_offset: [f32; 2],
         uv_scale: [f32; 2],
     );
+
+    /// The ledger the renderer's GPU memory is leased from, every texture of
+    /// it by [`Class`](crate::budget::Class), as it makes and drops them,
+    /// and the total the host holds all of it to: what sizes the 2D view's
+    /// textures and a volume to what the rest leaves, and what to share with
+    /// anything else that allocates on the same device. Leased when an
+    /// allocation is made or let go of, never on a frame that keeps what it
+    /// has.
+    ///
+    /// Each backend's `new` makes one of its own, and its `with_ledger`
+    /// leases from one the host made. Either way the ledger is the
+    /// renderer's alone ([`GpuLedger::claim_for_renderer`]): the device's
+    /// other users lease from it under classes of their own. A double that
+    /// holds nothing on a GPU keeps one that nothing is leased from.
+    fn gpu_ledger(&self) -> &Arc<GpuLedger>;
+
+    /// What the driver says is left of this process's GPU memory, in bytes:
+    /// what it may still allocate, beyond what it holds. `None`, the
+    /// default, when the driver will not say — see each backend for where —
+    /// or the GPU is integrated, whose memory is the host's RAM.
+    ///
+    /// Asks the driver on every call, which can cost a system call or two:
+    /// ask when a figure is about to decide something, once per document or
+    /// volume and not once per frame, and note the answer in the
+    /// [ledger](Self::gpu_ledger) ([`GpuLedger::observe_driver`]), which
+    /// adds what the renderer holds to make what it could hold in all. What
+    /// the renderer has given back counts as free: a backend whose GPU frees
+    /// it later (wgpu, once the work that drew it is done) waits for that
+    /// first.
+    fn gpu_headroom(&self) -> Option<u64> {
+        None
+    }
 }
 
 /// The 3D view: a volume packed by [`crate::pack`], ray-marched through the
@@ -129,16 +173,6 @@ pub trait VolumeRenderer: ImageRenderer {
     /// format each kind of sample is stored as. Fixed for the renderer's
     /// life, and cheap.
     fn volume_caps(&self) -> VolumeCaps;
-
-    /// GPU memory a new volume could take, in bytes: what the driver says is
-    /// left of this process's budget, plus what the current volume holds (a
-    /// new one replaces it). `None` when the driver will not say — see each
-    /// backend for where — or the GPU is integrated, whose memory is the
-    /// host's RAM. A builder should take a share of it, not all of it.
-    ///
-    /// Asks the driver on every call, which can cost a system call or two:
-    /// ask once per volume, not once per frame.
-    fn volume_memory_available(&self) -> Option<u64>;
 
     /// Upload a volume packed by [`crate::pack`], every level of every
     /// texture, and the brick maxima empty space is skipped with. A volume of

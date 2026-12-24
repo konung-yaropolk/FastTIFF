@@ -108,6 +108,8 @@ fn an_upload_is_held_to_what_the_device_stores() {
 struct Packs {
     caps: VolumeCaps,
     uploaded: Option<(VolumeLayout, BrickMaxima)>,
+    /// Nothing is leased from it.
+    ledger: Arc<GpuLedger>,
 }
 
 impl ImageRenderer for Packs {
@@ -120,14 +122,14 @@ impl ImageRenderer for Packs {
     fn upload_channel_f32(&mut self, _: usize, _: u32, _: u32, _: &[f32]) {}
     fn upload_lut(&mut self, _: usize, _: &Lut) {}
     fn set_params(&mut self, _: &[ChannelUniform], _: u32, _: [f32; 2], _: [f32; 2]) {}
+    fn gpu_ledger(&self) -> &Arc<GpuLedger> {
+        &self.ledger
+    }
 }
 
 impl VolumeRenderer for Packs {
     fn volume_caps(&self) -> VolumeCaps {
         self.caps
-    }
-    fn volume_memory_available(&self) -> Option<u64> {
-        None
     }
     fn upload_packed_volume(&mut self, volume: &PackedVolume) -> Result<(), VolumeUploadError> {
         volume.check().map_err(VolumeUploadError::Unsupported)?;
@@ -173,6 +175,7 @@ fn upload_volumes_packs_as_the_device_stores() {
         let mut r = Packs {
             caps,
             uploaded: None,
+            ledger: Arc::default(),
         };
         // A 16-bit and a float channel: float is what they have in common,
         // and wide float when the float is.
