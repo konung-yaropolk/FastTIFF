@@ -171,6 +171,19 @@ pub struct VolumeInputs {
     ///
     /// [`BUILD_UNITS_PER_SYNC`] by default.
     pub build_units: u32,
+    /// How many bytes of a new volume a sync may hand the GPU: a volume that
+    /// needs new textures (the first of a stack, or one rebuilt smaller) is
+    /// handed over this much a sync, every level of every texture in whole
+    /// z-slices, at least one slice a sync, and is drawn once all of it is
+    /// up. Each sync while it is asks for another frame
+    /// ([`SyncOutcome::needs_repaint`](crate::SyncOutcome)), and the 3D view
+    /// shows its loading state meanwhile, as while the volume is built. A
+    /// volume that refills the textures there (a 4D step through time) is
+    /// handed over whole, whatever this says: in shares, the view would show
+    /// two timepoints at once.
+    ///
+    /// [`UPLOAD_BYTES_PER_SYNC`] by default.
+    pub upload_bytes: u64,
 }
 
 /// The default [`VolumeInputs::build_units`]: one 1024 x 1024 plane of one
@@ -193,6 +206,33 @@ pub struct VolumeInputs {
 /// until a step can read part of a depth.
 pub const BUILD_UNITS_PER_SYNC: u32 = 4;
 
+/// The default [`VolumeInputs::upload_bytes`] in a browser: 32 MiB, a frame
+/// of 4 ms or so in WebGPU.
+///
+/// Measured in Chromium (WebGPU, a Quadro P620) entering 3D on a 585 MiB
+/// volume: handed over whole, it was one task of 274-299 ms, nearly all of
+/// it `writeTexture`. In 32 MiB shares, 19 tasks: the first, which lands the
+/// build and makes the textures, 33-36 ms, the next two 12-15 ms, the rest
+/// 3-7 ms, and the volume up some 0.5 s later than whole. 64 MiB made the
+/// first four 23-46 ms and was no sooner (one 64 MiB `writeTexture` cost
+/// more than two of 32 MiB); 16 MiB, a first of 26 ms and the rest 2 ms,
+/// put the volume up 0.17 s later still.
+#[cfg(target_arch = "wasm32")]
+pub const UPLOAD_BYTES_PER_SYNC: u64 = 32 << 20;
+/// The default [`VolumeInputs::upload_bytes`] on the desktop: 64 MiB, a sync
+/// of 6-13 ms.
+///
+/// Measured with wgpu on Vulkan (a 2 GB Quadro P620), entering 3D: a 768 MiB
+/// volume handed over whole was a sync of 237-367 ms, and a 1.2 GiB one (a
+/// 2 GiB stack, reduced to the card) 348-432 ms. In 64 MiB shares the worst
+/// sync, the one that lands the build and makes the textures, was 17-31 ms,
+/// and every other 6-13 ms; the volume was up 0.26 s (768 MiB) and 0.40 s
+/// (1.2 GiB) later than whole. 32 MiB shares put it up another 0.2-0.3 s
+/// later for syncs of 6 ms; at 128 MiB and more the first share alone was
+/// 37-172 ms, as a write that size into new textures waits on the driver.
+#[cfg(not(target_arch = "wasm32"))]
+pub const UPLOAD_BYTES_PER_SYNC: u64 = 64 << 20;
+
 impl Default for VolumeInputs {
     /// A sharp, unturned view the size of a common screen, on a screen of
     /// unknown size: what a frame before the 3D view is first laid out plans
@@ -204,6 +244,7 @@ impl Default for VolumeInputs {
             screen: PhysicalPx::UNKNOWN,
             pose: None,
             build_units: BUILD_UNITS_PER_SYNC,
+            upload_bytes: UPLOAD_BYTES_PER_SYNC,
         }
     }
 }

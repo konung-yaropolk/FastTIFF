@@ -955,6 +955,123 @@ impl MipCursor {
     }
 }
 
+/// Where an upload of a volume a share at a time has got to
+/// ([`UploadCursor::slabs`]): the texture, the level of it being written, and
+/// the first of that level's z-slices still to write. The default is the
+/// start: the first slice of level 0 of the first texture.
+///
+/// Pure arithmetic over a [`VolumeLayout`], so the backends cut an upload the
+/// same way, and a host's test double counts it as they do.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct UploadCursor {
+    texture: usize,
+    level: u32,
+    z: u32,
+}
+
+/// Whole z-slices `z..z + depth` of level `level` of texture `texture`: the
+/// bytes `bytes` of `PackedVolume::levels[texture][level]`, which one write
+/// hands the GPU.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Slab {
+    pub texture: usize,
+    pub level: u32,
+    pub z: u32,
+    pub depth: u32,
+    pub bytes: std::ops::Range<usize>,
+}
+
+impl UploadCursor {
+    /// Whether every level of every texture of a volume of `layout` is
+    /// written up to here.
+    pub fn done(&self, layout: &VolumeLayout) -> bool {
+        let mut at = *self;
+        at.settle(layout)
+    }
+
+    /// The writes of one share of the upload of a volume of `layout`, from
+    /// here, moving past each as it is yielded: whole z-slices, in the order
+    /// the volume is laid out (every level of the first texture, level 0
+    /// first, then the second texture's), none more than `slab` bytes, and
+    /// no more than `budget` bytes in all. Except that the first is at least
+    /// one slice, whatever that costs, and so is every write past `slab`: a
+    /// share always makes progress, and a slice is never split.
+    ///
+    /// `slab` bounds what one write stages before the backend submits it;
+    /// `budget` what one share of the upload, one frame's, writes. With
+    /// `u64::MAX` for a budget, the share is the rest of the volume.
+    pub fn slabs<'a>(&'a mut self, layout: &'a VolumeLayout, budget: u64, slab: u64) -> Slabs<'a> {
+        Slabs {
+            at: self,
+            layout,
+            left: budget,
+            slab,
+            first: true,
+        }
+    }
+
+    /// Move past a level all of whose slices are written, and past a texture
+    /// all of whose levels are; whether that leaves nothing to write.
+    fn settle(&mut self, layout: &VolumeLayout) -> bool {
+        loop {
+            if self.texture >= layout.textures.len() {
+                return true;
+            }
+            if self.level < layout.levels {
+                if self.z < layout.level_dims(self.level).2 {
+                    return false;
+                }
+                self.level += 1;
+                self.z = 0;
+            } else {
+                self.texture += 1;
+                self.level = 0;
+                self.z = 0;
+            }
+        }
+    }
+}
+
+/// One share of an upload, a slab at a time: see [`UploadCursor::slabs`].
+pub struct Slabs<'a> {
+    at: &'a mut UploadCursor,
+    layout: &'a VolumeLayout,
+    /// What is left of the share's budget, in bytes.
+    left: u64,
+    slab: u64,
+    /// Nothing has been yielded yet.
+    first: bool,
+}
+
+impl Iterator for Slabs<'_> {
+    type Item = Slab;
+
+    fn next(&mut self) -> Option<Slab> {
+        if self.at.settle(self.layout) {
+            return None;
+        }
+        let UploadCursor { texture, level, z } = *self.at;
+        let (w, h, d) = self.layout.level_dims(level);
+        let slice = w as u64 * h as u64 * self.layout.texel_bytes(texture) as u64;
+        let fit = self.left / slice;
+        if fit == 0 && !self.first {
+            return None;
+        }
+        let depth = (self.slab / slice).min(fit).clamp(1, (d - z) as u64) as u32;
+        self.first = false;
+        self.left = self.left.saturating_sub(depth as u64 * slice);
+        self.at.z += depth;
+        let start = z as usize * slice as usize;
+        Some(Slab {
+            texture,
+            level,
+            z,
+            depth,
+            bytes: start..start + depth as usize * slice as usize,
+        })
+    }
+}
+
 /// Sample `i` of a `kind` buffer, in texture units.
 #[inline]
 pub fn read_sample(kind: VolumeKind, bytes: &[u8], i: usize) -> f32 {

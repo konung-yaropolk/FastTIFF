@@ -285,6 +285,21 @@ may overcommit rather than fail (DX12 does, by several GB on a 2 GB card, and
 OpenGL only fails for absurd sizes).
 
 ```rust,ignore
+fn upload_packed_volume_sliced(&mut self, volume: &Arc<PackedVolume>, max_bytes: u64)
+    -> Result<UploadProgress, VolumeUploadError>
+```
+The same upload a share at a time, for a host that cannot spend a whole
+volume's upload in one frame: about `max_bytes` of it a call, in whole
+z-slices (`pack::UploadCursor` cuts the shares), `UploadProgress::More` until
+the last, and nothing of it drawn until then (`volume_pending` stays true).
+Only a volume that needs new textures is cut up: one of the shape of the
+complete volume there refills it in one call, so a 4D step never shows two
+timepoints at once. Another volume handed over before the last is all in
+replaces it, and ends it even when it is refused (the part-written textures
+go back); `release_volume` drops it. Both backends cut it the same way; the
+trait's default is the whole upload in one call.
+
+```rust,ignore
 fn release_volume(&mut self)
 ```
 Give the volume's GPU memory back, placeholders in its place, for a host whose

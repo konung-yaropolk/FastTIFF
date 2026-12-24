@@ -24,6 +24,7 @@ use fast_tiff_lib::{SampleType, StackMetaWrite, TiffWriter, WriterOptions};
 use scivis_render::pack::{PackedVolume, TexelFormat, VolumeLayout};
 use scivis_render::uniforms::{ChannelParams, CompositeParams};
 use scivis_render::{VolumeCaps, VolumeInterp, VolumeParams, VolumeUploadError};
+use std::sync::Arc;
 use std::task::Poll;
 use std::time::{Duration, Instant};
 
@@ -339,6 +340,7 @@ fn kinds(calls: &[Call]) -> Vec<&'static str> {
             Call::Params(_) => "params",
             Call::ReleaseVolume => "release volume",
             Call::UploadVolume { .. } => "upload volume",
+            Call::VolumeShare { .. } => "volume share",
             Call::VolumeInterp(_) => "volume interp",
             Call::VolumeTarget { .. } => "volume target",
             Call::VolumeParams(_) => "volume params",
@@ -1118,6 +1120,359 @@ fn a_late_refusal_of_a_volume_no_longer_wanted_is_ignored() {
     assert_eq!(viewer.notices.get(NoticeKind::Volume), None);
 }
 
+/// The shares of volumes handed over, as `(bytes, last)`.
+fn shares(calls: &[Call]) -> Vec<(u64, bool)> {
+    calls
+        .iter()
+        .filter_map(|c| match c {
+            Call::VolumeShare { bytes, done } => Some((*bytes, *done)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A new volume of 256 MB (224 slices of 1024 x 1024 bytes, and its
+/// coarser levels: 255.9 MB) handed over 64 MB a sync is up in four syncs,
+/// and built, to be drawn, only then.
+#[test]
+fn a_new_256_mb_volume_at_64_mb_a_sync_is_up_in_four() {
+    const SHARE: u64 = 64 << 20;
+    let volume = Arc::new(zeroed((1024, 1024, 224)));
+    let bytes = volume.layout.total_bytes() as u64;
+    assert!(bytes > 3 * SHARE && bytes <= 4 * SHARE, "{bytes}");
+    let mut r = Recorder::default();
+    let mut res = VolumeResidency::default();
+    let mut notices = Notices::default();
+    let mut more = upload_volume(&mut r, volume, 0, &mut res, &mut notices, SHARE);
+    let mut syncs = 1;
+    while more {
+        assert!(r.volume_pending(), "not drawn while part written");
+        assert_eq!((res.built_frame, res.uploaded_generation), (None, None));
+        more = continue_upload(&mut r, &mut res, &mut notices, SHARE);
+        syncs += 1;
+        assert!(syncs < 100, "never up");
+    }
+    assert_eq!(syncs, 4);
+    let handed = shares(&r.take());
+    assert_eq!(handed.len(), 4);
+    assert!(handed.iter().all(|&(b, _)| b <= SHARE), "{handed:?}");
+    assert_eq!(handed.iter().map(|s| s.0).sum::<u64>(), bytes);
+    assert!(!r.volume_pending());
+    assert_eq!(res.built_frame, Some(0));
+    assert_eq!(res.uploaded_generation, Some(res.generation));
+    assert!(res.uploading.is_none(), "let go of");
+}
+
+/// The 3D view of a stack of 112 16-bit planes of `W` x `H`, its volume
+/// handed over `share` bytes a sync, synced until the sync it lands in.
+/// 112 KB, and its coarser levels: 128 KB less 32 bytes, a 256 MB volume
+/// scaled down 2048 times.
+fn landing_a_volume(share: u64) -> (Viewer, Recorder, FrameInputs, Vec<Call>) {
+    let mut viewer = opened_as(SampleType::U16, 1, 1, 112);
+    viewer.view_mode = ViewMode::Volume;
+    let mut r = Recorder::default();
+    let mut inputs = FrameInputs::default();
+    inputs.volume.upload_bytes = share;
+    let calls = sync_until(&mut viewer, &mut r, &inputs, uploaded_a_volume);
+    (viewer, r, inputs, calls)
+}
+
+/// A volume that needs new textures is handed over the share of it a sync
+/// says, and drawn, or said to be built, only once all of it is up: in the
+/// meantime the frontend shows it loading, and is asked for every frame.
+/// Handed over in one sync, as it was, entering 3D with a large volume froze
+/// the view for as long as the whole upload took.
+#[test]
+fn a_new_volume_is_handed_over_a_share_a_sync_and_drawn_once_all_up() {
+    // 64 MB a sync for 256 MB, scaled as the volume is.
+    let share = 32 << 10;
+    let (mut viewer, mut r, inputs, calls) = landing_a_volume(share);
+    let (bytes, _) = volume_uploads(&calls)[0];
+    assert!(
+        bytes as u64 > 3 * share && bytes as u64 <= 4 * share,
+        "{bytes}"
+    );
+    let mut handed = shares(&calls);
+    let mut syncs = 1;
+    while !viewer.volume_built() {
+        assert!(viewer.volume_building(), "sync {syncs}");
+        assert!(r.volume_pending(), "not drawn while part written");
+        let outcome = viewer.sync(&mut r, &inputs);
+        let calls = r.take();
+        assert!(
+            outcome.needs_repaint || viewer.volume_built(),
+            "sync {syncs}"
+        );
+        assert!(
+            volume_uploads(&calls).is_empty(),
+            "the same volume, not again"
+        );
+        handed.extend(shares(&calls));
+        syncs += 1;
+        assert!(syncs < 100, "never up");
+    }
+    assert_eq!(syncs, 4);
+    assert_eq!(handed.len(), 4);
+    assert!(handed.iter().all(|&(b, _)| b <= share), "{handed:?}");
+    assert_eq!(handed.iter().map(|s| s.0).sum::<u64>(), bytes as u64);
+    assert_eq!(
+        handed.iter().map(|s| s.1).collect::<Vec<_>>(),
+        [false, false, false, true]
+    );
+    assert!(!viewer.volume_building());
+    assert!(!r.volume_pending());
+    assert_eq!(
+        viewer.residency.volume.uploaded_generation,
+        Some(viewer.residency.volume.generation)
+    );
+    // And then it is up: nothing more to hand over.
+    assert!(!viewer.sync(&mut r, &inputs).needs_repaint);
+    assert!(shares(&r.take()).is_empty());
+}
+
+/// A step through time refills the textures of the volume on show: in one
+/// sync, however small the share, so the view never shows part of one
+/// timepoint over another. The one before stays drawn until it is in.
+#[test]
+fn a_step_through_time_refills_the_volume_in_one_sync() {
+    // One channel, four slices, three timepoints.
+    let mut viewer = opened_as(SampleType::U16, 1, 4, 3);
+    viewer.view_mode = ViewMode::Volume;
+    let mut r = Recorder::default();
+    let mut inputs = FrameInputs::default();
+    inputs.volume.upload_bytes = 1;
+    sync_until(&mut viewer, &mut r, &inputs, |v, _| v.volume_built());
+    viewer.document_mut().unwrap().set_frame(2);
+    let calls = sync_until(&mut viewer, &mut r, &inputs, |v, calls| {
+        assert!(v.volume_built(), "the timepoint before stays up");
+        uploaded_a_volume(v, calls)
+    });
+    let (bytes, _) = volume_uploads(&calls)[0];
+    assert_eq!(shares(&calls), [(bytes as u64, true)]);
+    assert!(!viewer.volume_building());
+    let (dims, _, _, origin) = the_volume(&calls);
+    assert_eq!(dims, (W, H, 4));
+    assert_near(&origin, &[(sample(8) / 65535.0) as f32], "timepoint 2");
+}
+
+/// Time moving on while the first volume of a 4D stack is handed over, as
+/// it does while a movie plays, leaves that volume to be finished: it is up
+/// and drawn as many syncs later as it has shares, and only then is the
+/// timepoint on show built, to refill it in one sync. Never more than a
+/// share a sync. With threads, each newer timepoint's build used to land
+/// mid-upload and start it again from its first share, so a movie whose
+/// timepoints built sooner than a volume was handed over showed none.
+#[test]
+fn time_moving_on_mid_upload_lets_the_first_volume_finish() {
+    // One channel, 64 slices, three timepoints: 64 KB at level 0, a slice
+    // of it a sync.
+    let mut viewer = opened_as(SampleType::U16, 1, 64, 3);
+    viewer.view_mode = ViewMode::Volume;
+    let mut r = Recorder::default();
+    let mut inputs = FrameInputs::default();
+    inputs.volume.upload_bytes = 1;
+    let calls = sync_until(&mut viewer, &mut r, &inputs, uploaded_a_volume);
+    let (bytes, _) = volume_uploads(&calls)[0];
+    let mut handed = shares(&calls);
+    assert_eq!(handed.len(), 1);
+    let mut syncs = 1;
+    while !viewer.volume_built() {
+        // On to the next timepoint every four syncs, and time for a build
+        // of it to land in between.
+        if syncs % 4 == 0 {
+            viewer.document_mut().unwrap().set_frame(syncs / 4 % 3);
+        }
+        std::thread::sleep(Duration::from_millis(2));
+        let outcome = viewer.sync(&mut r, &inputs);
+        let calls = r.take();
+        assert!(
+            volume_uploads(&calls).is_empty(),
+            "sync {syncs}: another volume begun mid-upload"
+        );
+        let now = shares(&calls);
+        assert_eq!(now.len(), 1, "sync {syncs}: {now:?}");
+        assert!(
+            outcome.needs_repaint || viewer.volume_built(),
+            "sync {syncs}"
+        );
+        handed.extend(now);
+        syncs += 1;
+        assert!(syncs < 1000, "never up");
+    }
+    assert_eq!(handed.iter().map(|s| s.0).sum::<u64>(), bytes as u64);
+    let (before, last) = handed.split_at(handed.len() - 1);
+    assert!(last[0].1 && before.iter().all(|s| !s.1), "one volume, once");
+    assert_eq!(viewer.residency.volume.built_frame, Some(0), "the first");
+    assert!(!r.volume_pending(), "drawn");
+
+    // Then the timepoint on show, in one sync.
+    viewer.document_mut().unwrap().set_frame(2);
+    let calls = sync_until(&mut viewer, &mut r, &inputs, |v, calls| {
+        assert!(v.volume_built(), "the first stays up");
+        uploaded_a_volume(v, calls)
+    });
+    let (bytes, _) = volume_uploads(&calls)[0];
+    assert_eq!(shares(&calls), [(bytes as u64, true)]);
+    assert_eq!(viewer.residency.volume.built_frame, Some(2));
+}
+
+/// Reassigning the axes while a volume is being handed over gives back what
+/// the renderer holds of it, as it would all of it, and the volume of the
+/// new arrangement is built and handed over in its place.
+#[test]
+fn an_override_while_a_volume_is_handed_over_gives_it_back() {
+    let mut viewer = opened();
+    viewer.view_mode = ViewMode::Volume;
+    let mut r = Recorder::default();
+    let mut inputs = FrameInputs::default();
+    inputs.volume.upload_bytes = 1;
+    sync_until(&mut viewer, &mut r, &inputs, uploaded_a_volume);
+    let up = viewer
+        .residency
+        .volume
+        .uploading
+        .as_ref()
+        .expect("under way");
+    let volume = Arc::downgrade(&up.volume);
+    viewer.set_dimension_order(3, 1, 2);
+    viewer.sync(&mut r, &inputs);
+    let calls = r.take();
+    assert!(
+        matches!(calls[0], Call::ReleaseVolume),
+        "{:?}",
+        kinds(&calls)
+    );
+    assert!(r.sliced.is_none(), "given back");
+    // And by the viewer, after the renderer: the last to let go of a large
+    // volume frees it, which is not to be the renderer's call (see
+    // `let_go`).
+    assert!(viewer.residency.volume.given_up.is_empty());
+    assert_eq!(volume.strong_count(), 0, "let go of");
+    let calls = sync_until(&mut viewer, &mut r, &inputs, |v, _| v.volume_built());
+    let (dims, _, _, _) = the_volume(&calls);
+    assert_eq!(dims, (W, H, 2), "of the new arrangement");
+}
+
+/// Another document opened while a volume is being handed over: the
+/// volume is held until the renderer has given back its part of it, at the
+/// new document's first sync, and let go of then, the last to hold it.
+#[test]
+fn a_document_opened_mid_upload_lets_the_volume_go_once_the_renderer_has() {
+    let (mut viewer, mut r, _, _) = landing_a_volume(1 << 10);
+    let up = viewer
+        .residency
+        .volume
+        .uploading
+        .as_ref()
+        .expect("under way");
+    let volume = Arc::downgrade(&up.volume);
+    let next = stack_of(SampleType::U16, 1, 1, 3);
+    viewer.load_bytes(next, "next.tif".into()).unwrap();
+    assert_eq!(
+        volume.strong_count(),
+        2,
+        "the renderer's and the one given up"
+    );
+    viewer.sync(&mut r, &FrameInputs::default());
+    let calls = r.take();
+    assert!(
+        matches!(calls[0], Call::ReleaseVolume),
+        "{:?}",
+        kinds(&calls)
+    );
+    assert_eq!(volume.strong_count(), 0, "let go of");
+}
+
+/// A lower VRAM limit while a volume is being handed over, under which it
+/// would be built smaller, gives back what the renderer holds of it, and the
+/// smaller one is handed over instead. One that leaves it as it was planned
+/// leaves the upload be.
+#[test]
+fn a_lower_limit_while_a_volume_is_handed_over_replaces_it_if_it_no_longer_fits() {
+    let mut viewer = opened();
+    viewer.view_mode = ViewMode::Volume;
+    let mut r = Recorder {
+        free: Some(10_000),
+        ..Default::default()
+    };
+    let mut inputs = FrameInputs::default();
+    inputs.volume.upload_bytes = 1;
+    let full = VolumeLayout::new((W, H, 3), 2, TexelFormat::Unorm16).total_bytes();
+    let calls = sync_until(&mut viewer, &mut r, &inputs, uploaded_a_volume);
+    assert_eq!(volume_uploads(&calls)[0].0, full);
+    let generation = viewer.residency.volume.generation;
+
+    // 95% to 75% of 10000 bytes: room for it still.
+    assert!(full < 7500);
+    viewer.vram_share = VramShare::Percent75;
+    viewer.sync(&mut r, &inputs);
+    let calls = r.take();
+    assert!(!calls
+        .iter()
+        .any(|c| matches!(c, Call::ReleaseVolume | Call::UploadVolume { .. })));
+    assert_eq!(shares(&calls).len(), 1, "a share more of it");
+    assert_eq!(viewer.residency.volume.generation, generation);
+
+    // 25%: not.
+    viewer.vram_share = VramShare::Percent25;
+    viewer.sync(&mut r, &inputs);
+    let calls = r.take();
+    assert!(
+        matches!(calls[0], Call::ReleaseVolume),
+        "{:?}",
+        kinds(&calls)
+    );
+    assert_ne!(viewer.residency.volume.generation, generation);
+    let calls = sync_until(&mut viewer, &mut r, &inputs, |v, _| v.volume_built());
+    let uploaded = volume_uploads(&calls);
+    assert_eq!(uploaded.len(), 1);
+    assert!(uploaded[0].0 < full && uploaded[0].0 <= 2500);
+}
+
+/// A volume the GPU says late it had no room for, while it is being handed
+/// over (WebGPU), is rebuilt at no more than half its size, as one refused
+/// once all of it is up: the renderer has let go of it, and nothing more of
+/// it is handed over.
+#[test]
+fn a_volume_refused_late_while_handed_over_is_rebuilt_at_half_its_size() {
+    let (mut viewer, mut r, inputs, _) = landing_a_volume(1 << 10);
+    let generation = viewer.residency.volume.generation;
+    assert!(viewer.residency.volume.uploading.is_some());
+    r.late = Some((VolumeUploadError::OutOfMemory("no room".into()), 512 * MB));
+    let outcome = viewer.sync(&mut r, &inputs);
+    assert!(outcome.needs_repaint);
+    let res = &viewer.residency.volume;
+    assert_ne!(res.generation, generation);
+    assert_eq!(res.budget_cap, Some(256 * MB));
+    assert!(res.uploading.is_none());
+    assert!(shares(&r.take()).is_empty(), "nothing more of it");
+    assert_eq!(
+        viewer.notices.get(NoticeKind::Volume),
+        Some(&Notice::Volume(VolumeNote::Reduced))
+    );
+    sync_until(&mut viewer, &mut r, &inputs, |v, _| v.volume_built());
+}
+
+/// A volume too small to be built any smaller, refused late while it is
+/// handed over, is not handed over again on every frame, as one refused
+/// whole is not.
+#[test]
+fn a_small_volume_refused_late_while_handed_over_is_not_retried() {
+    let (mut viewer, mut r, inputs, _) = landing_a_volume(1 << 10);
+    r.late = Some((VolumeUploadError::OutOfMemory("no room".into()), 1000));
+    viewer.sync(&mut r, &inputs);
+    assert!(matches!(
+        viewer.notices.get(NoticeKind::Volume),
+        Some(Notice::Volume(VolumeNote::NoRoom(_)))
+    ));
+    for _ in 0..3 {
+        viewer.sync(&mut r, &inputs);
+        let calls = r.take();
+        assert!(volume_uploads(&calls).is_empty() && shares(&calls).is_empty());
+    }
+    assert!(!viewer.volume_building());
+}
+
 /// A finished one-channel 8-bit volume of `dims` voxels, all zero, as
 /// `PackedVolume::finish` would leave it: every level and brick maximum the
 /// size its layout says, which is what an upload checks. Allocated zeroed
@@ -1148,8 +1503,8 @@ fn an_upload_out_of_memory_is_retried_at_half_or_given_up() {
     let oom = || Err(VolumeUploadError::OutOfMemory("no room".into()));
     // Big enough that half of it is a budget: 1024 x 1024 x 64 bytes and its
     // mip chain.
-    let big = zeroed((1024, 1024, 64));
-    let small = zeroed((16, 16, 16));
+    let big = Arc::new(zeroed((1024, 1024, 64)));
+    let small = Arc::new(zeroed((16, 16, 16)));
     let big_bytes = big.layout.total_bytes();
     assert!(big_bytes / 2 >= crate::volume::MIN_VOLUME_BUDGET);
 
@@ -1171,7 +1526,7 @@ fn an_upload_out_of_memory_is_retried_at_half_or_given_up() {
     let generation = res.generation;
     let mut notices = Notices::default();
     r.upload_results.push_back(oom());
-    upload_volume(&mut r, &big, &mut res, &mut notices);
+    upload_volume(&mut r, big, 0, &mut res, &mut notices, u64::MAX);
     assert_ne!(res.generation, generation, "rebuilt");
     assert_eq!(
         (res.budget_cap, res.built_frame, res.planned),
@@ -1187,7 +1542,14 @@ fn an_upload_out_of_memory_is_retried_at_half_or_given_up() {
     let generation = res.generation;
     let mut notices = Notices::default();
     r.upload_results.push_back(oom());
-    upload_volume(&mut r, &small, &mut res, &mut notices);
+    upload_volume(
+        &mut r,
+        Arc::clone(&small),
+        0,
+        &mut res,
+        &mut notices,
+        u64::MAX,
+    );
     assert_eq!(res.generation, generation, "not rebuilt");
     assert_eq!(res.budget_cap, None);
     assert!(matches!(
@@ -1197,13 +1559,27 @@ fn an_upload_out_of_memory_is_retried_at_half_or_given_up() {
 
     r.upload_results
         .push_back(Err(VolumeUploadError::Unsupported("too odd".into())));
-    upload_volume(&mut r, &small, &mut res, &mut notices);
+    upload_volume(
+        &mut r,
+        Arc::clone(&small),
+        0,
+        &mut res,
+        &mut notices,
+        u64::MAX,
+    );
     assert_eq!(
         notices.get(NoticeKind::Volume),
         Some(&Notice::Volume(VolumeNote::Failed("too odd".into())))
     );
 
-    upload_volume(&mut r, &small, &mut res, &mut notices);
+    upload_volume(
+        &mut r,
+        Arc::clone(&small),
+        0,
+        &mut res,
+        &mut notices,
+        u64::MAX,
+    );
     assert_eq!(res.uploaded_generation, Some(res.generation));
     assert_eq!(notices.get(NoticeKind::Volume), None);
 }

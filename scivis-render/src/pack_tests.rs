@@ -942,3 +942,91 @@ fn a_mip_chain_built_a_slab_at_a_time_is_the_whole_ones() {
         }
     }
 }
+
+/// Every share of an upload of `layout` at `budget` bytes a share, slabs of
+/// at most `slab`, until it is done.
+fn shares(layout: &VolumeLayout, budget: u64, slab: u64) -> Vec<Vec<Slab>> {
+    let mut cursor = UploadCursor::default();
+    let mut shares = Vec::new();
+    while !cursor.done(layout) {
+        shares.push(cursor.slabs(layout, budget, slab).collect::<Vec<_>>());
+        assert!(shares.len() < 100_000, "never done");
+    }
+    shares
+}
+
+/// A new volume of 256 MB (1024 x 1024 x 112 16-bit samples, and its three
+/// coarser levels: 255.9 MB) handed over 64 MB a frame is up in four, in
+/// writes of 32 MB at most.
+#[test]
+fn a_256_mb_volume_is_four_shares_of_64_mb() {
+    let layout = VolumeLayout::new((1024, 1024, 112), 1, TexelFormat::Unorm16);
+    assert_eq!(layout.levels, 4);
+    assert!(layout.total_bytes() <= 256 << 20 && layout.total_bytes() > 255 << 20);
+    let shares = shares(&layout, 64 << 20, 32 << 20);
+    assert_eq!(shares.len(), 4);
+    for share in &shares {
+        let bytes: usize = share.iter().map(|s| s.bytes.len()).sum();
+        assert!(bytes <= 64 << 20, "{bytes}");
+        assert!(share.iter().all(|s| s.bytes.len() <= 32 << 20));
+    }
+}
+
+/// However it is cut, an upload writes every slice of every level of every
+/// texture once, in the order the volume is laid out, each write within the
+/// slab and the share within its budget, unless a single slice is more.
+#[test]
+fn an_upload_in_shares_writes_every_slice_once_in_order() {
+    let layouts = [
+        VolumeLayout::new((40, 36, 32), 6, TexelFormat::Unorm8),
+        VolumeLayout::new((17, 9, 5), 3, TexelFormat::Float32),
+        VolumeLayout::new((64, 64, 1), 1, TexelFormat::Unorm16),
+    ];
+    for layout in &layouts {
+        let slice = |s: &Slab| {
+            let (w, h, _) = layout.level_dims(s.level);
+            w as usize * h as usize * layout.texel_bytes(s.texture)
+        };
+        for (budget, slab) in [(1, 1), (5000, 3000), (12_345, u64::MAX), (u64::MAX, 4096)] {
+            let shares = shares(layout, budget, slab);
+            let mut next = (0, 0, 0);
+            for share in &shares {
+                let bytes: usize = share.iter().map(|s| s.bytes.len()).sum();
+                assert!(!share.is_empty());
+                assert!(
+                    bytes as u64 <= budget || share.len() == 1,
+                    "{bytes} of {budget}"
+                );
+                for s in share {
+                    assert!(s.bytes.len() as u64 <= slab || s.depth == 1);
+                    assert_eq!(s.bytes.len(), s.depth as usize * slice(s));
+                    assert_eq!(s.bytes.start, s.z as usize * slice(s));
+                    assert_eq!((s.texture, s.level, s.z), next, "{layout:?}");
+                    next = (s.texture, s.level, s.z + s.depth);
+                    if next.2 == layout.level_dims(s.level).2 {
+                        next = if s.level + 1 < layout.levels {
+                            (s.texture, s.level + 1, 0)
+                        } else {
+                            (s.texture + 1, 0, 0)
+                        };
+                    }
+                }
+            }
+            assert_eq!(next, (layout.textures.len(), 0, 0), "all of it");
+            let written: usize = shares.iter().flatten().map(|s| s.bytes.len()).sum();
+            assert_eq!(written, layout.total_bytes());
+        }
+    }
+}
+
+/// All of it in one share, given no budget: the whole upload a backend makes
+/// in one call.
+#[test]
+fn an_upload_with_no_budget_is_one_share() {
+    let layout = VolumeLayout::new((40, 36, 32), 6, TexelFormat::Unorm8);
+    assert_eq!(shares(&layout, u64::MAX, 4096).len(), 1);
+    assert!(
+        UploadCursor::default().slabs(&layout, 0, 1).count() == 1,
+        "a slice at least"
+    );
+}

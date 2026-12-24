@@ -30,8 +30,8 @@
 //! then scales up.
 
 use crate::cpu_state::{ChannelAllocation, VolumeState};
-use crate::pack::{PackedVolume, TexelFormat};
-use crate::renderer::{ImageRenderer, VolumeCaps, VolumeRenderer};
+use crate::pack::{PackedVolume, TexelFormat, UploadCursor};
+use crate::renderer::{ImageRenderer, UploadProgress, VolumeCaps, VolumeRenderer};
 use crate::shaders::{self, composite_bindings as binding};
 use crate::uniforms::{self, CompositeParams};
 use crate::{
@@ -143,6 +143,10 @@ pub struct ImageRenderResources {
     /// An upload that returned `Ok` and was refused after all, with the bytes
     /// its volume took, for `take_late_upload_error`.
     volume_lost: Option<(VolumeUploadError, usize)>,
+    /// A new volume being written a share a call
+    /// (`upload_packed_volume_sliced`), and how far it has got. The volume
+    /// is not drawn while this is here: its textures are part written.
+    upload: Option<SlicedUpload>,
     /// What this device holds of a volume, asked once: its 3D limit, and
     /// whether it has `TEXTURE_FORMAT_16BIT_NORM` and `FLOAT32_FILTERABLE`
     /// (see `optional_features`).
@@ -168,6 +172,13 @@ pub struct ImageRenderResources {
     capture_target: Option<CaptureTarget>,
     /// The capture under way, if one is.
     capture: Option<CaptureJob>,
+}
+
+/// A volume written into new textures a share a call: the volume, kept for
+/// the calls to come, and where the writing has got to.
+struct SlicedUpload {
+    volume: Arc<PackedVolume>,
+    cursor: UploadCursor,
 }
 
 /// The 3D view rendered at reduced size, and the bind group that reads it.
@@ -364,6 +375,7 @@ impl ImageRenderResources {
             volume: VolumeState::default(),
             volume_checks: [None, None],
             volume_lost: None,
+            upload: None,
             caps,
             volume_target: (0, 0),
             lowres: None,
@@ -421,13 +433,20 @@ impl ImageRenderResources {
         }
         self.volume.forget();
         self.volume_checks = [None, None];
+        self.upload = None;
         self.rebuild_volume_bind_group();
+    }
+
+    /// Whether the volume may be drawn: the device has said there was room
+    /// for it ([`settle_volume_checks`](Self::settle_volume_checks)), and it
+    /// is all written (no [`upload`](Self::upload) under way).
+    fn volume_ready(&mut self) -> bool {
+        self.settle_volume_checks() && self.upload.is_none()
     }
 
     /// Collect the answers of [`volume_checks`](Self::volume_checks) that have
     /// come. A refusal drops the volume, as a failed upload does, and is kept
-    /// for `take_late_upload_error`. Returns whether the volume may be drawn:
-    /// every answer is in.
+    /// for `take_late_upload_error`. Returns whether every answer is in.
     fn settle_volume_checks(&mut self) -> bool {
         let mut refused = None;
         for check in &mut self.volume_checks {
@@ -517,7 +536,7 @@ impl ImageRenderResources {
     /// [`paint_volume`]: Self::paint_volume
     pub fn prepare_volume(&mut self, encoder: &mut wgpu::CommandEncoder) {
         self.lowres_ready = false;
-        if !self.settle_volume_checks() {
+        if !self.volume_ready() {
             return;
         }
         let Some(p) = self.volume.params else { return };
@@ -637,8 +656,12 @@ impl ImageRenderResources {
     /// scaled up to fill the pass's viewport.
     pub fn paint_volume(&self, render_pass: &mut wgpu::RenderPass<'_>) {
         // Nothing until the device has said there was room for the volume
-        // (see `volume_checks`), which `prepare_volume` waits for.
-        if self.volume.params.is_none() || self.volume_checks.iter().any(Option::is_some) {
+        // (see `volume_checks`), which `prepare_volume` waits for, nor while
+        // it is part written.
+        if self.volume.params.is_none()
+            || self.volume_checks.iter().any(Option::is_some)
+            || self.upload.is_some()
+        {
             return;
         }
         if let (true, Some(lowres)) = (self.lowres_ready, &self.lowres) {
@@ -983,10 +1006,243 @@ impl VolumeRenderer for ImageRenderResources {
     /// its own, checked before anything is written to it, and every 32 MB of
     /// a level is submitted before the next is written.
     fn upload_packed_volume(&mut self, volume: &PackedVolume) -> Result<(), VolumeUploadError> {
-        volume.check().map_err(VolumeUploadError::Unsupported)?;
-        let layout = &volume.layout;
-        self.caps.check(layout)?;
+        self.check_volume(volume)?;
+        self.upload = None;
+        self.begin_volume(volume)?;
+        self.write_volume(volume, &mut UploadCursor::default(), u64::MAX);
+        self.volume_written();
+        Ok(())
+    }
 
+    /// The textures made, when they are new, as
+    /// [`upload_packed_volume`](VolumeRenderer::upload_packed_volume) makes
+    /// them, then written a share at a time: up to `max_bytes` a call, in
+    /// slabs of at most 32 MB, each submitted as it is written. A refill of
+    /// the textures there, holding a complete volume, is one call.
+    fn upload_packed_volume_sliced(
+        &mut self,
+        volume: &Arc<PackedVolume>,
+        max_bytes: u64,
+    ) -> Result<UploadProgress, VolumeUploadError> {
+        if self.upload.is_some() {
+            // The device may have said by now that there was no room for the
+            // textures being written (WebGPU). They are invalid then, and a
+            // write to one is an error nothing catches, so nothing more is
+            // written: the refusal is this call's answer.
+            self.settle_volume_checks();
+            if self.upload.is_none() {
+                let (why, _) = self
+                    .volume_lost
+                    .take()
+                    .expect("a refusal drops the upload and is kept");
+                return Err(why);
+            }
+        }
+        let going_on = self
+            .upload
+            .as_ref()
+            .is_some_and(|up| Arc::ptr_eq(&up.volume, volume));
+        if !going_on {
+            // A volume refused here ends one part written as one taken does
+            // (see `check_volume`).
+            self.check_volume(volume)?;
+            let replaced = self.upload.take().is_some();
+            let made = self.begin_volume(volume)?;
+            if !made && !replaced {
+                // The complete volume there, refilled whole: never two
+                // timepoints on screen at once.
+                self.write_volume(volume, &mut UploadCursor::default(), u64::MAX);
+                self.volume_written();
+                return Ok(UploadProgress::Done);
+            }
+            self.upload = Some(SlicedUpload {
+                volume: Arc::clone(volume),
+                cursor: UploadCursor::default(),
+            });
+        }
+        let mut up = self.upload.take().expect("under way");
+        self.write_volume(&up.volume, &mut up.cursor, max_bytes);
+        if up.cursor.done(&up.volume.layout) {
+            self.volume_written();
+            Ok(UploadProgress::Done)
+        } else {
+            self.upload = Some(up);
+            Ok(UploadProgress::More)
+        }
+    }
+
+    fn release_volume(&mut self) {
+        self.clear_volume();
+    }
+
+    fn take_late_upload_error(&mut self) -> Option<(VolumeUploadError, usize)> {
+        self.settle_volume_checks();
+        self.volume_lost.take()
+    }
+
+    fn volume_pending(&mut self) -> bool {
+        !self.volume_ready()
+    }
+
+    /// A single linear sampler serves all three (nearest snaps to texel
+    /// centres, cubic reconstructs in the shader), so no GPU state changes
+    /// here.
+    fn set_volume_interp(&mut self, interp: VolumeInterp) {
+        self.volume.interp = interp;
+    }
+
+    fn set_volume_acceleration(&mut self, skip_empty: bool, mip_levels: bool) {
+        self.volume.skip_empty = skip_empty;
+        self.volume.mip_levels = mip_levels;
+    }
+
+    /// Set before [`prepare_volume`](ImageRenderResources::prepare_volume).
+    /// Until it is set the size of a pixel is unknown, so the view renders
+    /// full size and reads no coarser mip level than the finest.
+    fn set_volume_target(&mut self, width: u32, height: u32, downscale: u32) {
+        self.volume_target = (width, height);
+        self.volume.downscale = downscale.max(1);
+    }
+
+    /// Stashed: they reach the GPU in
+    /// [`prepare_volume`](ImageRenderResources::prepare_volume), which the
+    /// host must call before
+    /// [`paint_volume`](ImageRenderResources::paint_volume).
+    fn set_volume_params(&mut self, params: VolumeParams) {
+        self.volume.params = Some(params);
+        self.refresh_occupancy();
+    }
+
+    /// The first tile starts here; [`take_volume_capture`] collects each as
+    /// it lands and starts the next. A readback cannot be waited for in a
+    /// browser, so a capture takes a frame or more a tile.
+    ///
+    /// [`take_volume_capture`]: VolumeRenderer::take_volume_capture
+    fn capture_volume(&mut self, width: u32, height: u32) -> Result<(), String> {
+        let params =
+            self.volume
+                .capture_params(width, height, self.max_2d, self.capture.is_some())?;
+        // After the shared checks, where it was before the busy one: the
+        // target format is fixed when the renderer is made, so no capture can
+        // be under way when it does not read back, and the order of the two
+        // never shows.
+        if swizzle(self.target_format).is_none() {
+            return Err(format!(
+                "cannot read back a render in {:?}",
+                self.target_format
+            ));
+        }
+        if self.capture_target.is_none() {
+            self.capture_target = Some(self.create_capture_target());
+        }
+        self.capture = Some(CaptureJob {
+            width,
+            height,
+            params: VolumeParams {
+                aspect: width as f32 / height as f32,
+                ..params
+            },
+            tiles: capture_tiles(width, height),
+            next: 0,
+            rgba: vec![0; width as usize * height as usize * 4],
+            mapped: Arc::new(Mutex::new(None)),
+            started: false,
+        });
+        // Not before the device has said there was room for the volume, nor
+        // while it is part written: `take_volume_capture` starts it then.
+        if self.volume_ready() {
+            self.submit_capture_tile();
+        }
+        Ok(())
+    }
+
+    /// Each call collects the tile that has landed and starts the next.
+    fn take_volume_capture(&mut self) -> Option<Result<VolumeImage, String>> {
+        if !self.capture.as_ref()?.started {
+            if !self.volume_ready() {
+                return None;
+            }
+            if self.volume.layout.is_none() {
+                // Refused after its upload returned: gone, not black.
+                self.capture = None;
+                return Some(Err("the GPU had no room for the volume".into()));
+            }
+            self.submit_capture_tile();
+            return None;
+        }
+        // Drives the map callback on native; in a browser the browser does.
+        let _ = self.device.poll(wgpu::PollType::Poll);
+        let job = self.capture.as_mut().expect("checked above");
+        let result = job
+            .mapped
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()?;
+        if let Err(why) = result {
+            self.capture = None;
+            return Some(Err(format!("the render could not be read back: {why}")));
+        }
+        let target = self.capture_target.as_ref().expect("made with the job");
+        let order = swizzle(self.target_format).expect("checked when captured");
+        let (x, y, w, h) = job.tiles[job.next];
+        let stride = job.width as usize * 4;
+        {
+            let data = target.buffer.slice(..).get_mapped_range();
+            for (r, row) in data
+                .chunks(target.padded_row as usize)
+                .take(h as usize)
+                .enumerate()
+            {
+                let at = (y as usize + r) * stride + x as usize * 4;
+                let out = &mut job.rgba[at..at + w as usize * 4];
+                for (o, px) in out
+                    .as_chunks_mut::<4>()
+                    .0
+                    .iter_mut()
+                    .zip(row.as_chunks::<4>().0)
+                {
+                    o.copy_from_slice(&[px[order[0]], px[order[1]], px[order[2]], 255]);
+                }
+            }
+        }
+        target.buffer.unmap();
+        job.next += 1;
+        if job.next < job.tiles.len() {
+            self.submit_capture_tile();
+            return None;
+        }
+        let job = self.capture.take().expect("checked above");
+        Some(Ok(VolumeImage {
+            width: job.width,
+            height: job.height,
+            rgba: job.rgba,
+        }))
+    }
+}
+
+impl ImageRenderResources {
+    /// Whether `volume` can be uploaded here: its buffers the sizes its
+    /// layout says, in a format and within the size this device holds. It
+    /// ends a volume part written all the same: refused, that one's textures
+    /// go back, as nothing more of it will be written.
+    fn check_volume(&mut self, volume: &PackedVolume) -> Result<(), VolumeUploadError> {
+        let checked = volume
+            .check()
+            .map_err(VolumeUploadError::Unsupported)
+            .and_then(|()| self.caps.check(&volume.layout));
+        if checked.is_err() && self.upload.is_some() {
+            self.clear_volume();
+        }
+        checked
+    }
+
+    /// Make the textures `volume` needs where the ones there are not that
+    /// (another size, format or number of levels), and record it as the
+    /// volume. Returns whether any was made: nothing of the volume is in
+    /// them yet. On running out of memory every texture is a placeholder
+    /// again, and there is no volume.
+    fn begin_volume(&mut self, volume: &PackedVolume) -> Result<bool, VolumeUploadError> {
+        let layout = &volume.layout;
         // Per texture, what it must be, and whether the one there is not that.
         let specs: [_; 2] = std::array::from_fn(|t| {
             let (size, format, levels) = match layout.textures.get(t) {
@@ -1067,177 +1323,48 @@ impl VolumeRenderer for ImageRenderResources {
                     );
                 }
             }
-            if layout.textures.get(t).is_some() {
-                let texel = layout.texel_bytes(t);
-                for (level, data) in volume.levels[t].iter().enumerate() {
-                    let dims = layout.level_dims(level as u32);
-                    write_volume_level(
-                        &self.queue,
-                        &self.volume_textures[t],
-                        level as u32,
-                        dims,
-                        texel,
-                        data,
-                    );
-                }
-            }
         }
+        // Recorded now, though nothing of it may be written yet: the
+        // textures hold its memory from here, which a budget asks of
+        // `volume_memory_available`, and what a refusal that comes late says
+        // was lost. It is not drawn until it is all written.
         self.volume.layout = Some(layout.clone());
         self.volume.bricks = Some(volume.bricks.clone());
         self.volume.occupancy_for = None;
-        self.refresh_occupancy();
         if rebind {
             self.rebuild_volume_bind_group();
         }
-        Ok(())
+        Ok(rebind)
     }
 
-    fn release_volume(&mut self) {
-        self.clear_volume();
+    /// Write the next share of `volume` from `cursor`, `budget` bytes of it
+    /// at most (see [`UploadCursor::slabs`]), into the textures
+    /// [`begin_volume`](Self::begin_volume) made for it: in z-slabs of at
+    /// most [`UPLOAD_CHUNK_BYTES`], each submitted before the next is
+    /// written (see [`write_volume_level`] for why).
+    fn write_volume(&self, volume: &PackedVolume, cursor: &mut UploadCursor, budget: u64) {
+        let layout = &volume.layout;
+        for slab in cursor.slabs(layout, budget, UPLOAD_CHUNK_BYTES as u64) {
+            let (w, h, _) = layout.level_dims(slab.level);
+            write_volume_region(
+                &self.queue,
+                &self.volume_textures[slab.texture],
+                slab.level,
+                (w, h),
+                layout.texel_bytes(slab.texture),
+                slab.z,
+                slab.depth,
+                &volume.levels[slab.texture][slab.level as usize][slab.bytes],
+            );
+            self.queue.submit(std::iter::empty());
+        }
     }
 
-    fn take_late_upload_error(&mut self) -> Option<(VolumeUploadError, usize)> {
-        self.settle_volume_checks();
-        self.volume_lost.take()
-    }
-
-    fn volume_pending(&mut self) -> bool {
-        !self.settle_volume_checks()
-    }
-
-    /// A single linear sampler serves all three (nearest snaps to texel
-    /// centres, cubic reconstructs in the shader), so no GPU state changes
-    /// here.
-    fn set_volume_interp(&mut self, interp: VolumeInterp) {
-        self.volume.interp = interp;
-    }
-
-    fn set_volume_acceleration(&mut self, skip_empty: bool, mip_levels: bool) {
-        self.volume.skip_empty = skip_empty;
-        self.volume.mip_levels = mip_levels;
-    }
-
-    /// Set before [`prepare_volume`](ImageRenderResources::prepare_volume).
-    /// Until it is set the size of a pixel is unknown, so the view renders
-    /// full size and reads no coarser mip level than the finest.
-    fn set_volume_target(&mut self, width: u32, height: u32, downscale: u32) {
-        self.volume_target = (width, height);
-        self.volume.downscale = downscale.max(1);
-    }
-
-    /// Stashed: they reach the GPU in
-    /// [`prepare_volume`](ImageRenderResources::prepare_volume), which the
-    /// host must call before
-    /// [`paint_volume`](ImageRenderResources::paint_volume).
-    fn set_volume_params(&mut self, params: VolumeParams) {
-        self.volume.params = Some(params);
+    /// The volume is all written: it may be drawn, once the device has said
+    /// there was room for it, through the bricks the params let be seen.
+    fn volume_written(&mut self) {
+        self.upload = None;
         self.refresh_occupancy();
-    }
-
-    /// The first tile starts here; [`take_volume_capture`] collects each as
-    /// it lands and starts the next. A readback cannot be waited for in a
-    /// browser, so a capture takes a frame or more a tile.
-    ///
-    /// [`take_volume_capture`]: VolumeRenderer::take_volume_capture
-    fn capture_volume(&mut self, width: u32, height: u32) -> Result<(), String> {
-        let params =
-            self.volume
-                .capture_params(width, height, self.max_2d, self.capture.is_some())?;
-        // After the shared checks, where it was before the busy one: the
-        // target format is fixed when the renderer is made, so no capture can
-        // be under way when it does not read back, and the order of the two
-        // never shows.
-        if swizzle(self.target_format).is_none() {
-            return Err(format!(
-                "cannot read back a render in {:?}",
-                self.target_format
-            ));
-        }
-        if self.capture_target.is_none() {
-            self.capture_target = Some(self.create_capture_target());
-        }
-        self.capture = Some(CaptureJob {
-            width,
-            height,
-            params: VolumeParams {
-                aspect: width as f32 / height as f32,
-                ..params
-            },
-            tiles: capture_tiles(width, height),
-            next: 0,
-            rgba: vec![0; width as usize * height as usize * 4],
-            mapped: Arc::new(Mutex::new(None)),
-            started: false,
-        });
-        // Not before the device has said there was room for the volume:
-        // `take_volume_capture` starts it then.
-        if self.settle_volume_checks() {
-            self.submit_capture_tile();
-        }
-        Ok(())
-    }
-
-    /// Each call collects the tile that has landed and starts the next.
-    fn take_volume_capture(&mut self) -> Option<Result<VolumeImage, String>> {
-        if !self.capture.as_ref()?.started {
-            if !self.settle_volume_checks() {
-                return None;
-            }
-            if self.volume.layout.is_none() {
-                // Refused after its upload returned: gone, not black.
-                self.capture = None;
-                return Some(Err("the GPU had no room for the volume".into()));
-            }
-            self.submit_capture_tile();
-            return None;
-        }
-        // Drives the map callback on native; in a browser the browser does.
-        let _ = self.device.poll(wgpu::PollType::Poll);
-        let job = self.capture.as_mut().expect("checked above");
-        let result = job
-            .mapped
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take()?;
-        if let Err(why) = result {
-            self.capture = None;
-            return Some(Err(format!("the render could not be read back: {why}")));
-        }
-        let target = self.capture_target.as_ref().expect("made with the job");
-        let order = swizzle(self.target_format).expect("checked when captured");
-        let (x, y, w, h) = job.tiles[job.next];
-        let stride = job.width as usize * 4;
-        {
-            let data = target.buffer.slice(..).get_mapped_range();
-            for (r, row) in data
-                .chunks(target.padded_row as usize)
-                .take(h as usize)
-                .enumerate()
-            {
-                let at = (y as usize + r) * stride + x as usize * 4;
-                let out = &mut job.rgba[at..at + w as usize * 4];
-                for (o, px) in out
-                    .as_chunks_mut::<4>()
-                    .0
-                    .iter_mut()
-                    .zip(row.as_chunks::<4>().0)
-                {
-                    o.copy_from_slice(&[px[order[0]], px[order[1]], px[order[2]], 255]);
-                }
-            }
-        }
-        target.buffer.unmap();
-        job.next += 1;
-        if job.next < job.tiles.len() {
-            self.submit_capture_tile();
-            return None;
-        }
-        let job = self.capture.take().expect("checked above");
-        Some(Ok(VolumeImage {
-            width: job.width,
-            height: job.height,
-            rgba: job.rgba,
-        }))
     }
 }
 

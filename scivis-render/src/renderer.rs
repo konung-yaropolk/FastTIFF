@@ -25,6 +25,7 @@ use crate::{
     ChannelKind, ChannelUniform, Lut, VolumeImage, VolumeInterp, VolumeKind, VolumeParams,
     VolumeUploadError,
 };
+use std::sync::Arc;
 
 /// The 2D composite: up to [`MAX_CHANNELS`](crate::MAX_CHANNELS) channels of
 /// an image, each windowed and coloured through its own LUT, and summed.
@@ -151,6 +152,49 @@ pub trait VolumeRenderer: ImageRenderer {
     /// 1x1x1 placeholders and no volume: build a smaller one and try again.
     fn upload_packed_volume(&mut self, volume: &PackedVolume) -> Result<(), VolumeUploadError>;
 
+    /// Upload a volume packed by [`crate::pack`] a share at a time: about
+    /// `max_bytes` of it this call ([`UploadCursor::slabs`] says how a share
+    /// is cut), and [`UploadProgress::More`] while there is more to come.
+    /// Call again with the same volume, on a later frame, for the next share,
+    /// until it answers [`UploadProgress::Done`]. For a host that cannot spend
+    /// the time a whole volume takes to hand over in one frame.
+    ///
+    /// Only a volume that needs new textures is cut into shares, and it is
+    /// not drawn until its last share is written: until then
+    /// [`volume_pending`](Self::volume_pending) is true, and the host is to
+    /// keep frames coming. One of the shape and format of the complete volume
+    /// already there (a 4D timepoint step) refills it in place in this one
+    /// call, whatever `max_bytes` says, as
+    /// [`upload_packed_volume`](Self::upload_packed_volume) does: written a
+    /// share at a time, the volume on screen would be two timepoints at once.
+    ///
+    /// Another volume handed over before the last one's shares are all
+    /// written replaces it, from its first share. So does a call to
+    /// [`upload_packed_volume`](Self::upload_packed_volume), and
+    /// [`release_volume`](Self::release_volume) drops it. Either way that one
+    /// is over, even when the other volume is refused: its part-written
+    /// textures go back then, and nothing is pending. A host that wants the
+    /// volume under way drawn hands over its last share before another.
+    /// Refused and failing as
+    /// [`upload_packed_volume`](Self::upload_packed_volume) is, on whichever
+    /// call finds it out: a device that says late that there was no room for
+    /// the textures (WebGPU) fails the next call, and nothing more is written
+    /// to them.
+    ///
+    /// The default is the whole upload in one call, for a backend that has
+    /// nothing to gain from shares.
+    ///
+    /// [`UploadCursor::slabs`]: crate::pack::UploadCursor::slabs
+    fn upload_packed_volume_sliced(
+        &mut self,
+        volume: &Arc<PackedVolume>,
+        max_bytes: u64,
+    ) -> Result<UploadProgress, VolumeUploadError> {
+        let _ = max_bytes;
+        self.upload_packed_volume(volume)
+            .map(|()| UploadProgress::Done)
+    }
+
     /// (Re)upload a volume given one buffer per channel — `w * h * d` samples
     /// of its `kind`, native-endian, x fastest — packed here, on the calling
     /// thread, as [`volume_caps`](Self::volume_caps) says to store it. A
@@ -188,11 +232,13 @@ pub trait VolumeRenderer: ImageRenderer {
     fn take_late_upload_error(&mut self) -> Option<(VolumeUploadError, usize)>;
 
     /// Whether the volume is waiting for the device to say there was room for
-    /// it (WebGPU only; see [`take_late_upload_error`]). It is not drawn until
+    /// it (WebGPU only; see [`take_late_upload_error`]), or for the rest of
+    /// its shares ([`upload_packed_volume_sliced`]). It is not drawn until
     /// then, and nothing but the host can ask for the frame that draws it:
     /// keep frames coming while this is true.
     ///
     /// [`take_late_upload_error`]: Self::take_late_upload_error
+    /// [`upload_packed_volume_sliced`]: Self::upload_packed_volume_sliced
     fn volume_pending(&mut self) -> bool;
 
     /// How the volume is sampled. Cheap and idempotent: set it every 3D
@@ -226,6 +272,11 @@ pub trait VolumeRenderer: ImageRenderer {
     /// the aspect ratio is the size's. Rendered in tiles of
     /// [`CAPTURE_TILE`](crate::CAPTURE_TILE) pixels, so that no one GPU job
     /// runs long enough for the system to reset the GPU. One at a time.
+    ///
+    /// Not of a volume part written
+    /// ([`upload_packed_volume_sliced`](Self::upload_packed_volume_sliced)):
+    /// wgpu starts the capture once all of it is in, glow, which renders
+    /// here and now, refuses it.
     fn capture_volume(&mut self, width: u32, height: u32) -> Result<(), String>;
 
     /// The picture [`capture_volume`](Self::capture_volume) asked for, once
@@ -233,6 +284,18 @@ pub trait VolumeRenderer: ImageRenderer {
     /// a frame or more later, glow at once), or when none was asked for. Call
     /// once a frame until it answers.
     fn take_volume_capture(&mut self) -> Option<Result<VolumeImage, String>>;
+}
+
+/// How far [`VolumeRenderer::upload_packed_volume_sliced`] has got with a
+/// volume.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UploadProgress {
+    /// All of it is written: it is drawn once the device has said there was
+    /// room for it ([`VolumeRenderer::volume_pending`]).
+    Done,
+    /// There is more of it to write: hand it over again, on a later frame.
+    /// It is not drawn until then.
+    More,
 }
 
 /// What a backend's device can hold of a volume: what a builder must know

@@ -569,8 +569,13 @@ impl Viewer {
                 // residency says so: its first sync uploads this document's
                 // frame and LUTs, gives the last document's volume back, and
                 // starts from a fresh volume budget, since what did not fit
-                // before may have been the last document's problem.
+                // before may have been the last document's problem. A volume
+                // of the last one still being handed over is let go of once
+                // that sync has given back the renderer's part of it.
+                self.residency.volume.give_up_upload();
+                let given_up = std::mem::take(&mut self.residency.volume.given_up);
                 self.residency = Residency::default();
+                self.residency.volume.given_up = given_up;
                 // Always start a newly-opened file in the 2D movie view.
                 self.view_mode = ViewMode::Movie;
                 // Nothing said of the last document's frame or volume is about
@@ -725,9 +730,12 @@ impl Viewer {
 
     /// Whether a volume build has been asked for and not yet landed: on its
     /// background thread, or, where there is none, a share of it in each
-    /// [`sync`](Self::sync).
+    /// [`sync`](Self::sync). Or landed, and still being handed to the GPU a
+    /// share a sync, as a volume that needs new textures is (see
+    /// [`VolumeInputs::upload_bytes`](crate::VolumeInputs::upload_bytes)).
     pub fn volume_building(&self) -> bool {
-        self.residency.volume.requested.is_some()
+        let volume = &self.residency.volume;
+        volume.requested.is_some() || volume.uploading.is_some()
     }
 
     /// Whether the volume of the timepoint on show could not be built — a

@@ -65,11 +65,14 @@ desktop does in the background all happen inline on one core:
   browser it is built a step a frame, each step at least one depth of the
   stack, every channel's plane at it (one 1024 x 1024 plane of one channel:
   frames of some 20 ms on a desktop). So the page stays live, but the build
-  runs at one core's speed, and handing the finished volume to the GPU is
-  still one longer frame (a quarter to a third of a second for a volume of
-  600 MB). A step does not split a depth yet, so planes larger than about a
-  megapixel, or several channels, make every frame of the build longer: a
-  2048 x 2048 plane about four times, two channels of 1024 x 1024 twice.
+  runs at one core's speed. The finished volume goes to the GPU 32 MB a
+  frame, frames of a few milliseconds after a first of some 35 ms, and is
+  drawn once all of it is there: half a second after the build for a volume
+  of 600 MB, where handed over in one frame it froze the page for a quarter
+  to a third of a second. A step does not split a depth yet, so planes
+  larger than about a megapixel, or several channels, make every frame of
+  the build longer: a 2048 x 2048 plane about four times, two channels of
+  1024 x 1024 twice.
   - It is built only while the page draws: a step per frame drawn, and a
     browser stops drawing a page in a background tab and slows it for a
     hidden or covered window. The build pauses there, and goes on when the
@@ -653,6 +656,15 @@ with the same per-channel LUTs and contrast as the 2D view.
   - **Rays step by the voxel size along their own direction**, and a frame
     has a fixed ceiling on its work, so no view of any volume runs long enough
     for the system to reset the GPU.
+  - **A new volume reaches the GPU over several frames**: 64 MB a frame on
+    the desktop, 32 MB in a browser, and it is drawn once all of it is there
+    ("Loading 3D…" until then). Entering 3D with a volume of 768 MB, handing
+    it over took the UI thread a quarter of a second or more in one frame; it
+    now takes under 30 ms a frame, and the picture comes some 0.3 s later.
+    A 4D step to another timepoint refills the volume there in one frame, so
+    the view never shows two timepoints at once. A 4D movie that plays on
+    while a new volume goes up has that one finished first, and the
+    timepoint then on show follows.
 - **Sized to the GPU's real memory.** The same **VRAM limit** applies to 3D
   volumes. FastTIFF measures available VRAM before building the volume and
   uses that figure for all timepoints. Each texture and mip level counts

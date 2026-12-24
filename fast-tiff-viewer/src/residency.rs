@@ -26,7 +26,7 @@
 //! |---|---|
 //! | the frame | the frame's pixels, the overview and the window asked for (each of one frame) |
 //! | which channels are on ([`Revision::enabled`]) | the same three: each is made of the channels that were on |
-//! | the channel layout ([`Revision::layout`]) | everything: the pixels and the window they were cut to, the LUTs, the overview, the window asked for, and the volume, whose GPU memory goes back, with the build of it under way on this thread and the record of a build that failed |
+//! | the channel layout ([`Revision::layout`]) | everything: the pixels and the window they were cut to, the LUTs, the overview, the window asked for, and the volume, whose GPU memory goes back, with the build of it under way on this thread, the upload of it under way, and the record of a build that failed |
 //! | the LUTs | the LUTs |
 //!
 //! A contrast window moves nothing: it goes to the shader with every frame.
@@ -51,7 +51,9 @@ use crate::display::{Display, Revision};
 use crate::roi::{Roi, VramShare};
 use crate::volume::{VolumeBuild, VolumeReduction};
 use crate::window::Overview;
+use scivis_render::pack::PackedVolume;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 /// What one renderer holds of the document on show, and what it is waiting
 /// for. See the [module docs](self).
@@ -297,6 +299,21 @@ pub(crate) struct VolumeResidency {
     /// tell whether an error the renderer reports late is about the volume
     /// still wanted.
     pub(crate) uploaded_generation: Option<u64>,
+    /// A volume built and being handed to the renderer a share a sync, as
+    /// one that needs new textures is (see
+    /// [`VolumeInputs::upload_bytes`](crate::VolumeInputs::upload_bytes)):
+    /// kept until its last share is up, when it is recorded as built. The
+    /// renderer holds part of it meanwhile, and draws none of it. No other
+    /// build lands, nor is another timepoint's asked for, until it is all up
+    /// (see `sync::sync_volume`). Given up with the generation
+    /// ([`given_up`](Self::given_up)): then the renderer's part goes back.
+    pub(crate) uploading: Option<Uploading>,
+    /// Volumes given up while they were being handed over
+    /// ([`uploading`](Self::uploading)), held until the renderer has let go
+    /// of its part of them, which the sync that gives it back does: the last
+    /// to let go of a large one frees it, some tens of milliseconds of the
+    /// thread that does (see `sync::let_go`), so that is not the renderer's.
+    pub(crate) given_up: Vec<Arc<PackedVolume>>,
     /// The `(generation, time)` being built, on the background builder or on
     /// this thread ([`inline`](Self::inline)), so a frontend can tell that a
     /// build is under way. `None` again once the timepoint on show is up,
@@ -341,6 +358,23 @@ pub(crate) struct VolumeResidency {
     release: bool,
 }
 
+/// A volume handed to the renderer a share a sync: see
+/// [`VolumeResidency::uploading`].
+pub(crate) struct Uploading {
+    pub(crate) volume: Arc<PackedVolume>,
+    /// The `(generation, time)` it is a build of.
+    pub(crate) key: (u64, usize),
+}
+
+impl std::fmt::Debug for Uploading {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Uploading")
+            .field("key", &self.key)
+            .field("dims", &self.volume.layout.dims)
+            .finish_non_exhaustive()
+    }
+}
+
 /// A volume build stepped on the sync's own thread: see
 /// [`VolumeResidency::inline`].
 pub(crate) struct InlineBuild {
@@ -378,6 +412,8 @@ impl Default for VolumeResidency {
             generation: next_generation(),
             built_frame: None,
             uploaded_generation: None,
+            uploading: None,
+            given_up: Vec::new(),
             requested: None,
             inline: None,
             failed: None,
@@ -401,23 +437,43 @@ impl VolumeResidency {
         self.layout = Some(layout);
         // The old arrangement of the planes, or another document's: no use to
         // this one, and not drawn in the meantime (a frontend shows its
-        // loading state until the new one lands).
-        self.release |= self.uploaded_generation.take().is_some();
+        // loading state until the new one lands). Part of one handed over
+        // is the renderer's as much as all of one.
+        self.release |= self.holds_volume();
+        self.uploaded_generation = None;
         self.uploaded_dims = None;
         self.rebuild();
         true
     }
 
+    /// Whether the renderer may hold some of a volume this residency
+    /// described: one uploaded, or part of one being uploaded.
+    pub(crate) fn holds_volume(&self) -> bool {
+        self.uploaded_generation.is_some() || self.uploading.is_some()
+    }
+
     /// Build the same volume again, from a fresh plan (a smaller budget, say),
     /// dropping any build in flight, the one on this thread included, and
-    /// forgetting which failed.
+    /// giving up any upload under way, and forgetting which failed. What the
+    /// renderer holds of the upload is the caller's to give back, where the
+    /// renderer has not dropped it already (it has, when it ran out of
+    /// memory).
     pub(crate) fn rebuild(&mut self) {
         self.built_frame = None;
         self.generation = next_generation();
         self.requested = None;
         self.inline = None;
+        self.give_up_upload();
         self.failed = None;
         self.planned = None;
+    }
+
+    /// Give up the upload under way, if one is: kept in
+    /// [`given_up`](Self::given_up) until the renderer has let go of it.
+    pub(crate) fn give_up_upload(&mut self) {
+        if let Some(up) = self.uploading.take() {
+            self.given_up.push(up.volume);
+        }
     }
 
     /// Whether a volume of channel layout `layout` has been uploaded, of some

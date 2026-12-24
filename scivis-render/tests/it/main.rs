@@ -31,5 +31,7 @@ mod markers;
 mod parity;
 #[cfg(feature = "backend-glow")]
 mod scene;
+#[cfg(feature = "backend-glow")]
+mod sliced;
 mod unrolled;
 mod wgsl;
