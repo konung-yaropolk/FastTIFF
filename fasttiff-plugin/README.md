@@ -132,8 +132,9 @@ with nothing written.
 
 `read_plane_f32` gives the file's own values, untouched — that is the one to
 process with. `read_plane_u16` gives what the viewer displays: 8-bit widened,
-signed offset into unsigned, and an `F32` plane (32- or 64-bit, and half
-floats) rescaled through the contrast window.
+signed offset into unsigned, and a plane drawn as floats — `F32`, `U32`,
+`I32` or `F64`: 32- and 64-bit samples, and half floats — rescaled through
+the contrast window.
 
 A plugin that keeps samples as they are rather than computing with them — a
 crop, a subset of the slices, a split into channels — reads the plane in the
@@ -150,13 +151,14 @@ nothing is rounded and each sample is moved once in and once out at its own
 width, where reading float and narrowing back moves it three times. Signed
 samples come in the unsigned lane of their width as their bits — `I16` in
 `U16`, `I32` in `U32` — as a result's planes carry them. FastTIFF reports a
-stack in one of four types: 4- and 8-bit unsigned as `U8` (4-bit palette
+stack in the type that holds its values: 4- and 8-bit unsigned as `U8` (4-bit palette
 indices one to a byte), signed 8-bit as `I16`, which holds every such value,
-16-bit integers as `U16` or `I16`, and 32- and 64-bit samples, integer or
-float, as `F32`. 16-bit (half) floats are `F32` too, which holds every one
-exactly. The contract also names `U32`, `I32` and `F64`, which a result may be
-declared in and FastTIFF writes as they are; it does not report a stack in
-them yet.
+16-bit integers as `U16` or `I16`, 32-bit integers as `U32` or `I32`, 32-bit
+floats as `F32` and doubles as `F64`. 64-bit integers are `F64` too, exact to
+2^53. 16-bit (half) floats are `F32`, which holds every one exactly. A plugin
+built against a minor before 10, which does not know `U32`, `I32` or `F64`,
+is told `F32` for those stacks, as before, and reads them as `f32`; a result
+may be declared in any of them, and FastTIFF writes it as it is.
 
 `f32` holds integers exactly only up to 2^24, so a 32-bit integer stack's
 `read_plane_f32` rounds 16 777 217 to 16 777 216. `read_plane_f64` gives the
@@ -259,7 +261,11 @@ without `f32`'s rounding, behind `HostContext::read_plane_f64_into` and
 is all such a host can give. `check_plane` asks whether a plane can be read
 before a buffer is allocated for it, behind `HostContext::check_plane`; an
 older host cannot tell, and the read itself refuses. An older host refuses a
-result declared in one of the new types, naming it.
+result declared in one of the new types, naming it. FastTIFF reports a stack
+in the new types only to a plugin registered at 1.10 or later; one built
+before is told `F32`, as it always was, and its native read is `f32`. A
+plugin of 1.10 that computes in `f32` should declare its result `F32` for
+such a stack: `f32` has rounded what an `I32` would promise.
 
 Minor 1.9 added `FtHost::read_plane_native`: a plane
 in the stack's own sample type, behind `HostContext::read_plane_native` and

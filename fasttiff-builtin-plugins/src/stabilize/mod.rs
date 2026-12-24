@@ -228,8 +228,12 @@ impl Plugin for Stabilize {
         //   them — by at most half a sample step. suite2p does the same: its own
         //   `reg_tif` output is `int16`, not float.
         //
-        // A float source stays float, having nothing to round to.
-        let store = Store::of(info.pixel_type);
+        // A float source stays float, having nothing to round to. A source of
+        // 32-bit integers or doubles comes back as 32-bit floats: the frames
+        // are read as `f32`, which rounds them, and an exact-looking `I32` of
+        // rounded values would be worse than the floats they are
+        // ([`Store::for_compute`]).
+        let store = Store::for_compute(info.pixel_type);
         let mut writer = Writer {
             store,
             stored: Stored::default(),

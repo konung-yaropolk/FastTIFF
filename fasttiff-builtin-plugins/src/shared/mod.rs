@@ -171,14 +171,15 @@ pub(crate) fn target(params: &Params) -> StreamTarget {
 ///   on as it came ([`push_native`](Self::push_native)): each sample is read
 ///   once and written once, at its own width, and nothing is rounded.
 /// - One that computes — an inversion, a registration, a deconvolution —
-///   reads `f32`, works on it, and stores what it made at the source's width
-///   through [`encode`](Self::encode) or [`plane`](Self::plane): rounded and
-///   clamped by the plugin contract's one narrowing,
-///   [`NativeMut::narrow_from`], the one a host narrows with as well, so a
-///   value is stored the same whoever stores it. Into the 32-bit integer and
-///   double widths that is [`NativeMut::narrow_from_f64`] of the value
-///   widened, the same rule, exact for every value it is given; what an `f32`
-///   could not hold is lost before the store sees it.
+///   reads `f32`, works on it, and stores what it made through
+///   [`encode`](Self::encode) or [`plane`](Self::plane), in the store
+///   [`for_compute`](Self::for_compute) picks: the source's width where an
+///   `f32` holds every value of it, rounded and clamped by the plugin
+///   contract's one narrowing, [`NativeMut::narrow_from`], the one a host
+///   narrows with as well, so a value is stored the same whoever stores it;
+///   and `F32` for 32-bit integers and doubles, whose values the `f32` read
+///   has already rounded. Stored back in an `I32` they would look exact and
+///   not be.
 #[cfg(feature = "_shared-store")]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Store {
@@ -205,6 +206,19 @@ impl Store {
         }
     }
 
+    /// The store for a tool that computes in `f32`: the source's own type
+    /// where an `f32` holds every value of it — `U8`, `U16`, `I16` and `F32`
+    /// — and `F32` for `U32`, `I32` and `F64`, whose values past 2^24 (or past
+    /// a double's seventh digit) the tool's `f32` read rounded. Its result is
+    /// then the values it computed, in the type they are in, rather than
+    /// those values in a type that promises the file's precision.
+    pub(crate) fn for_compute(source: PixelType) -> Self {
+        match source {
+            PixelType::U32 | PixelType::I32 | PixelType::F64 => Store::F32,
+            other => Store::of(other),
+        }
+    }
+
     pub(crate) fn pixel_type(self) -> PixelType {
         match self {
             Store::U8 => PixelType::U8,
@@ -219,8 +233,9 @@ impl Store {
 
     /// The range a sample of this width can hold, for the tools that need one.
     /// `None` for float, which has no range of its own to invert about. The
-    /// 32-bit integer ranges are the nearest `f32`s to their ends, the
-    /// tools that ask computing in `f32`.
+    /// 32-bit integer ranges are the nearest `f32`s to their ends; a tool
+    /// computing in `f32` stores such a stack as `F32`
+    /// ([`for_compute`](Self::for_compute)), and so does not ask.
     ///
     /// `Filters > Invert` is the only one that needs it, and can be compiled
     /// out — hence the conditional allow rather than a plain one, so that the

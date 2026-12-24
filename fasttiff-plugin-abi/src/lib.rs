@@ -540,6 +540,9 @@ pub struct FtImageInfo {
     pub channels: u64,
     pub slices: u64,
     pub frames: u64,
+    /// The stack's sample type, among those of the minor the plugin
+    /// registered at ([`FtRegistrar::plugin_abi_minor`]): one added later is
+    /// reported as `F32`, which is how the plane reads then give it.
     pub pixel_type: FtPixelType,
     pub _pad: u32,
 }
@@ -1289,7 +1292,12 @@ pub struct FtRegistrar {
     /// not use fields the host does not have.
     pub host_abi_minor: u32,
     pub ctx: *mut c_void,
-    /// The plugin's ABI minor version, written by the plugin.
+    /// The plugin's ABI minor version, written by the plugin. What the host
+    /// tells it is held to this minor: a stack whose [`FtPixelType`] came in
+    /// a later minor is reported to it as `F32`, and read as `f32`, its
+    /// native read included. A plugin that writes nothing here is held to
+    /// minor 0. `fasttiff-plugin`'s registrations write the minor they were
+    /// built against.
     pub plugin_abi_minor: u32,
     pub _pad: u32,
     pub add_plugin: unsafe extern "C" fn(ctx: *mut c_void, desc: *const FtPluginDesc) -> FtStatus,

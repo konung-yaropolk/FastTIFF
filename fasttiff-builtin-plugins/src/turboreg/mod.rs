@@ -219,7 +219,9 @@ impl Plugin for TurboReg {
         // moved plane to the host as soon as it exists. The result is the
         // recording's size, and it is never held: the host writes each plane
         // into the result's file and the next one reuses the buffer.
-        let store = Store::of(info.pixel_type);
+        // The source's width, or `F32` for 32-bit integers and doubles, whose
+        // frames the `f32` reads below round ([`Store::for_compute`]).
+        let store = Store::for_compute(info.pixel_type);
         let spec = ImageSpec {
             width: width as u32,
             height: height as u32,

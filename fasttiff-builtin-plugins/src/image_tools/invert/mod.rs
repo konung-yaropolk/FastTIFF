@@ -27,6 +27,11 @@
 //! maximum, then `min + max - v`. Global rather than per-plane, for the
 //! comparability reason above, and said in the log — unlike the integer cases,
 //! the mapping depends on the file.
+//!
+//! A stack of 32-bit integers or doubles is inverted as float, the same way:
+//! the inversion is computed in `f32`, which rounds such values, so the result
+//! is `F32` rather than rounded values stored in a type that promises the
+//! file's precision.
 
 use fasttiff_plugin_api::{
     HostContext, HostContextExt, ImageSpec, ImageStream, Outcome, ParamDecl, Params, Plane, Plugin,
@@ -64,7 +69,9 @@ impl Plugin for Invert {
         let channels = info.channels.max(1);
         let slices = info.slices.max(1);
         let frames = info.frames.max(1);
-        let store = Store::of(info.pixel_type);
+        // In `f32`, so a 32-bit integer or double stack comes back `F32`:
+        // its values are rounded before they are inverted.
+        let store = Store::for_compute(info.pixel_type);
         let n_planes = channels * slices * frames;
 
         // Integer widths bring their range with them. Float does not, so it is

@@ -185,6 +185,30 @@ fn only_float_has_no_range_of_its_own() {
     }
 }
 
+/// A tool computing in `f32` keeps the source's width where `f32` holds every
+/// value of it, and stores 32-bit integers and doubles, which its read has
+/// rounded, as `F32`; a tool moving samples keeps every type.
+#[test]
+fn a_computed_result_is_stored_in_a_type_that_holds_what_was_computed() {
+    use PixelType::*;
+    for (source, computed) in [
+        (U8, U8),
+        (U16, U16),
+        (I16, I16),
+        (F32, F32),
+        (U32, F32),
+        (I32, F32),
+        (F64, F32),
+    ] {
+        assert_eq!(
+            Store::for_compute(source).pixel_type(),
+            computed,
+            "{source:?}"
+        );
+        assert_eq!(Store::of(source).pixel_type(), source, "{source:?}");
+    }
+}
+
 // ----------------------------------------------------------- where it goes
 //
 // The checkbox is compiled for the plugins that offer it (`_shared-deliver`),

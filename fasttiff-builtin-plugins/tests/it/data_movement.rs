@@ -162,7 +162,7 @@ fn every_file() -> Vec<(String, Vec<u8>)> {
 /// counts the plane reads asked of it and answers the native read either by
 /// passing it on or — `native` false — as a host without one does, which is
 /// [`HostContext::read_plane_native`]'s provided answer: the plane read as
-/// `f32` and narrowed.
+/// `f32` and narrowed, or for 32-bit integers and doubles read as `f64`.
 struct Probe {
     inner: StackHost,
     native: bool,
@@ -216,6 +216,11 @@ impl HostContext for Probe {
         }
         let image = self.image();
         out.fits(&image, p)?;
+        if out.is_wide() {
+            let mut values = vec![0.0; out.len()];
+            self.inner.read_plane_f64_into(p, &mut values)?;
+            return out.narrow_from_f64(image.pixel_type, &values);
+        }
         let mut values = vec![0.0; out.len()];
         self.inner.read_plane_f32_into(p, &mut values)?;
         out.narrow_from(image.pixel_type, &values)
@@ -416,6 +421,8 @@ fn cases(doc: &Document) -> Vec<(&'static str, &'static str, Params, Option<Roi>
 struct Found {
     /// What went wrong live.
     wrong: Vec<String>,
+    /// The cases whose native run read planes as `f32`, and how many.
+    read_f32: Vec<String>,
     /// How many results were made, by the type of the stack they were made
     /// from.
     made: std::collections::BTreeMap<String, usize>,
@@ -452,12 +459,12 @@ fn check_file(reg: &mut Registry, name: &str, bytes: &[u8], found: &mut Found) -
         let ((narrowed, _), _) = run(false);
         if native != narrowed {
             found.wrong.push(format!(
-                "{name}, {label}: not what reading f32 and narrowing gives"
+                "{name}, {label}: not what reading the file's units and narrowing gives"
             ));
         }
         if f32_reads != 0 {
             found
-                .wrong
+                .read_f32
                 .push(format!("{name}, {label}: read {f32_reads} plane(s) as f32"));
         }
         *found.made.entry(ty.clone()).or_default() += made;
@@ -472,7 +479,14 @@ fn check_file(reg: &mut Registry, name: &str, bytes: &[u8], found: &mut Found) -
 /// 25g's tree (df3ab01), where these tools read `f32` and narrowed. The
 /// `tff_f16_*` and `tff_f64_*` rows came at B1, from B1's tree: half floats
 /// were refused before, and are `F32` stacks now, whose values the tools
-/// move unrounded.
+/// move unrounded. The rows of 32-bit integer and double stacks — the
+/// `tff_i32_*`, `tff_u32_*` and `tff_f64_*` fixtures and the synthetic `U32`
+/// ones — were taken again when those stacks came to be reported in their
+/// own types rather than as `F32`: a result is now stored in the source's
+/// type, so the type its digest hashes changed. Its values did not: with
+/// those three types hashed as `F32`, every row hashed as it did before. The
+/// rows they replaced are kept, as what a tool built before the wide types
+/// must still make ([`DIGESTS_BEFORE_THE_WIDE_TYPES`]).
 const DIGESTS: &[(&str, u64)] = &[
     ("fixtures/ij_u16_spp1_p6_hyperstack.tif", 0x6009dbf7bd224fa9),
     ("fixtures/pil_u16_spp1_p1_lzw.tif", 0x1cb02c84c8a6787a),
@@ -494,15 +508,15 @@ const DIGESTS: &[(&str, u64)] = &[
         0xf83f995db73e770d,
     ),
     ("fixtures/tff_f32_spp1_p2_zip-pred3.tif", 0xbe14850c4dacbeee),
-    ("fixtures/tff_f64_spp1_p2_none-le.tif", 0xd3e11934d46efad8),
+    ("fixtures/tff_f64_spp1_p2_none-le.tif", 0x43f4371a3c9c107d),
     (
         "fixtures/tff_f64_spp1_p2_zip-pred3-be.tif",
-        0xaef3e6ee81f47067,
+        0xe12e9a68978d8344,
     ),
     ("fixtures/tff_i16_spp1_p2_lzw-pred2.tif", 0x85a1b39a8be08ec3),
     ("fixtures/tff_i16_spp1_p2_none-be.tif", 0xf7f27b75fc414253),
     ("fixtures/tff_i16_spp1_p2_none-le.tif", 0x02eb03956c8cd440),
-    ("fixtures/tff_i32_spp1_p2_none-le.tif", 0xc9e6e81595ff0b67),
+    ("fixtures/tff_i32_spp1_p2_none-le.tif", 0xe3b955a3fe189f96),
     ("fixtures/tff_i8_spp1_p2_none-le.tif", 0xf23be5e049824175),
     ("fixtures/tff_u16_spp1_p1_tiled.tif", 0xe48566d07d17608d),
     (
@@ -525,8 +539,8 @@ const DIGESTS: &[(&str, u64)] = &[
         0x0a2b95233194019f,
     ),
     ("fixtures/tff_u16_spp4_p1_cmyk.tif", 0xe2fef4680fbe6a22),
-    ("fixtures/tff_u32_spp1_p2_none-le.tif", 0x6bf102edace0a161),
-    ("fixtures/tff_u32_spp1_p2_zip-pred2.tif", 0x9f45988871f622e5),
+    ("fixtures/tff_u32_spp1_p2_none-le.tif", 0xdfdd5756087fd97c),
+    ("fixtures/tff_u32_spp1_p2_zip-pred2.tif", 0xad91d09eb01836ae),
     ("fixtures/tff_u8_spp1_p2_none-le.tif", 0x144b5d0bff400766),
     ("fixtures/tff_u8_spp1_p2_zip-pred2.tif", 0x277786843cfb9471),
     (
@@ -625,14 +639,14 @@ const DIGESTS: &[(&str, u64)] = &[
     ("synthetic/I16 rgb LZW+pred rps3", 0xe94b98057d246bdc),
     ("synthetic/I16 rgb planar none", 0x49978bb092d4a527),
     ("synthetic/I16 rgb planar LZW+pred rps3", 0x087931ae2df8a7ab),
-    ("synthetic/U32 2ch 4D none", 0x7a6efdb3a07f2f05),
-    ("synthetic/U32 2ch 4D LZW+pred rps3", 0x34981b0d6322d35f),
-    ("synthetic/U32 movie none", 0xad22000fc05a6598),
-    ("synthetic/U32 movie LZW+pred rps3", 0x5bbf0628cf17ea42),
-    ("synthetic/U32 rgb none", 0x6f8aed16b49f811a),
-    ("synthetic/U32 rgb LZW+pred rps3", 0xee4d901731769de2),
-    ("synthetic/U32 rgb planar none", 0x96992a8201d58469),
-    ("synthetic/U32 rgb planar LZW+pred rps3", 0x7e887d107435829b),
+    ("synthetic/U32 2ch 4D none", 0xfb5e3fcdf06bad51),
+    ("synthetic/U32 2ch 4D LZW+pred rps3", 0xfe44de0021bcb04e),
+    ("synthetic/U32 movie none", 0x4b45a59b09716e17),
+    ("synthetic/U32 movie LZW+pred rps3", 0x32e51a24f1ea94ba),
+    ("synthetic/U32 rgb none", 0x834ca295d274df2e),
+    ("synthetic/U32 rgb LZW+pred rps3", 0x7e6965e89c99ae82),
+    ("synthetic/U32 rgb planar none", 0xca9a4f91acb50883),
+    ("synthetic/U32 rgb planar LZW+pred rps3", 0x2548e8cdae96eaa6),
     ("synthetic/F32 2ch 4D none", 0xd85e89a5067eea71),
     ("synthetic/F32 2ch 4D LZW+pred rps3", 0xdac99c401ce81ec8),
     ("synthetic/F32 movie none", 0xb6c6d6973c2bf73d),
@@ -670,6 +684,7 @@ fn the_tools_that_move_samples_give_what_they_gave_reading_f32() {
         );
     }
     assert!(found.wrong.is_empty(), "{}", found.wrong.join("\n"));
+    assert!(found.read_f32.is_empty(), "{}", found.read_f32.join("\n"));
     // Not vacuous: every type made results, many times over.
     for ty in ["U8", "U16", "I16", "F32"] {
         assert!(
@@ -690,6 +705,106 @@ fn the_tools_that_move_samples_give_what_they_gave_reading_f32() {
     assert!(
         unchecked.is_empty(),
         "stored answers no file was checked against: {unchecked:?}"
+    );
+}
+
+/// The rows of [`DIGESTS`] for the stacks of 32-bit integers and doubles as
+/// they were before a plugin was told those types: `F32` stacks then, and
+/// what the tools made of them `F32` results of the `f32` reads. A tool built
+/// before the wide types is still told so, and must still make exactly that
+/// ([`a_tool_built_before_the_wide_types_makes_what_it_made`]).
+const DIGESTS_BEFORE_THE_WIDE_TYPES: &[(&str, u64)] = &[
+    ("fixtures/tff_f64_spp1_p2_none-le.tif", 0xd3e11934d46efad8),
+    (
+        "fixtures/tff_f64_spp1_p2_zip-pred3-be.tif",
+        0xaef3e6ee81f47067,
+    ),
+    ("fixtures/tff_i32_spp1_p2_none-le.tif", 0xc9e6e81595ff0b67),
+    ("fixtures/tff_u32_spp1_p2_none-le.tif", 0x6bf102edace0a161),
+    ("fixtures/tff_u32_spp1_p2_zip-pred2.tif", 0x9f45988871f622e5),
+    ("synthetic/U32 2ch 4D none", 0x7a6efdb3a07f2f05),
+    ("synthetic/U32 2ch 4D LZW+pred rps3", 0x34981b0d6322d35f),
+    ("synthetic/U32 movie none", 0xad22000fc05a6598),
+    ("synthetic/U32 movie LZW+pred rps3", 0x5bbf0628cf17ea42),
+    ("synthetic/U32 rgb none", 0x6f8aed16b49f811a),
+    ("synthetic/U32 rgb LZW+pred rps3", 0xee4d901731769de2),
+    ("synthetic/U32 rgb planar none", 0x96992a8201d58469),
+    ("synthetic/U32 rgb planar LZW+pred rps3", 0x7e887d107435829b),
+];
+
+/// The six tools [`cases`] runs, registered as a library built against ABI
+/// minor 9, the last before the wide types, would register them: through the
+/// same registration, its minor then written back to 9.
+unsafe extern "C" fn tools_of_minor_9(
+    reg: *mut fasttiff_plugin::abi::FtRegistrar,
+) -> fasttiff_plugin::abi::FtStatus {
+    use fasttiff_plugin::{abi::FtStatus, register_plugin};
+    // SAFETY: the registrar the host handed this call.
+    let reg = unsafe { &mut *reg };
+    for st in [
+        register_plugin::<builtin::Crop>(reg),
+        register_plugin::<builtin::SliceKeeper>(reg),
+        register_plugin::<builtin::SliceRemover>(reg),
+        register_plugin::<builtin::SliceOrderInvert>(reg),
+        register_plugin::<builtin::SplitChannels>(reg),
+        register_plugin::<builtin::SplitStack>(reg),
+    ] {
+        if st != FtStatus::Ok {
+            return st;
+        }
+    }
+    reg.plugin_abi_minor = 9;
+    FtStatus::Ok
+}
+
+/// A tool built before the wide types, told `F32` for a stack of 32-bit
+/// integers or doubles, makes exactly what the tools made when every plugin
+/// was told so: on every such file and case, the digests taken then. Its
+/// native read is the plane's `f32` values, which is what a host answers an
+/// `F32` read with — so it reads `f32` planes, as it did.
+#[test]
+fn a_tool_built_before_the_wide_types_makes_what_it_made() {
+    // SAFETY: the registration is this test binary's own, linked into it for
+    // its whole life.
+    let loaded = unsafe {
+        fast_tiff_viewer::plugins::library::register_from(
+            tools_of_minor_9,
+            Path::new("minor-9-tools.dll"),
+        )
+    }
+    .expect("registers");
+    let mut reg = Registry::empty();
+    for p in loaded.plugins {
+        assert_eq!(p.plugin_abi_minor(), 9);
+        assert!(reg.add_loaded(p, fast_tiff_viewer::plugins::Origin::Library));
+    }
+    let files: Vec<(String, Vec<u8>)> = every_file()
+        .into_iter()
+        .filter(|(name, _)| DIGESTS_BEFORE_THE_WIDE_TYPES.iter().any(|(n, _)| n == name))
+        .collect();
+    assert_eq!(
+        files.len(),
+        DIGESTS_BEFORE_THE_WIDE_TYPES.len(),
+        "a file of a stored answer is missing"
+    );
+    let mut found = Found::default();
+    for (name, bytes) in &files {
+        let digest = check_file(&mut reg, name, bytes, &mut found);
+        let want = DIGESTS_BEFORE_THE_WIDE_TYPES
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|&(_, d)| d);
+        assert_eq!(want, Some(digest), "{name}: not what it made before");
+    }
+    assert!(found.wrong.is_empty(), "{}", found.wrong.join("\n"));
+    assert!(
+        !found.read_f32.is_empty(),
+        "a tool of minor 9 read no f32 plane: it was given the stacks' own samples"
+    );
+    assert!(
+        found.made.get("U32").is_some_and(|&n| n > 30),
+        "too few results from U32 stacks: {:?}",
+        found.made
     );
 }
 
@@ -774,4 +889,170 @@ fn crop_and_keep_slices_of_a_signed_stack_keep_its_negatives_bit_for_bit() {
         assert!(negative(&cropped) > 0, "{name}: no negative sample cropped");
         assert!(negative(&kept) > 0, "{name}: no negative sample kept");
     }
+}
+
+/// Every plane of `doc`, in `xyczt` order, read in the stack's own type, as
+/// the bytes of its lane, and that type.
+fn native_planes(doc: &Document) -> (fasttiff_plugin_api::PixelType, Vec<Vec<u8>>) {
+    let mut host = StackHost::new(doc, describe_view(doc, 0, false, VIEW));
+    let info = host.image();
+    let mut buf = fasttiff_plugin_api::NativeBuf::new();
+    let mut planes = Vec::new();
+    for t in 0..info.frames {
+        for z in 0..info.slices {
+            for c in 0..info.channels {
+                let plane = host
+                    .read_plane_native_buf(Plane::new(c, z, t), &mut buf)
+                    .unwrap();
+                let bytes = match plane {
+                    PlaneRef::U8(s) => s.to_vec(),
+                    PlaneRef::U16(s) => s.iter().flat_map(|v| v.to_ne_bytes()).collect(),
+                    PlaneRef::F32(s) => s.iter().flat_map(|v| v.to_ne_bytes()).collect(),
+                    PlaneRef::U32(s) => s.iter().flat_map(|v| v.to_ne_bytes()).collect(),
+                    PlaneRef::F64(s) => s.iter().flat_map(|v| v.to_ne_bytes()).collect(),
+                };
+                planes.push(bytes);
+            }
+        }
+    }
+    (info.pixel_type, planes)
+}
+
+/// A two-plane 5 x 3 stack of 32-bit integers or doubles holding what `f32`
+/// cannot: 2^24 + 1 and the ends of the range, a double's last digits, and
+/// a `NaN` with a payload.
+fn wide_stack(st: SampleType, lzw: bool) -> Vec<u8> {
+    let (w, h) = (5u32, 3u32);
+    let n = (w * h) as usize;
+    let mut opts = WriterOptions::new(w, h, st).metadata(StackMetaWrite::new(1, 1));
+    if lzw {
+        opts = opts
+            .compression(Compression::Lzw)
+            .predictor(true)
+            .rows_per_strip(2);
+    }
+    let mut wr = TiffWriter::new(std::io::Cursor::new(Vec::new()), opts).unwrap();
+    for f in 0..2u32 {
+        let bytes: Vec<u8> = (0..n as u32)
+            .flat_map(|i| {
+                let k = i + 100 * f;
+                match st {
+                    SampleType::I32 => {
+                        let v = match i {
+                            0 => i32::MIN,
+                            1 => i32::MAX,
+                            2 => 16_777_217,
+                            3 => -16_777_217,
+                            _ => (k as i32 - 7) * 2_000_003,
+                        };
+                        v.to_le_bytes().to_vec()
+                    }
+                    SampleType::U32 => {
+                        let v = match i {
+                            0 => u32::MAX,
+                            1 => 16_777_217,
+                            _ => k.wrapping_mul(2_654_435_761),
+                        };
+                        v.to_le_bytes().to_vec()
+                    }
+                    _ => {
+                        let v = match i {
+                            0 => f64::from_bits(0x7ff8_0000_dead_beef),
+                            1 => -0.0,
+                            2 => 16_777_217.5,
+                            _ => 0.1 * k as f64 - 1e-300,
+                        };
+                        v.to_le_bytes().to_vec()
+                    }
+                }
+            })
+            .collect();
+        wr.write_frame_bytes(&bytes).unwrap();
+    }
+    wr.finish().unwrap().into_inner()
+}
+
+/// Crop and Slice Keeper of stacks of 32-bit integers, signed and not, and of
+/// doubles — fixtures and synthetic stacks holding what `f32` cannot, little-
+/// and big-endian, uncompressed and compressed — run through the boundary as
+/// the app runs them, reading no `f32` plane: what reopens is the source's
+/// type and its stored samples, bit for bit. These stacks were `F32` to a
+/// plugin, and came back as floats with 16 777 217 made 16 777 216.
+#[test]
+fn crop_and_keep_slices_of_a_wide_stack_keep_its_stored_samples() {
+    use fasttiff_plugin_api::PixelType;
+    let mut reg = Registry::new(builtin::register);
+    let mut files: Vec<(String, Vec<u8>)> = [
+        "tff_i32_spp1_p2_none-le.tif",
+        "tff_u32_spp1_p2_none-le.tif",
+        "tff_u32_spp1_p2_zip-pred2.tif",
+        "tff_f64_spp1_p2_none-le.tif",
+        "tff_f64_spp1_p2_zip-pred3-be.tif",
+    ]
+    .iter()
+    .map(|name| {
+        let bytes = std::fs::read(lib_dir("tests/fixtures").join(name)).unwrap();
+        (name.to_string(), bytes)
+    })
+    .collect();
+    for st in [SampleType::I32, SampleType::U32, SampleType::F64] {
+        for lzw in [false, true] {
+            files.push((format!("{st:?} lzw {lzw}"), wide_stack(st, lzw)));
+        }
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    for (name, bytes) in &files {
+        let doc = Document::from_bytes(bytes.clone(), PathBuf::from(name), false).unwrap();
+        let (ty, source) = native_planes(&doc);
+        assert!(
+            matches!(ty, PixelType::I32 | PixelType::U32 | PixelType::F64),
+            "{name}: {ty:?}"
+        );
+        seen.insert(format!("{ty:?}"));
+        assert_eq!(source.len(), 2, "{name}: two planes");
+        let info = StackHost::new(&doc, describe_view(&doc, 0, false, VIEW)).image();
+        let (w, h) = (info.width as usize, info.height as usize);
+        let bytes_per = ty.bytes();
+        let rect = Roi::rect(1, 1, info.width - 2, info.height - 1).expect("a rectangle");
+        let mut run = |id: &str, params: &Params, rect: Option<Roi>| {
+            let mut host = Probe::new(&doc, true, rect);
+            let index = reg.find(id).unwrap();
+            let out = reg.get_mut(index).unwrap().plugin.run(&mut host, params);
+            assert!(
+                matches!(out, Ok(Outcome::Streamed { .. })),
+                "{name} {id}: {out:?}"
+            );
+            assert_eq!(host.f32_reads, 0, "{name} {id} read f32");
+            let result = host.inner.take_result().unwrap().unwrap();
+            let reopened = Document::from_bytes(
+                result.bytes().unwrap().to_vec(),
+                name.as_str().into(),
+                false,
+            )
+            .unwrap();
+            native_planes(&reopened)
+        };
+
+        let (cropped_ty, cropped) = run("dev.fasttiff.crop", &Params::new(), Some(rect));
+        assert_eq!(cropped_ty, ty, "{name}: cropped into another type");
+        assert_eq!(cropped.len(), 2, "{name}: every plane cropped");
+        for (plane, whole) in cropped.iter().zip(&source) {
+            let want: Vec<u8> = whole
+                .chunks_exact(w * bytes_per)
+                .skip(1)
+                .flat_map(|row| row[bytes_per..(w - 1) * bytes_per].iter().copied())
+                .collect();
+            assert_eq!(want.len(), (w - 2) * (h - 1) * bytes_per);
+            assert_eq!(plane, &want, "{name}: cropped");
+        }
+
+        let mut keep = Params::new();
+        keep.set("axis", ParamValue::Choice(0));
+        keep.set("first", ParamValue::Int(2));
+        keep.set("last", ParamValue::Int(2));
+        let (kept_ty, kept) = run("dev.fasttiff.stacktools.keeper", &keep, None);
+        assert_eq!(kept_ty, ty, "{name}: kept in another type");
+        assert_eq!(kept, source[1..], "{name}: kept");
+    }
+    assert_eq!(seen.len(), 3, "every wide type: {seen:?}");
 }

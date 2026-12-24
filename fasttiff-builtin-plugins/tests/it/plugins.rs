@@ -187,6 +187,54 @@ fn planes_f32(r: &ImageResult) -> Vec<&Vec<f32>> {
         .collect()
 }
 
+/// Run the built-in `id` as the app runs it: from the registry, so across
+/// the C boundary, told what a plugin of its ABI minor is told.
+fn run_installed(id: &str, h: &mut StackHost, params: &Params) -> Result<Outcome, PluginError> {
+    let mut reg = fast_tiff_viewer::plugins::Registry::new(builtin::register);
+    let i = reg
+        .find(id)
+        .unwrap_or_else(|| panic!("{id} is not installed"));
+    reg.get_mut(i).unwrap().plugin.run(h, params)
+}
+
+/// `planes` of 32-bit integers, `w` x `h`, written as a real TIFF with
+/// `slices` slices and opened: a stack a plugin is told is `I32`.
+fn i32_stack(w: u32, h: u32, slices: usize, planes: &[Vec<i32>]) -> Document {
+    let opts = WriterOptions::new(w, h, SampleType::I32).metadata(StackMetaWrite::new(1, slices));
+    let mut wr = TiffWriter::new(Cursor::new(Vec::new()), opts).unwrap();
+    for plane in planes {
+        // Little-endian, which is what `write_frame_bytes` takes.
+        let bytes: Vec<u8> = plane.iter().flat_map(|v| v.to_le_bytes()).collect();
+        wr.write_frame_bytes(&bytes).unwrap();
+    }
+    let bytes = wr.finish().unwrap().into_inner();
+    let s = Document::from_bytes(bytes, "wide.tif".into(), false).expect("open");
+    assert_eq!(host(&s, 0).image().pixel_type, PixelType::I32);
+    s
+}
+
+/// What a tool computing in `f32` makes of a 32-bit integer stack: a result
+/// declared `F32`, every plane of it in the `F32` lane. Not the `f32` values
+/// it computed with stored back in an `I32`, which looks exact and is not:
+/// 16 777 217 is read as 16 777 216.
+fn assert_float_result(out: &ImageResult, tool: &str) {
+    out.validate()
+        .unwrap_or_else(|e| panic!("{tool}: the result's shape must be valid: {e}"));
+    assert_eq!(
+        out.pixel_type,
+        PixelType::F32,
+        "{tool}: a 32-bit integer stack came back as {:?}",
+        out.pixel_type
+    );
+    for (i, plane) in out.planes.iter().enumerate() {
+        assert!(
+            matches!(plane, PlaneData::F32(_)),
+            "{tool}: plane {i} is {:?}",
+            plane.pixel_type()
+        );
+    }
+}
+
 /// The whole point of file-plane addressing: every (c, z, t) must reach its own
 /// plane, including the channels past the renderer's six-slot display cap.
 #[test]
@@ -722,6 +770,36 @@ fn invert_runs_on_an_8_bit_stack() {
         PlaneData::U8(v) => assert_eq!(v, &vec![255u8, 170, 85, 0]),
         other => panic!("expected u8 planes, got {:?}", other.pixel_type()),
     }
+}
+
+/// A 32-bit integer stack, reported to a plugin as `I32`, is inverted as float
+/// and comes back `F32`, as it did when it was reported `F32`: about its
+/// measured range, the values the `f32` read gives. Stored back as `I32` they
+/// would look exact and not be — 16 777 217 is read as 16 777 216 — and the
+/// type's range, which reflects about -1/2, would move an ordinary image
+/// past two billion.
+#[test]
+fn invert_of_a_32_bit_integer_stack_is_float() {
+    let samples: [i32; 4] = [-5, 0, 1_000, 16_777_217];
+    let opts = WriterOptions::new(2, 2, SampleType::I32).metadata(StackMetaWrite::new(1, 1));
+    let mut w = TiffWriter::new(Cursor::new(Vec::new()), opts).unwrap();
+    let raw: Vec<u8> = samples.iter().flat_map(|v| v.to_le_bytes()).collect();
+    w.write_frame_bytes(&raw).unwrap();
+    let bytes = w.finish().unwrap().into_inner();
+    let s = Document::from_bytes(bytes, "wide.tif".into(), false).unwrap();
+
+    let mut h = host(&s, 0);
+    assert_eq!(h.image().pixel_type, PixelType::I32);
+    let mut p = builtin::Invert;
+    let decls = p.params(&h);
+    let Outcome::NewDocument(img) = p.run(&mut h, &Params::defaults(&decls)).unwrap() else {
+        panic!("Invert should open a document")
+    };
+    img.validate().unwrap();
+    assert_eq!(img.pixel_type, PixelType::F32);
+    let (lo, hi) = (-5.0f32, 16_777_217i32 as f32);
+    let want: Vec<f32> = samples.iter().map(|&v| lo + hi - v as f32).collect();
+    assert_eq!(planes_f32(&img)[0], &want);
 }
 
 /// The borrow shortcut in `read_plane_f32` must produce the same numbers as the
@@ -1564,6 +1642,54 @@ fn stabilize_keeps_signed_samples_signed() {
     }
 }
 
+/// A recording of 32-bit integers is registered in `f32`, which rounds its
+/// values past 2^24, and comes back as 32-bit floats: the values the
+/// registration moved, in the type they are in. The frames do not move, and
+/// under suite2p's own edges a rigid run is a roll, so every frame holds
+/// exactly its samples' `f32` values, in some order — 16 777 217 as
+/// 16 777 216.
+#[test]
+fn stabilize_gives_a_32_bit_integer_recording_back_as_float() {
+    let (ly, lx) = (64u32, 64u32);
+    let frame: Vec<i32> = (0..ly * lx)
+        .map(|i| {
+            let (y, x) = ((i / lx) as f32, (i % lx) as f32);
+            let mut v = 0.0f32;
+            for (cy, cx, amp) in [(20.0f32, 24.0f32, 4000.0f32), (40.0, 44.0, 2500.0)] {
+                let d2 = ((y - cy).powi(2) + (x - cx).powi(2)) / 8.0;
+                v += amp * (-d2).exp();
+            }
+            16_777_217 + v as i32
+        })
+        .collect();
+    assert!(frame.contains(&16_777_217), "the fixture holds 2^24 + 1");
+    let s = i32_stack(lx, ly, 1, &vec![frame.clone(); 4]);
+
+    let mut h = host(&s, 0);
+    let mut params = Params::new();
+    params.set("spatial_taper", ParamValue::Float(5.0));
+    params.set("maxregshift", ParamValue::Float(0.3));
+    params.set("nonrigid", ParamValue::Bool(false));
+    params.set(
+        "edges",
+        edges(&builtin::Stabilize, &s, "Algorithm's raw output"),
+    );
+    let Outcome::NewDocument(out) =
+        run_installed("dev.fasttiff.stabilize", &mut h, &params).expect("run")
+    else {
+        panic!("expected a document");
+    };
+    assert_float_result(&out, "suite2p stabilization");
+    assert_eq!(out.frames, 4);
+    let mut want: Vec<f32> = frame.iter().map(|&v| v as f32).collect();
+    want.sort_by(f32::total_cmp);
+    for (t, plane) in planes_f32(&out).iter().enumerate() {
+        let mut got = plane.to_vec();
+        got.sort_by(f32::total_cmp);
+        assert!(got == want, "frame {t}: not its samples' f32 values");
+    }
+}
+
 // ------------------------------------------------ TurboReg stabilization
 
 /// A smooth texture drifting by known sub-pixel amounts, one frame per step.
@@ -1820,6 +1946,45 @@ fn turboreg_on_the_gpu_matches_the_cpu_or_says_why_not() {
             assert!(e.to_string().contains("CPU backend"), "{e}");
         }
     }
+}
+
+/// A recording of 32-bit integers is registered in `f32`, which rounds its
+/// values past 2^24, and comes back as 32-bit floats rather than as those
+/// values stored in an `I32` that looks exact. The frames do not move, so
+/// what comes back is where it was, give or take the interpolation's
+/// rounding: an `f32` step or two, which are 2 apart up here.
+#[test]
+fn turboreg_gives_a_32_bit_integer_recording_back_as_float() {
+    let side = 96u32;
+    let frames: Vec<Vec<i32>> = drift_frames(side, &[(0.0, 0.0); 3])
+        .iter()
+        .map(|f| {
+            let mut f: Vec<i32> = f.iter().map(|&v| 16_777_217 + (v * 10.0) as i32).collect();
+            f[0] = 16_777_217;
+            f
+        })
+        .collect();
+    let s = i32_stack(side, side, 1, &frames);
+
+    let mut h = host(&s, 0);
+    let Outcome::NewDocument(out) =
+        run_installed("dev.fasttiff.turboreg", &mut h, &Params::new()).expect("run")
+    else {
+        panic!("registration should produce a new document");
+    };
+    assert_float_result(&out, "TurboReg stabilization");
+    assert_eq!(out.frames, frames.len());
+    let source: Vec<Vec<f32>> = frames
+        .iter()
+        .map(|f| f.iter().map(|&v| v as f32).collect())
+        .collect();
+    let gap = interior_gap(
+        &planes_f32(&out),
+        &source.iter().collect::<Vec<_>>(),
+        side as usize,
+        12,
+    );
+    assert!(gap <= 4.0, "a still recording moved: {gap} off");
 }
 
 // --------------------------------------------------------------- Stack Tools
@@ -2408,6 +2573,47 @@ fn deconvolving_reaches_every_plane_through_the_real_host() {
                 );
             }
         }
+    }
+}
+
+/// "Same as the source" for a stack of 32-bit integers is 32-bit float: the
+/// stack is deconvolved in `f32`, which has rounded it past 2^24, and an
+/// `I32` of those values would look exact and not be. Float, the other
+/// choice, is float too.
+#[test]
+fn deconvolving_a_32_bit_integer_stack_as_the_source_gives_float() {
+    let (w, h, n) = (8u32, 6u32, 4usize);
+    let planes: Vec<Vec<i32>> = (0..n)
+        .map(|z| {
+            (0..w * h)
+                .map(|i| 16_777_217 + z as i32 * 1000 + i as i32)
+                .collect()
+        })
+        .collect();
+    let s = i32_stack(w, h, n, &planes);
+    let psf = psf_file("delta-wide.tif", 1, 1, &[vec![1.0]]);
+    for output in ["Same as the source", "32-bit float"] {
+        let mut host = host(&s, 0);
+        let decls = builtin::Deconvolve.params(&host);
+        let mut params = Params::defaults(&decls);
+        params.set("psf_path", ParamValue::Path(psf.clone()));
+        let decl = decls
+            .iter()
+            .find(|d| d.key == "output")
+            .expect("an output choice");
+        let ParamKind::Choice { options, .. } = &decl.kind else {
+            panic!("the output choice is a choice");
+        };
+        let at = options.iter().position(|o| o == output).expect(output);
+        params.set("output", ParamValue::Choice(at));
+        let params = params.clamp_to(&decls);
+        let Outcome::NewDocument(img) =
+            run_installed("dev.fasttiff.deconvolve.run", &mut host, &params).expect("run")
+        else {
+            panic!("{output}: expected a document")
+        };
+        assert_float_result(&img, &format!("deconvolution, {output}"));
+        assert_eq!(img.planes.len(), n, "{output}");
     }
 }
 

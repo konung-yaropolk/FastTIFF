@@ -69,8 +69,7 @@ pub struct StackHost {
     values: Vec<f32>,
     /// `values` in `f64`, for a native read into a lane `f32` would round —
     /// 32-bit integers and doubles — of a frame not of the reported type.
-    /// Kept for the run; empty unless such a plane is read, which no stack
-    /// can ask for while [`describe_image`] reports none of those types.
+    /// Kept for the run; empty unless such a plane is read.
     values64: Vec<f64>,
     /// The regions the user has drawn, if any. See
     /// [`HostContext::selection`](fasttiff_plugin_api::HostContext::selection).
@@ -390,7 +389,10 @@ impl HostContext for StackHost {
         // half-float stack is a float channel's too.
         let float = match self.units.get(plane.c) {
             Some(units) => units.kind() == ChannelKind::Float,
-            None => self.image.pixel_type == PixelType::F32,
+            None => matches!(
+                self.image.pixel_type,
+                PixelType::F32 | PixelType::U32 | PixelType::I32 | PixelType::F64
+            ),
         };
         // An integer channel's samples come as they are, on the display
         // scale: the plugin applies the window.
@@ -451,16 +453,17 @@ impl HostContext for StackHost {
     // its samples in the type `image()` reports, which is every frame of a
     // stack whose frames are frame 0's kind: read as stored, in this
     // machine's byte order, so an uncompressed frame is one copy out of the
-    // memory map. Signed 8-bit, reported as I16, is widened inside `out`.
-    // An F32 stack (32- and 64-bit samples, and half floats, which `f32`
-    // holds exactly) is read in the file's units. A frame of another sign or
-    // format than frame 0's is read in the file's units and narrowed, which
-    // is what a plugin reading `f32` and narrowing got; a depth the `f32`
-    // read refuses (8-bit floats) is refused here too rather than handed
-    // over as raw bits. The wide lanes are read the same way — as stored
-    // when the frame is the reported type, otherwise in the file's units as
-    // `f64`, which they need, and narrowed — though no stack reports their
-    // types yet.
+    // memory map. 32-bit integers are read so too, the U32 lane taking an
+    // I32 stack's samples as their bits. Signed 8-bit, reported as I16, is
+    // widened inside `out`. An F32 stack (32-bit floats and half floats,
+    // which `f32` holds exactly) is read in the file's units, and an F64
+    // stack (doubles, and 64-bit integers, exact to 2^53) in the file's
+    // units as `f64`, which for a frame of doubles in this machine's order
+    // is one copy too. A frame of another sign or format than frame 0's is
+    // read in the file's units — as `f64` for the wide lanes, which `f32`
+    // would round — and narrowed, which is what a plugin reading them and
+    // narrowing gets; a depth the `f32` read refuses (8-bit floats) is
+    // refused here too rather than handed over as raw bits.
     fn read_plane_native(&mut self, plane: Plane, out: NativeMut<'_>) -> Result<(), PluginError> {
         let (ifd, sample) = self.locate(plane)?;
         out.fits(&self.image, plane)?;
@@ -674,10 +677,10 @@ fn plane_of_values<T: Copy + Default>(buf: &mut Vec<T>, n: usize) -> Result<&mut
 /// as the 2D view draws them ([`windowed`], with a float texture's floor), or
 /// through the plane's own range when the channel has no window.
 ///
-/// A stack of floats or of 32- and 64-bit integers is `F32` to a plugin
-/// ([`describe_image`]), and the contract windows an `F32` plane's `u16`
-/// read: the image exporters draw such a plane as it arrives, and so draw
-/// what the view does.
+/// A stack of floats or of 32- and 64-bit integers is `F32`, `U32`, `I32` or
+/// `F64` to a plugin ([`describe_image`]), drawn as a float channel, and the
+/// contract windows such a plane's `u16` read: the image exporters draw such
+/// a plane as it arrives, and so draw what the view does.
 fn window_values(values: &[f32], window: Option<Window>, out: &mut [u16]) {
     let window = window
         .or_else(|| crate::channels::finite_range(values).map(Into::into))
@@ -705,10 +708,8 @@ fn decoding_failed(plane: Plane, e: &anyhow::Error) -> PluginError {
 /// The stack's shape in file terms — see [`ImageInfo`] on why this is not the
 /// display's channel count.
 ///
-/// The pixel type is frame 0's samples in four of the contract's types,
-/// chosen so that every value fits and a tool keeping the type keeps the
-/// values (the contract's `U32`, `I32` and `F64` are not reported yet: a
-/// plugin built before them would not know them):
+/// The pixel type is frame 0's samples in the contract's type that holds
+/// every value, so a tool keeping the type keeps the values:
 ///
 /// - 4-bit palette indices are `U8`, the indices 0 to 15 one to a byte, which
 ///   is how every read gives them. They were `U16`, by the catch-all arm, so
@@ -716,22 +717,34 @@ fn decoding_failed(plane: Plane, e: &anyhow::Error) -> PluginError {
 /// - Signed 8-bit is `I16`. The contract has no signed 8-bit type, and `U8`,
 ///   which it was, cannot hold a negative sample: a tool storing what it read
 ///   in the stack's own type clamped every one to 0.
-/// - 32- and 64-bit samples, integer or float, are `F32`: their values as the
-///   `f32` read gives them.
-/// - 16-bit floats are `F32` too, which holds every half exactly. The
-///   catch-all arm would make them `U16`, harmless while the library refused
-///   half floats; now that it reads them, a tool keeping the type would round
-///   each value into 0..=65535 (0.25 to 0, -1000 to 0). As `F32` their `u16`
-///   read is windowed like any float plane's (see `window_values`).
+/// - 32-bit integers are `U32` or `I32`, and doubles `F64`: their own types,
+///   which they were not before the contract had them. As `F32` a tool
+///   keeping the type rounded every integer past 2^24 (16 777 217 to
+///   16 777 216) and every double to about seven digits.
+/// - 64-bit integers are `F64`, the contract having no 64-bit integer type:
+///   exact to 2^53, the nearest double past it.
+/// - 16-bit floats are `F32`, which holds every half exactly. The catch-all
+///   arm would make them `U16`, and a tool keeping the type would round each
+///   value into 0..=65535 (0.25 to 0, -1000 to 0). As `F32` their `u16` read
+///   is windowed like any float plane's (see `window_values`).
+///
+/// That is what a plugin built against the wide types is told. One built
+/// before them, which would not know `U32`, `I32` or `F64`, is told `F32` for
+/// those stacks, as every plugin was before; the C boundary holds them back
+/// by the minor the plugin registered at (`library::reported_type`).
 pub fn describe_image(stack: &Document) -> ImageInfo {
     let (width, height) = stack.dimensions().unwrap_or((0, 0));
     let f0 = stack.tiff.frames.first();
+    use SampleFormat::{Float, SignedInt, UnsignedInt};
     let pixel_type = match f0.map(|f| (f.bits_per_sample, f.sample_format)) {
         Some((4, _)) => PixelType::U8,
-        Some((8, SampleFormat::SignedInt)) => PixelType::I16,
+        Some((8, SignedInt)) => PixelType::I16,
         Some((8, _)) => PixelType::U8,
-        Some((16, SampleFormat::Float)) | Some((32, _)) | Some((64, _)) => PixelType::F32,
-        Some((_, SampleFormat::SignedInt)) => PixelType::I16,
+        Some((16, Float) | (32, Float)) => PixelType::F32,
+        Some((32, UnsignedInt)) => PixelType::U32,
+        Some((32, SignedInt)) => PixelType::I32,
+        Some((64, _)) => PixelType::F64,
+        Some((_, SignedInt)) => PixelType::I16,
         _ => PixelType::U16,
     };
     ImageInfo {

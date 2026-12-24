@@ -376,7 +376,9 @@ impl Plugin for Deconvolve {
             .help(
                 "Deconvolution produces values between and beyond the ones it was given; \
                  float keeps them. Matching the source rounds and clips, which is what \
-                 you want only when something downstream needs the original type.",
+                 you want only when something downstream needs the original type. A \
+                 32-bit integer or 64-bit source is computed in, and kept as, 32-bit \
+                 float either way.",
             ),
             in_new_window(),
         ]);
@@ -490,7 +492,9 @@ impl Plugin for Deconvolve {
         let store = if params.choice("output", 0) == 0 {
             Store::F32
         } else {
-            Store::of(info.pixel_type)
+            // 32-bit floats for a source of 32-bit integers or doubles, which
+            // were read as `f32` ([`Store::for_compute`]).
+            Store::for_compute(info.pixel_type)
         };
 
         // One job is one volume: the planes that go into a transform

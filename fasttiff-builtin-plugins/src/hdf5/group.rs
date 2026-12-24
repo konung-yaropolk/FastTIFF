@@ -1,6 +1,6 @@
 use super::{failed, Entry, FrameShape};
 use fasttiff_plugin_api::{
-    ImageResult, ImportHost, ImportResult, PixelType, PlaneData, PluginError, StackInfo,
+    ImageResult, ImportHost, ImportResult, PixelType, PlaneData, PlaneRef, PluginError, StackInfo,
 };
 use hdf5_reader::Hdf5File;
 use std::cmp::Reverse;
@@ -48,7 +48,10 @@ impl Group {
         filename: &str,
         host: &mut dyn ImportHost,
     ) -> Result<ImportResult, PluginError> {
-        let mut stack: Option<ImportResult> = None;
+        // Each frame in its own type while they are read; the stack's type is
+        // chosen once all are in, from every member's, so it does not depend
+        // on their order, and each plane is converted at most once.
+        let mut frames = Vec::with_capacity(self.members.len());
         let mut paths = String::from("HDF5 datasets in frame order:");
         for (i, &member) in self.members.iter().enumerate() {
             let mut frame_host = FrameProgress {
@@ -57,8 +60,8 @@ impl Group {
                 count: self.members.len(),
             };
             let entry = &entries[member];
-            let mut frame = entry.read(file, filename, &mut frame_host)?;
-            let image = &mut frame.image;
+            let frame = entry.read(file, filename, &mut frame_host)?;
+            let image = &frame.image;
             if (image.width, image.height, image.channels) != self.shape
                 || image.slices != 1
                 || image.frames != 1
@@ -70,33 +73,37 @@ impl Group {
             }
             paths.push('\n');
             paths.push_str(&entry.path);
-            if let Some(stack) = &mut stack {
-                let out = &mut stack.image;
-                let ty = common_type(out.pixel_type, image.pixel_type);
-                promote(out, ty);
-                promote(image, ty);
-                out.planes.append(&mut image.planes);
-                out.frames += 1;
-                if out.channel_colors != image.channel_colors {
-                    out.channel_colors.clear();
+            frames.push(frame);
+        }
+        let types: Vec<PixelType> = frames.iter().map(|f| f.image.pixel_type).collect();
+        let ty = common_type(&types);
+        let mut frames = frames.into_iter();
+        let mut stack = frames
+            .next()
+            .ok_or_else(|| failed("The selected HDF5 group is empty"))?;
+        promote(&mut stack.image, ty);
+        for mut frame in frames {
+            let out = &mut stack.image;
+            let image = &mut frame.image;
+            promote(image, ty);
+            out.planes.append(&mut image.planes);
+            out.frames += 1;
+            if out.channel_colors != image.channel_colors {
+                out.channel_colors.clear();
+            }
+            if let (Some(a), Some(b)) = (&mut stack.info, &frame.info) {
+                if a.unit != b.unit || a.spacing != b.spacing {
+                    a.spacing = Default::default();
+                    a.unit = None;
                 }
-                if let (Some(a), Some(b)) = (&mut stack.info, &frame.info) {
-                    if a.unit != b.unit || a.spacing != b.spacing {
-                        a.spacing = Default::default();
-                        a.unit = None;
-                    }
-                    if a.calibration != b.calibration {
-                        a.calibration = None;
-                    }
-                    if a.channel_names != b.channel_names {
-                        a.channel_names.clear();
-                    }
+                if a.calibration != b.calibration {
+                    a.calibration = None;
                 }
-            } else {
-                stack = Some(frame);
+                if a.channel_names != b.channel_names {
+                    a.channel_names.clear();
+                }
             }
         }
-        let mut stack = stack.ok_or_else(|| failed("The selected HDF5 group is empty"))?;
         stack.image.name = format!("{filename} - {}", self.label());
         let info = stack.info.get_or_insert_with(StackInfo::default);
         info.name = stack.image.name.clone();
@@ -106,41 +113,88 @@ impl Group {
     }
 }
 
-// Every supported integer sample is exactly representable in f32. Only widen
-// if needed, including when signed and unsigned 16-bit planes occur together.
-fn common_type(a: PixelType, b: PixelType) -> PixelType {
+/// The narrowest type holding every value of every one of `types`, which
+/// frames of them are stored in together: nothing is rounded. It is the
+/// first of `U8`, `U16`, `I16`, `F32`, `U32`, `I32` and `F64` that holds them
+/// all, so their order does not matter. Among the four-byte types `F32`
+/// comes first, holding every 16-bit integer of either sign, so signed and
+/// unsigned 16-bit frames together are `F32`, as they always were; with an
+/// `I32` frame among them they are `I32`, which holds both. A 32-bit integer
+/// frame with one of the other sign, or with `F32` frames, makes `F64`, the
+/// one type holding both.
+fn common_type(types: &[PixelType]) -> PixelType {
     use PixelType::*;
-    match (a, b) {
-        (a, b) if a == b => a,
-        (U8, other) | (other, U8) => other,
-        _ => F32,
-    }
+    [U8, U16, I16, F32, U32, I32, F64]
+        .into_iter()
+        .find(|&ty| types.iter().all(|&t| holds(ty, t)))
+        .unwrap_or(F64)
 }
 
+/// Whether every value of `small` is a value of `big`.
+fn holds(big: PixelType, small: PixelType) -> bool {
+    use PixelType::*;
+    big == small
+        || match big {
+            U8 => false,
+            U16 | I16 => small == U8,
+            F32 | I32 => matches!(small, U8 | U16 | I16),
+            U32 => matches!(small, U8 | U16),
+            F64 => true,
+        }
+}
+
+/// Store `image`'s planes as `ty`, which holds every value of its type
+/// ([`common_type`]): each sample's value, from the bits its lane carries,
+/// converted straight into `ty`'s lane, one pass and one allocation a plane.
+/// Every conversion is exact, `ty` holding the value.
 fn promote(image: &mut ImageResult, ty: PixelType) {
-    if image.pixel_type == ty {
+    let from = image.pixel_type;
+    if from == ty {
         return;
     }
+    debug_assert!(holds(ty, from), "{from:?} does not fit in {ty:?}");
     for plane in &mut image.planes {
-        *plane = match (plane.as_plane_ref(), ty) {
-            (fasttiff_plugin_api::PlaneRef::U8(v), PixelType::U16 | PixelType::I16) => {
-                PlaneData::U16(v.iter().copied().map(u16::from).collect())
+        let p = plane.as_plane_ref();
+        *plane = match ty {
+            PixelType::U8 => PlaneData::U8(converted(p, from, |v| v as u8, |v| v as u8)),
+            // An I16 value's bits, and a U16 value: `v` is either.
+            PixelType::U16 | PixelType::I16 => {
+                PlaneData::U16(converted(p, from, |v| v as u16, |v| v as u16))
             }
-            (fasttiff_plugin_api::PlaneRef::U8(v), PixelType::F32) => {
-                PlaneData::F32(v.iter().copied().map(f32::from).collect())
+            PixelType::F32 => PlaneData::F32(converted(p, from, |v| v as f32, |v| v as f32)),
+            // An I32 value's bits, and a U32 value.
+            PixelType::U32 | PixelType::I32 => {
+                PlaneData::U32(converted(p, from, |v| v as u32, |v| v as u32))
             }
-            (fasttiff_plugin_api::PlaneRef::U16(v), PixelType::F32)
-                if image.pixel_type == PixelType::I16 =>
-            {
-                PlaneData::F32(v.iter().map(|&n| f32::from(n as i16)).collect())
-            }
-            (fasttiff_plugin_api::PlaneRef::U16(v), PixelType::F32) => {
-                PlaneData::F32(v.iter().copied().map(f32::from).collect())
-            }
-            _ => unreachable!("common_type only widens samples"),
+            PixelType::F64 => PlaneData::F64(converted(p, from, |v| v as f64, |v| v)),
         };
     }
     image.pixel_type = ty;
+}
+
+/// A plane's samples converted one by one into another lane: an integer
+/// sample's value through `int`, a float's through `float`. `from` says what
+/// the bits of the lane mean, signed in the `U16` lane of an `I16` plane and
+/// the `U32` lane of an `I32` one; every integer a plane carries is an `i64`.
+fn converted<T>(
+    plane: PlaneRef<'_>,
+    from: PixelType,
+    int: impl Fn(i64) -> T,
+    float: impl Fn(f64) -> T,
+) -> Vec<T> {
+    match plane {
+        PlaneRef::U8(v) => v.iter().map(|&x| int(i64::from(x))).collect(),
+        PlaneRef::U16(v) if from == PixelType::I16 => {
+            v.iter().map(|&x| int(i64::from(x as i16))).collect()
+        }
+        PlaneRef::U16(v) => v.iter().map(|&x| int(i64::from(x))).collect(),
+        PlaneRef::U32(v) if from == PixelType::I32 => {
+            v.iter().map(|&x| int(i64::from(x as i32))).collect()
+        }
+        PlaneRef::U32(v) => v.iter().map(|&x| int(i64::from(x))).collect(),
+        PlaneRef::F32(v) => v.iter().map(|&x| float(f64::from(x))).collect(),
+        PlaneRef::F64(v) => v.iter().map(|&x| float(x)).collect(),
+    }
 }
 
 struct FrameProgress<'a> {
@@ -157,3 +211,7 @@ impl ImportHost for FrameProgress<'_> {
         self.host.log(message);
     }
 }
+
+#[cfg(test)]
+#[path = "group_tests.rs"]
+mod tests;

@@ -7,13 +7,15 @@
 //! matter of reading the plane in those units too. The exporters do this for
 //! integer data: `read_plane_f32`, and the window over that.
 //!
-//! An [`F32`](PixelType::F32) plane, which the host reports for floats of
-//! every depth and for 32- and 64-bit integers, is read through
-//! `read_plane_u16` instead, which hands it over as the 2D view draws it: the
-//! window is then already applied, however narrow (a float channel's may span
-//! a fraction of one unit, and is drawn as it is set), and the value is the
-//! pixel's place in it on the 16-bit scale. Which case applies is read from
-//! [`ImageInfo::pixel_type`].
+//! A plane of floats of any depth or of 32- and 64-bit integers — which the
+//! host reports as [`F32`](PixelType::F32), [`U32`](PixelType::U32),
+//! [`I32`](PixelType::I32) or [`F64`](PixelType::F64), and draws as a float
+//! channel — is read through `read_plane_u16` instead, which hands it over as
+//! the 2D view draws it: the window is then already applied, however narrow
+//! (a float channel's may span a fraction of one unit, and is drawn as it is
+//! set), and the value is the pixel's place in it on the 16-bit scale. It is
+//! not windowed again here. Which case applies is read from
+//! [`ImageInfo::pixel_type`] ([`windowed_on_read`]).
 
 use fasttiff_plugin_api::{HostContext, HostContextExt, ImageInfo, PixelType, Plane, PluginError};
 
@@ -49,10 +51,7 @@ pub(crate) fn render_frame_rgb(
         return Err(PluginError::unsupported("this stack has no pixels"));
     }
     let view = host.view().clone();
-    // Already applied by the host's u16 read for F32 planes (wide samples and
-    // half floats); still to be applied here for the narrower integer ones.
-    // See the module docs.
-    let windowed_on_read = info.pixel_type == PixelType::F32;
+    let windowed_on_read = windowed_on_read(info.pixel_type);
     let len = w
         .checked_mul(h)
         .and_then(|n| n.checked_mul(3))
@@ -94,6 +93,18 @@ pub(crate) fn render_frame_rgb(
     }
 
     Ok(rgb)
+}
+
+/// Whether the host's `u16` read of a `pixel_type` plane comes through the
+/// channel's window already: for the float channels — floats of every depth
+/// and the 32- and 64-bit integers, `F32`, `U32`, `I32` and `F64` — but not
+/// the narrower integer ones, whose window is applied here. See the module
+/// docs.
+fn windowed_on_read(pixel_type: PixelType) -> bool {
+    match pixel_type {
+        PixelType::F32 | PixelType::U32 | PixelType::I32 | PixelType::F64 => true,
+        PixelType::U8 | PixelType::U16 | PixelType::I16 => false,
+    }
 }
 
 /// Composite one channel into `rgb`: each pixel's place in the window

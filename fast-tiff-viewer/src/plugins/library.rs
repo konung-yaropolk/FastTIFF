@@ -619,6 +619,28 @@ unsafe fn file_types_of(
 
 // ------------------------------------------------------------- host callbacks
 
+/// The first plugin ABI minor whose [`FtPixelType`](abi::FtPixelType) has
+/// `U32`, `I32` and `F64`.
+const WIDE_TYPES_MINOR: u32 = 10;
+
+/// The sample type a plugin built against ABI minor `minor` is told a stack
+/// of `ty` has: `ty` itself, unless the plugin predates the wide types, which
+/// it would not know. Such a plugin is told `F32` for a `U32`, `I32` or `F64`
+/// stack, as every plugin was before there were wide types — and reads it as
+/// it did then, in `f32`, its native read included (see
+/// [`cb_read_plane_native`]).
+///
+/// A library that wrote no minor when it registered says 0, and is held to
+/// the oldest contract.
+pub(crate) fn reported_type(ty: PixelType, minor: u32) -> PixelType {
+    match ty {
+        PixelType::U32 | PixelType::I32 | PixelType::F64 if minor < WIDE_TYPES_MINOR => {
+            PixelType::F32
+        }
+        other => other,
+    }
+}
+
 /// The host state a running plugin can reach, behind the C table.
 ///
 /// No plane buffer of its own: the plane readers decode straight into the
@@ -628,11 +650,29 @@ struct HostCell<'a> {
     inner: &'a mut dyn HostContext,
     name: String,
     path: String,
+    /// The ABI minor the plugin registered at, which decides the sample
+    /// types it may be told of ([`reported_type`]).
+    minor: u32,
 }
 
 impl<'a> HostCell<'a> {
-    fn new(inner: &'a mut dyn HostContext, name: String, path: String) -> Self {
-        HostCell { inner, name, path }
+    fn new(inner: &'a mut dyn HostContext, name: String, path: String, minor: u32) -> Self {
+        HostCell {
+            inner,
+            name,
+            path,
+            minor,
+        }
+    }
+
+    /// The stack's shape as the plugin is told it: the run's host's, in the
+    /// sample type the plugin knows ([`reported_type`]).
+    fn image(&self) -> fasttiff_plugin_api::ImageInfo {
+        let image = self.inner.image();
+        fasttiff_plugin_api::ImageInfo {
+            pixel_type: reported_type(image.pixel_type, self.minor),
+            ..image
+        }
     }
 }
 
@@ -752,7 +792,9 @@ unsafe extern "C" fn cb_image_info(
         let Some(c) = enter::<HostCell>(ctx) else {
             return abi::FtStatus::BadArgument;
         };
-        let i = c.inner.image();
+        // In the types the plugin knows: a value of an open enum it was built
+        // before is one it would read as another type, of another size.
+        let i = c.image();
         // Filled through `write_prefix`, which writes only as many bytes as the
         // plugin said it allocated. Assigning through `&mut *out` would write
         // this ABI's whole struct into whatever an older plugin provided.
@@ -953,12 +995,19 @@ unsafe extern "C" fn cb_check_plane(
 /// A plane in the stack's own sample type, into the plugin's buffer
 /// (`FtHost::read_plane_native`).
 ///
-/// The sample is the stack's type's, `image().pixel_type` — what
-/// `cb_image_info` told the plugin — so that is what the buffer is checked
-/// against: aligned for it, and `cap_bytes` holding a plane of it. Counted in
-/// whole samples, a capacity that is a plane's bytes and no more is a plane;
-/// one byte short is a sample short. The checks are `read_plane_for`'s, so a
-/// buffer that fails one is refused before anything is decoded or written.
+/// The sample is the type `cb_image_info` told the plugin, so that is what
+/// the buffer is checked against: aligned for it, and `cap_bytes` holding a
+/// plane of it. Counted in whole samples, a capacity that is a plane's bytes
+/// and no more is a plane; one byte short is a sample short. The checks are
+/// `read_plane_for`'s, so a buffer that fails one is refused before anything
+/// is decoded or written.
+///
+/// A plugin built before the wide types was told `F32` for a `U32`, `I32` or
+/// `F64` stack ([`reported_type`]), and an `F32` stack's samples are its
+/// values as `f32`: so that is what it is given, the run's host's `f32`
+/// read, four bytes a sample. Never the stack's own samples, which would be
+/// another type, and for `F64` twice the size of the buffer it was told to
+/// make.
 unsafe extern "C" fn cb_read_plane_native(
     ctx: *mut std::ffi::c_void,
     c: u64,
@@ -972,10 +1021,11 @@ unsafe extern "C" fn cb_read_plane_native(
             return abi::FtStatus::BadArgument;
         };
         let at = (c, z, t);
+        let held_back = cell.image().pixel_type != cell.inner.image().pixel_type;
         // SAFETY (each arm): `out` and `cap_bytes` are the plugin's, under
         // the contract `plugin_plane` states, read as samples of the type the
         // plugin was told; the slice lives only for this callback.
-        match cell.inner.image().pixel_type {
+        match cell.image().pixel_type {
             PixelType::U8 => {
                 read_plane_for(&mut cell, at, out.cast::<u8>(), cap_bytes, |h, p, s| {
                     h.read_plane_native(p, NativeMut::U8(s))
@@ -987,6 +1037,13 @@ unsafe extern "C" fn cb_read_plane_native(
                 out.cast::<u16>(),
                 cap_bytes / 2,
                 |h, p, s| h.read_plane_native(p, NativeMut::U16(s)),
+            ),
+            PixelType::F32 if held_back => read_plane_for(
+                &mut cell,
+                at,
+                out.cast::<f32>(),
+                cap_bytes / 4,
+                |h, p, s| h.read_plane_f32_into(p, s),
             ),
             PixelType::F32 => read_plane_for(
                 &mut cell,
@@ -2533,7 +2590,8 @@ unsafe fn ask_dialog(
     ))
 }
 
-/// The host table for a dialog: read-only, over a `&dyn` host.
+/// The host table for a dialog: read-only, over a `&dyn` host, for a plugin
+/// that registered at ABI minor `minor`.
 ///
 /// `params` takes `&dyn HostContext`, but the C table is uniform over `&mut`;
 /// [`ReadOnly`] is what makes the one usable as the other, and everything it
@@ -2541,6 +2599,7 @@ unsafe fn ask_dialog(
 fn with_dialog_host(
     host: &dyn HostContext,
     name: &str,
+    minor: u32,
     f: impl FnOnce(&abi::FtHost) -> Result<Vec<ParamDecl>, PluginError>,
 ) -> Result<Vec<ParamDecl>, PluginError> {
     let mut shim = ReadOnly(host);
@@ -2548,7 +2607,7 @@ fn with_dialog_host(
     // the cell holds for the rest of the call.
     let cell_name = host.stack_info().name.clone();
     let cell_path = host.stack_info().path.clone().unwrap_or_default();
-    let cell = Gated::new(HostCell::new(&mut shim, cell_name, cell_path));
+    let cell = Gated::new(HostCell::new(&mut shim, cell_name, cell_path, minor));
     let table = host_table(&cell);
     let declared = f(&table);
     if cell.broken() {
@@ -2565,7 +2624,7 @@ impl LoadedPlugin {
     /// run at once, which is the wrong thing to do with one whose dialog has
     /// just failed. The app asks this instead, and stops with the reason.
     pub fn dialog(&self, host: &dyn HostContext) -> Result<Vec<ParamDecl>, PluginError> {
-        with_dialog_host(host, &self.info.name, |table| {
+        with_dialog_host(host, &self.info.name, self.plugin_abi_minor, |table| {
             // SAFETY: `table` and the sink `ask_dialog` builds are locals that
             // outlive the call.
             unsafe {
@@ -2602,7 +2661,12 @@ impl Plugin for LoadedPlugin {
         let cell_name = host.stack_info().name.clone();
         let cell_path = host.stack_info().path.clone().unwrap_or_default();
         let streams = host.streams_results();
-        let cell = Gated::new(HostCell::new(host, cell_name, cell_path));
+        let cell = Gated::new(HostCell::new(
+            host,
+            cell_name,
+            cell_path,
+            self.plugin_abi_minor,
+        ));
         // One cell, for the host table and — when the host takes results
         // plane by plane — the result sink, which hands each plane to the same
         // host the plugin is reading from. Both reach it only through
@@ -2893,7 +2957,12 @@ impl Importer for LoadedImporter {
         // logging, so it gets a host table whose pixel readers refuse rather
         // than no table at all.
         let mut shim = ImportOnly(host);
-        let cell = Gated::new(HostCell::new(&mut shim, String::new(), p.clone()));
+        let cell = Gated::new(HostCell::new(
+            &mut shim,
+            String::new(),
+            p.clone(),
+            self.plugin_abi_minor,
+        ));
         let table = host_table(&cell);
 
         let st = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
@@ -2952,7 +3021,7 @@ impl LoadedExporter {
     /// The exporter's dialog, or why it could not declare one. See
     /// [`LoadedPlugin::dialog`].
     pub fn dialog(&self, host: &dyn HostContext) -> Result<Vec<ParamDecl>, PluginError> {
-        with_dialog_host(host, &self.info.name, |table| {
+        with_dialog_host(host, &self.info.name, self.plugin_abi_minor, |table| {
             // SAFETY: as in `LoadedPlugin::dialog`.
             unsafe {
                 ask_dialog(
@@ -2993,7 +3062,12 @@ impl Exporter for LoadedExporter {
         // mutable borrow the cell holds for the rest of the call.
         let cell_name = host.stack_info().name.clone();
         let cell_path = host.stack_info().path.clone().unwrap_or_default();
-        let cell = Gated::new(HostCell::new(host, cell_name, cell_path));
+        let cell = Gated::new(HostCell::new(
+            host,
+            cell_name,
+            cell_path,
+            self.plugin_abi_minor,
+        ));
         let table = host_table(&cell);
 
         // Nothing comes back but a status: the plugin wrote the file itself.

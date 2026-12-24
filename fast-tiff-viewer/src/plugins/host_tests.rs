@@ -21,10 +21,14 @@ fn bytes_of(plane: PlaneRef<'_>) -> Vec<u8> {
     }
 }
 
-/// `values` stored as `ty` the way a tool keeping the type stored what it
-/// read as `f32`: narrowed, through the contract's one narrowing.
-fn narrowed(ty: PixelType, values: &[f32]) -> Vec<u8> {
-    let n = values.len();
+/// `values` stored as `ty` the way a tool keeping the type stores what it
+/// read in the file's units: narrowed, through the contract's one narrowing,
+/// from `f32` or, for the wide types, from `f64`.
+fn narrowed(ty: PixelType, values: Values<'_>) -> Vec<u8> {
+    let n = match values {
+        Values::F32(v) => v.len(),
+        Values::F64(v) => v.len(),
+    };
     let (mut a, mut b, mut c) = (vec![0u8; n], vec![0u16; n], vec![0f32; n]);
     let (mut d, mut e) = (vec![0u32; n], vec![0f64; n]);
     let mut out = match ty {
@@ -34,21 +38,69 @@ fn narrowed(ty: PixelType, values: &[f32]) -> Vec<u8> {
         PixelType::U32 | PixelType::I32 => NativeMut::U32(&mut d),
         PixelType::F64 => NativeMut::F64(&mut e),
     };
-    out.narrow_from(ty, values).unwrap();
+    match values {
+        Values::F32(v) => out.narrow_from(ty, v).unwrap(),
+        Values::F64(v) => out.narrow_from_f64(ty, v).unwrap(),
+    }
     bytes_of(out.as_plane_ref())
+}
+
+/// A plane in the file's units, as one of the two reads gives it.
+#[derive(Clone, Copy)]
+enum Values<'a> {
+    F32(&'a [f32]),
+    F64(&'a [f64]),
+}
+
+/// Whether `ty` is one of the types `f32` cannot hold every value of, which
+/// a host without a native read gives from its `f64` read.
+fn is_wide(ty: PixelType) -> bool {
+    matches!(ty, PixelType::U32 | PixelType::I32 | PixelType::F64)
 }
 
 /// One read's bytes, or `None` where it failed.
 type Read = Option<Vec<u8>>;
 
-/// Every plane of `doc` (the first 64), as `(plane, native, f32 narrowed)`.
-/// The native read is made into a fresh buffer and into one the reads before
-/// left dirty, which must agree.
-fn native_and_narrowed(name: &str, doc: &Document) -> Vec<(Plane, Read, Read)> {
+/// For a plane of a frame of doubles, its samples as the file stores them,
+/// in this machine's byte order: what a native read of an `F64` stack must
+/// give for it, read through another path than the `FileF64` one that read
+/// and the `f64` read share — so that comparing those two would compare a
+/// read with itself. `None` for a plane of any other frame.
+fn stored_doubles(host: &mut StackHost, p: Plane) -> Option<Read> {
+    let (ifd, sample) = host.locate(p).ok()?;
+    let frame = host.tiff.frame(ifd).ok()?;
+    let depth = (frame.info().bits_per_sample, frame.info().sample_format);
+    if depth != (64, SampleFormat::Float) {
+        return None;
+    }
+    let mut bytes = vec![0u8; host.image.plane_len() * 8];
+    let read = frame.read_into(
+        Stored(ByteOrder::host()),
+        sample,
+        &mut [&mut bytes[..]],
+        &mut host.scratch,
+    );
+    Some(read.ok().map(|_| bytes))
+}
+
+/// Every plane of `doc` (the first 64), as `(plane, native, narrowed)`: the
+/// plane read in the stack's type, and read in the file's units — as `f32`,
+/// or as `f64` for the wide types, as the contract says a host without the
+/// native read gives them — and narrowed to it. The native read is made into
+/// a fresh buffer and into one the reads before left dirty, which must agree.
+/// A plane of doubles in an `F64` stack is held to its stored samples
+/// instead ([`stored_doubles`]): narrowing an `f64` read to `F64` is a copy
+/// of the very read the native one makes.
+fn native_and_narrowed(
+    name: &str,
+    doc: &Document,
+    doubles: &mut usize,
+) -> Vec<(Plane, Read, Read)> {
     let mut host = host_of(doc);
     let image = host.image();
     let mut dirty = NativeBuf::new();
     let mut values = Vec::new();
+    let mut values64 = Vec::new();
     let mut out = Vec::new();
     'planes: for t in 0..image.frames {
         for z in 0..image.slices {
@@ -66,10 +118,22 @@ fn native_and_narrowed(name: &str, doc: &Document) -> Vec<(Plane, Read, Read)> {
                     native == again,
                     "{name} {p:?}: a dirty buffer reads differently"
                 );
-                let want = host
-                    .read_plane_f32(p, &mut values)
-                    .ok()
-                    .map(|()| narrowed(image.pixel_type, &values));
+                let stored = match image.pixel_type {
+                    PixelType::F64 => stored_doubles(&mut host, p),
+                    _ => None,
+                };
+                let want = if let Some(stored) = stored {
+                    *doubles += 1;
+                    stored
+                } else if is_wide(image.pixel_type) {
+                    host.read_plane_f64(p, &mut values64)
+                        .ok()
+                        .map(|()| narrowed(image.pixel_type, Values::F64(&values64)))
+                } else {
+                    host.read_plane_f32(p, &mut values)
+                        .ok()
+                        .map(|()| narrowed(image.pixel_type, Values::F32(&values)))
+                };
                 out.push((p, native, want));
             }
         }
@@ -80,25 +144,28 @@ fn native_and_narrowed(name: &str, doc: &Document) -> Vec<(Plane, Read, Read)> {
 /// On every file the other plugin-read oracles read — the fixtures, the fuzz
 /// seeds and regressions, and the synthetic matrix of depths, signs, channel
 /// counts, RGB chunky and planar, strips and codecs — a plane read in the
-/// stack's own type is the plane read as `f32` and narrowed to it, bit for
-/// bit, or both reads fail. So a tool that moves onto the native read keeps
-/// its results byte for byte, whatever the file.
+/// stack's own type is the plane read in the file's units and narrowed to
+/// it, bit for bit, or both reads fail: as `f32` for the types `f32` holds,
+/// as `f64` for 32-bit integers and doubles. So a tool that moves onto the
+/// native read keeps its results byte for byte, whatever the file.
 ///
 /// The narrowing is exact wherever the frame is stored in the reported type,
 /// which is the case the native read writes straight from the file; the
-/// frames it narrows itself are exactly the ones the `f32` read was narrowed
-/// from.
+/// frames it narrows itself are exactly the ones the file's units were
+/// narrowed from. A frame of doubles is held to its stored samples rather
+/// than to its `f64` read, which is the native read's own.
 #[test]
-fn a_native_read_is_the_f32_read_narrowed_on_every_file() {
+fn a_native_read_is_the_file_units_read_narrowed_on_every_file() {
     let files = every_file();
     assert!(files.len() > 200, "only {} files", files.len());
     let mut read = std::collections::BTreeMap::<String, usize>::new();
+    let mut doubles = 0;
     for (name, bytes) in files {
         let Ok(doc) = Document::from_bytes(bytes, PathBuf::from(&name), false) else {
             continue;
         };
         let ty = host_of(&doc).image().pixel_type;
-        for (p, native, want) in native_and_narrowed(&name, &doc) {
+        for (p, native, want) in native_and_narrowed(&name, &doc, &mut doubles) {
             assert!(
                 native == want,
                 "{name} {p:?} ({ty:?}): native {} where f32 narrowed is {}",
@@ -113,13 +180,26 @@ fn a_native_read_is_the_f32_read_narrowed_on_every_file() {
             }
         }
     }
-    // Not vacuous: every type was read, many times over.
-    for ty in ["U8", "U16", "I16", "F32"] {
+    // Not vacuous: every type was read, many times over; the wide ones, of
+    // which there are fewer files, at least twice.
+    for (ty, least) in [
+        ("U8", 50),
+        ("U16", 50),
+        ("I16", 50),
+        ("F32", 50),
+        ("U32", 50),
+        ("I32", 1),
+        ("F64", 3),
+    ] {
         assert!(
-            read.get(ty).is_some_and(|&n| n > 50),
+            read.get(ty).is_some_and(|&n| n > least),
             "too few {ty} planes read: {read:?}"
         );
     }
+    assert!(
+        doubles > 3,
+        "only {doubles} planes of doubles held to their stored samples"
+    );
 }
 
 fn fixture(sub: &str, name: &str) -> Document {
@@ -404,7 +484,7 @@ fn an_odd_width_4_bit_stack_in_strips_is_its_indices() {
         let want: Vec<u8> = (0..height)
             .flat_map(|y| (0..width).map(move |x| four_bit_index(x, y)))
             .collect();
-        let [(_, native, narrowed)] = &native_and_narrowed(&name, &doc)[..] else {
+        let [(_, native, narrowed)] = &native_and_narrowed(&name, &doc, &mut 0)[..] else {
             panic!("{name}: one plane");
         };
         assert_eq!(native.as_deref(), Some(&want[..]), "{name}: native");
@@ -541,13 +621,85 @@ fn a_frame_of_another_sign_is_narrowed_to_the_stacks_type() {
     );
 }
 
-/// A stack of 32-bit integers or doubles is still `F32` to a plugin, as it
-/// was, but its `f64` read is the file's values exactly where the `f32` read
-/// rounds: 2^24 + 1, the ends of the signed range, a double's last digits
-/// and a `NaN`'s payload. A host without its own `f64` read would widen the
-/// `f32` one.
+/// One 2x1 frame of `st`, its samples `bytes` little-endian, which is what
+/// `write_frame_bytes` takes, opened.
+fn one_frame(st: fast_tiff_lib::SampleType, bytes: &[u8]) -> Document {
+    let opts = fast_tiff_lib::WriterOptions::new(2, 1, st);
+    let mut w = fast_tiff_lib::TiffWriter::new(std::io::Cursor::new(Vec::new()), opts).unwrap();
+    w.write_frame_bytes(bytes).unwrap();
+    let file = w.finish().unwrap().into_inner();
+    Document::from_bytes(file, PathBuf::from("one.tif"), false).expect("opens")
+}
+
+/// Each depth a stack can have, as `describe_image` reports it: in the
+/// contract's type that holds every value. 32-bit integers and doubles were
+/// all `F32`, whose read rounds past 2^24; 64-bit integers, which the
+/// contract has no type for, are `F64`, exact to 2^53; half floats are `F32`,
+/// which holds each exactly. (A plugin built before the wide types is told
+/// `F32` for those three; see `library::reported_type`.)
 #[test]
-fn a_wide_stack_reads_exactly_as_f64() {
+fn every_depth_is_reported_in_the_type_that_holds_its_values() {
+    use fast_tiff_lib::SampleType as S;
+    // Two samples, the bits 0 and 1, `bytes` wide, little-endian.
+    let le = |v: [u64; 2], bytes: usize| -> Vec<u8> {
+        v.iter()
+            .flat_map(|&x| match bytes {
+                1 => vec![x as u8],
+                2 => (x as u16).to_le_bytes().to_vec(),
+                4 => (x as u32).to_le_bytes().to_vec(),
+                _ => x.to_le_bytes().to_vec(),
+            })
+            .collect()
+    };
+    for (st, want) in [
+        (S::U8, PixelType::U8),
+        (S::I8, PixelType::I16),
+        (S::U16, PixelType::U16),
+        (S::I16, PixelType::I16),
+        (S::F16, PixelType::F32),
+        (S::U32, PixelType::U32),
+        (S::I32, PixelType::I32),
+        (S::F32, PixelType::F32),
+        (S::U64, PixelType::F64),
+        (S::I64, PixelType::F64),
+        (S::F64, PixelType::F64),
+    ] {
+        let doc = one_frame(st, &le([0, 1], st.bytes()));
+        assert_eq!(describe_image(&doc).pixel_type, want, "{st:?}");
+    }
+}
+
+/// A 64-bit integer stack is `F64`: its native read is its values as
+/// doubles, exact to 2^53 and the nearest double past it, signed or not.
+#[test]
+fn a_64_bit_integer_stack_reads_as_doubles() {
+    use fast_tiff_lib::SampleType as S;
+    let big = (1u64 << 53) + 1;
+    for (st, samples, want) in [
+        (S::U64, [big, u64::MAX], [big as f64, u64::MAX as f64]),
+        (S::I64, [(-5i64) as u64, big], [-5.0, big as f64]),
+    ] {
+        let bytes: Vec<u8> = samples.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let doc = one_frame(st, &bytes);
+        let mut host = host_of(&doc);
+        assert_eq!(host.image().pixel_type, PixelType::F64, "{st:?}");
+        let mut buf = NativeBuf::new();
+        let got = match host.read_plane_native_buf(Plane::new(0, 0, 0), &mut buf) {
+            Ok(PlaneRef::F64(s)) => s.to_vec(),
+            other => panic!("{st:?}: {other:?}"),
+        };
+        assert_eq!(got, want, "{st:?}");
+    }
+}
+
+/// A stack of 32-bit integers or doubles is reported to a plugin in its own
+/// type, and read exactly where the `f32` read rounds — 2^24 + 1, the ends of
+/// the signed range, a double's last digits and a `NaN`'s payload: in that
+/// type, as stored, bit for bit, and as `f64`. It was `F32`, and a native
+/// read gave 16 777 217 as 16 777 216. A host without its own `f64` read
+/// would widen the `f32` one.
+#[test]
+fn a_wide_stack_is_reported_in_its_type_and_read_exactly() {
     let nan = f64::from_bits(0x7ff8_0000_dead_beef);
     let cases = [
         (
@@ -585,13 +737,16 @@ fn a_wide_stack_reads_exactly_as_f64() {
         };
         let doc = crate::plugins::to_stack(&img, None, false).expect("opens");
         let mut host = host_of(&doc);
-        assert_eq!(
-            host.image().pixel_type,
-            PixelType::F32,
-            "{ty:?}: reported as it was"
-        );
+        assert_eq!(host.image().pixel_type, ty, "{ty:?}: its own type");
         let p = Plane::new(0, 0, 0);
         assert_eq!(host.check_plane(p), Ok(4), "{ty:?}");
+        let mut buf = NativeBuf::new();
+        let native = host.read_plane_native_buf(p, &mut buf).map(bytes_of);
+        assert_eq!(
+            native,
+            Ok(bytes_of(img.planes[0].as_plane_ref())),
+            "{ty:?}: not the stored samples"
+        );
         let mut exact = Vec::new();
         host.read_plane_f64(p, &mut exact).unwrap();
         let bits = |v: &[f64]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
@@ -608,9 +763,9 @@ fn a_wide_stack_reads_exactly_as_f64() {
     }
 }
 
-/// The native read's wide lanes, which no stack reaches while
-/// `describe_image` reports none of their types, reached by reporting them
-/// by hand. A frame stored in the reported type is read as stored, bit for
+/// The native read's wide lanes on frames of every wide type, reached by
+/// reporting the stack's type by hand, as frame 0 of a stack of mixed frames
+/// would. A frame stored in the reported type is read as stored, bit for
 /// bit; any other is read as `f64` and narrowed by the contract's rule:
 /// rounded half away from zero, clamped, `NaN` to the bottom of the range.
 /// So an `i32` frame read as `U32` loses its negatives and a `u32` frame

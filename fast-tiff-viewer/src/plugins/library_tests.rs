@@ -203,9 +203,13 @@ fn desc_for(
     desc
 }
 
-/// Register one plugin whose `run` is `$run`, then load it.
+/// Register one plugin whose `run` is `$run`, then load it: a plugin of this
+/// ABI's minor, or of `$minor`.
 macro_rules! plugin_with_run {
-    ($run:expr) => {{
+    ($run:expr) => {
+        plugin_with_run!($run, abi::ABI_MINOR)
+    };
+    ($run:expr, $minor:expr) => {{
         static VT: std::sync::OnceLock<abi::FtPluginVtable> = std::sync::OnceLock::new();
         let vt = VT.get_or_init(|| abi::FtPluginVtable {
             struct_size: std::mem::size_of::<abi::FtPluginVtable>() as u32,
@@ -228,7 +232,10 @@ macro_rules! plugin_with_run {
             )
         };
         assert_eq!(st, abi::FtStatus::Ok, "{:?}", c.problems);
-        c.plugins.remove(0)
+        let mut p = c.plugins.remove(0);
+        // What `register_with` records once a registration returns.
+        p.plugin_abi_minor = $minor;
+        p
     }};
 }
 
@@ -1265,6 +1272,248 @@ fn a_native_buffer_the_plane_cannot_go_into_is_refused_with_nothing_written() {
     }
 }
 
+/// Asks the type of the stack, then reads its plane in that type into an
+/// allocation of exactly the plane's bytes, aligned only for the type, and
+/// says what it was told and what it got.
+///
+/// # Safety
+/// `h` must be the call's host table.
+unsafe fn tell_and_read(h: &abi::FtHost) -> String {
+    let info = image_of(h);
+    let bytes = sample_bytes(info.pixel_type);
+    let len = (info.width * info.height) as usize * bytes;
+    let layout = std::alloc::Layout::from_size_align(len, bytes).unwrap();
+    let buf = std::alloc::alloc(layout);
+    assert!(!buf.is_null());
+    std::ptr::write_bytes(buf, 0xab, len);
+    let st = (h.read_plane_native)(h.ctx, 0, 0, 0, buf.cast(), len as u64);
+    let got = std::slice::from_raw_parts(buf, len).to_vec();
+    std::alloc::dealloc(buf, layout);
+    format!("{} {st:?} {got:02x?}", info.pixel_type.0)
+}
+
+/// A plugin's run that says, as its outcome, what [`tell_and_read`] found.
+unsafe extern "C" fn told_and_read(
+    host: *const abi::FtHost,
+    _v: *const abi::FtValue,
+    _n: u64,
+    sink: *const abi::FtSink,
+) -> abi::FtStatus {
+    let text = tell_and_read(&*host);
+    let s = &*sink;
+    (s.set_outcome)(
+        s.ctx,
+        abi::FtOutcomeKind::Message,
+        abi::FtStr::from_str(&text),
+    );
+    abi::FtStatus::Ok
+}
+
+/// What [`told_and_read_export`] found, an export having nothing to return
+/// but a status.
+static EXPORTED: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// An exporter's export that keeps what [`tell_and_read`] found in
+/// [`EXPORTED`].
+unsafe extern "C" fn told_and_read_export(
+    _p: abi::FtStr,
+    _v: *const abi::FtValue,
+    _n: u64,
+    host: *const abi::FtHost,
+) -> abi::FtStatus {
+    let text = tell_and_read(&*host);
+    *EXPORTED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(text);
+    abi::FtStatus::Ok
+}
+
+/// A dialog of one label, the number of the type the stack was said to be.
+unsafe extern "C" fn declares_told_type(
+    h: *const abi::FtHost,
+    sink: *const abi::FtParamSink,
+) -> abi::FtStatus {
+    let told = image_of(&*h).pixel_type.0.to_string();
+    let s = &*sink;
+    let decl = abi::FtParamDecl {
+        label: abi::FtStr::from_str(&told),
+        ..label_decl()
+    };
+    (s.push)(s.ctx, &decl)
+}
+
+/// The type a plugin of `minor` must be told a stack of `ty` is.
+fn told_at(minor: u32, ty: PixelType) -> abi::FtPixelType {
+    match ty {
+        PixelType::U32 | PixelType::I32 | PixelType::F64 if minor < 10 => abi::FtPixelType::F32,
+        PixelType::U8 => abi::FtPixelType::U8,
+        PixelType::U16 => abi::FtPixelType::U16,
+        PixelType::I16 => abi::FtPixelType::I16,
+        PixelType::F32 => abi::FtPixelType::F32,
+        PixelType::U32 => abi::FtPixelType::U32,
+        PixelType::I32 => abi::FtPixelType::I32,
+        PixelType::F64 => abi::FtPixelType::F64,
+    }
+}
+
+/// What [`tell_and_read`] must have found, through `what`, for a plugin of
+/// `minor` on `host`: the type [`told_at`] says, and below minor 10 for a
+/// wide stack the plane's `f32` values with the run's host not asked for the
+/// stack's own samples; otherwise one native read of the host.
+fn check_told(what: &str, minor: u32, ty: PixelType, text: &str, host: &Typed) {
+    let f32_bytes: Vec<u8> = TYPED.iter().flat_map(|v| v.to_ne_bytes()).collect();
+    let (told, rest) = text.split_once(' ').unwrap();
+    let told: u32 = told.parse().unwrap();
+    if minor < 10 {
+        assert!(told <= 3, "{what}, minor {minor}, {ty:?}: told type {told}");
+    }
+    assert_eq!(told, told_at(minor, ty).0, "{what}, minor {minor}, {ty:?}");
+    let wide = matches!(ty, PixelType::U32 | PixelType::I32 | PixelType::F64);
+    if minor < 10 && wide {
+        assert_eq!(
+            rest,
+            format!("{:?} {f32_bytes:02x?}", abi::FtStatus::Ok),
+            "{what}, minor {minor}, {ty:?}: not the plane's f32 values"
+        );
+        assert!(
+            host.at.is_empty(),
+            "{what}, minor {minor}, {ty:?}: the stack's own samples were read: {:?}",
+            host.at
+        );
+    } else {
+        assert_eq!(
+            host.at.len(),
+            1,
+            "{what}, minor {minor}, {ty:?}: {:?}",
+            host.at
+        );
+    }
+}
+
+/// An exporter whose export is [`told_and_read_export`] and whose dialog is
+/// [`declares_told_type`], loaded as a library's, of `minor`.
+fn exporter_telling_type(minor: u32) -> LoadedExporter {
+    unsafe extern "C" fn query(reg: *mut abi::FtRegistrar) -> abi::FtStatus {
+        let vt = abi::FtExporterVtable {
+            params: declares_told_type,
+            export: told_and_read_export,
+            ..exporter_vtable()
+        };
+        let ext = abi::FtStr::from_str("zzz");
+        let ft = one_file_type(&ext);
+        let desc = exporter_desc(&vt, &ft, "dev.test.tells-type-export");
+        let r = &mut *reg;
+        (r.add_exporter)(r.ctx, &desc)
+    }
+    let mut e = load(query).expect("loads").exporters.remove(0);
+    // What `register_with` records once a registration returns.
+    e.plugin_abi_minor = minor;
+    e
+}
+
+/// A plugin built before the wide types — minor 9, or a library that wrote
+/// no minor at all — is never told of `U32`, `I32` or `F64`, values of an
+/// open enum it would take for another type of another size. Such a stack is
+/// `F32` to it, as every 32- and 64-bit stack was, and its native read is the
+/// plane's `f32` values, four bytes a sample, not the stack's own samples:
+/// the run's host is not asked for those at all. The buffer is an allocation
+/// of exactly the four-byte plane the plugin was told to make, so under Miri
+/// a host that wrote a double's eight bytes a sample into it fails. Every
+/// other type is told and read as a plugin of this minor has it, and that
+/// plugin is told the wide types as they are. An exporter, which reaches the
+/// stack through the same table, in its export and its dialog, is held to
+/// the same.
+#[test]
+fn a_plugin_built_before_the_wide_types_is_never_told_of_them() {
+    for minor in [0, 9, abi::ABI_MINOR] {
+        let mut p = plugin_with_run!(told_and_read, minor);
+        let mut e = exporter_telling_type(minor);
+        for ty in EVERY_TYPE {
+            let mut host = Typed::new(ty);
+            let out = p.run(&mut host, &Params::new()).expect("run");
+            let Outcome::Message(text) = out else {
+                panic!("minor {minor}, {ty:?}: {out:?}");
+            };
+            check_told("a run", minor, ty, &text, &host);
+
+            let mut host = Typed::new(ty);
+            let request = fasttiff_plugin_api::ExportRequest {
+                path: "told.zzz".into(),
+                params: Params::new(),
+            };
+            e.export(&request, &mut host).expect("export");
+            let text = EXPORTED
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+                .expect("the export ran");
+            check_told("an export", minor, ty, &text, &host);
+
+            let decls = e.dialog(&Typed::new(ty)).expect("a dialog");
+            assert_eq!(
+                decls[0].label,
+                told_at(minor, ty).0.to_string(),
+                "an export's dialog, minor {minor}, {ty:?}"
+            );
+        }
+    }
+}
+
+/// And a dialog, declared through the same table, is told the same: `F32`
+/// for a wide stack below minor 10, the stack's own type from it.
+#[test]
+fn a_dialog_of_a_plugin_built_before_the_wide_types_is_told_f32() {
+    static VT: std::sync::OnceLock<abi::FtPluginVtable> = std::sync::OnceLock::new();
+    let vt = VT.get_or_init(|| abi::FtPluginVtable {
+        struct_size: std::mem::size_of::<abi::FtPluginVtable>() as u32,
+        _pad: 0,
+        params: declares_told_type,
+        run: ok_run,
+        last_error: no_error,
+    });
+    let desc = desc_for(vt, "dev.test.tells-type");
+    for (minor, ty, want) in [
+        (9, PixelType::I32, abi::FtPixelType::F32),
+        (9, PixelType::F64, abi::FtPixelType::F32),
+        (9, PixelType::I16, abi::FtPixelType::I16),
+        (10, PixelType::I32, abi::FtPixelType::I32),
+        (10, PixelType::F64, abi::FtPixelType::F64),
+    ] {
+        let mut c = Collector {
+            source: Some(src().to_path_buf()),
+            ..Default::default()
+        };
+        // SAFETY: a valid descriptor that outlives the call.
+        let st = unsafe {
+            add_plugin_cb(
+                &mut c as *mut Collector as *mut std::ffi::c_void,
+                &*desc as *const abi::FtPluginDesc,
+            )
+        };
+        assert_eq!(st, abi::FtStatus::Ok);
+        let mut p = c.plugins.remove(0);
+        p.plugin_abi_minor = minor;
+        let decls = p.dialog(&Typed::new(ty)).expect("a dialog");
+        assert_eq!(decls[0].label, want.0.to_string(), "minor {minor}, {ty:?}");
+    }
+}
+
+/// What a plugin is told, by the minor it was built against: the wide types
+/// only from minor 10, every other type at every minor.
+#[test]
+fn the_wide_types_are_reported_from_minor_10() {
+    for ty in EVERY_TYPE {
+        let wide = matches!(ty, PixelType::U32 | PixelType::I32 | PixelType::F64);
+        for minor in [0, 8, 9] {
+            let want = if wide { PixelType::F32 } else { ty };
+            assert_eq!(reported_type(ty, minor), want, "{ty:?} at minor {minor}");
+        }
+        for minor in [10, 11, u32::MAX] {
+            assert_eq!(reported_type(ty, minor), ty, "{ty:?} at minor {minor}");
+        }
+    }
+}
+
 /// A plane the stack does not have must come back as `OutOfRange`, not as
 /// zeros the plugin would silently process.
 #[test]
@@ -1898,7 +2147,12 @@ fn no_plane_can_be_read_during_an_import() {
     }
     let mut quiet = Quiet;
     let mut shim = ImportOnly(&mut quiet);
-    let cell = Gated::new(HostCell::new(&mut shim, String::new(), String::new()));
+    let cell = Gated::new(HostCell::new(
+        &mut shim,
+        String::new(),
+        String::new(),
+        abi::ABI_MINOR,
+    ));
     let table = host_table(&cell);
     for (c, z, t) in [(0, 0, 0), (0, 0, 1)] {
         // SAFETY: the table's own context, alive for the call.
@@ -2535,7 +2789,12 @@ fn a_plot_finished_without_being_declared_is_refused() {
 #[test]
 fn a_region_that_was_never_drawn_is_out_of_range() {
     let mut inner = FakeHost::default();
-    let cell = Gated::new(HostCell::new(&mut inner, "n".into(), String::new()));
+    let cell = Gated::new(HostCell::new(
+        &mut inner,
+        "n".into(),
+        String::new(),
+        abi::ABI_MINOR,
+    ));
     let table = host_table(&cell);
     unsafe {
         assert_eq!((table.selection_count)(table.ctx), 0);
@@ -2609,7 +2868,12 @@ fn a_plugin_sees_the_tables_its_channels_are_drawn_with() {
 fn a_colour_table_needs_room_for_a_whole_one() {
     let mut inner = FakeHost::default();
     inner.view.luts = vec![ramp([255, 255, 255])];
-    let cell = Gated::new(HostCell::new(&mut inner, "n".into(), String::new()));
+    let cell = Gated::new(HostCell::new(
+        &mut inner,
+        "n".into(),
+        String::new(),
+        abi::ABI_MINOR,
+    ));
     let table = host_table(&cell);
     let mut buf = [0u8; 768];
     unsafe {

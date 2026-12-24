@@ -10,19 +10,26 @@
 /// A file's depth is reported as the one of these that holds its every
 /// value: FastTIFF reports 4- and 8-bit unsigned samples as `U8` (4-bit
 /// palette indices one to a byte), signed 8-bit as `I16`, 16-bit integers as
-/// `U16` or `I16`, and 32- and 64-bit samples, integer or float, as `F32`.
-/// 16-bit floats are `F32` too, which holds every half exactly, and are read
-/// as every `F32` plane is, by all three reads: their values from
-/// `read_plane_f32` and `read_plane_native`, rescaled through the window from
-/// [`read_plane_u16`](crate::HostContext::read_plane_u16_into).
+/// `U16` or `I16`, 32-bit integers as `U32` or `I32`, 32-bit floats as `F32`
+/// and doubles as `F64`. 64-bit integers, which no type here holds, are `F64`:
+/// exact to 2^53, the nearest double past it. 16-bit floats are `F32`, which
+/// holds every half exactly, and are read as every `F32` plane is, by all
+/// three reads: their values from `read_plane_f32` and `read_plane_native`,
+/// rescaled through the window from
+/// [`read_plane_u16`](crate::HostContext::read_plane_u16_into). So are the
+/// wide types' planes, which are drawn as floats: their `u16` read is their
+/// values through the window.
 ///
-/// `U32`, `I32` and `F64` are what a result may be declared as, so a plugin
-/// computing in wide types, or an importer reading them, hands back what it
-/// made. FastTIFF does not report a stack as one of them yet; a host that
-/// does reads their planes exactly through
+/// `U32`, `I32` and `F64` came with plugin ABI minor 10. A host reports a
+/// stack in them only to a plugin built against that minor or later, and
+/// reads their planes exactly through
 /// [`read_plane_f64_into`](crate::HostContext::read_plane_f64_into) and
-/// `read_plane_native`, and only to a plugin built against a contract that
-/// knows them.
+/// `read_plane_native`; a plugin built before them is told `F32` for such a
+/// stack, as every plugin was before, and reads it as `f32`. A result may be
+/// declared in them too, so a plugin computing in wide types, or an importer
+/// reading them, hands back what it made. A plugin that computes in `f32`
+/// should not declare its result in a wide type it was given: `f32` has
+/// already rounded the values a `U32`, `I32` or `F64` would promise.
 ///
 /// Signed integers travel in the unsigned lane of their width as their bits:
 /// an `I16` plane in [`PlaneData::U16`](crate::PlaneData::U16), an `I32`
