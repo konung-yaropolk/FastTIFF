@@ -41,6 +41,18 @@ use crate::{PlaneData, PlaneRef, PluginError};
 /// [`read_plane_native`](Self::read_plane_native) instead, the plane in the
 /// stack's own type, and pushes it back out unchanged.
 ///
+/// # Reading part of a plane
+///
+/// A plugin measuring a region reads just the region's box:
+/// [`read_region_f32_into`](Self::read_region_f32_into),
+/// [`read_region_f64_into`](Self::read_region_f64_into) and
+/// [`read_region_native`](Self::read_region_native), and their `Vec` forms
+/// in [`HostContextExt`], take a box `(x, y, width, height)` and give its
+/// samples row by row. A host reading a file decodes only the strips or
+/// tiles under the box, so a trace of a small region through a thousand
+/// large planes costs about the region a thousand times, not the planes.
+/// The box for a selection is [`RowSpans::bounds`](crate::RowSpans::bounds).
+///
 /// # One thread, one call at a time
 ///
 /// Every call on a host — reading a plane, reporting progress, logging,
@@ -185,6 +197,109 @@ pub trait HostContext {
         grow(&mut values, image.plane_len())?;
         self.read_plane_f32_into(plane, &mut values)?;
         out.narrow_from(image.pixel_type, &values)
+    }
+
+    /// Decode a box of one plane as `f32`, in the file's own units, into
+    /// `out`: the box `region`, `(x, y, width, height)` — its top-left pixel
+    /// and its extent — row by row, the values
+    /// [`read_plane_f32_into`](Self::read_plane_f32_into) gives at those
+    /// pixels. `out` must be exactly `width * height` long.
+    ///
+    /// For measuring part of a plane: a host reading a file decodes only the
+    /// strips or tiles covering the box, so the read costs about the region
+    /// rather than the plane — FastTIFF's does, across the C table too. The
+    /// box to read for a selection is the tight box of the pixels it covers,
+    /// [`RowSpans::bounds`](crate::RowSpans::bounds), and
+    /// [`RegionStats::add_box`](crate::RegionStats::add_box) measures what
+    /// comes back.
+    ///
+    /// The box must have a pixel and lie in the plane
+    /// ([`ImageInfo::region_len`]): one that does not is
+    /// [`PluginError::OutOfRange`], as a plane outside the stack is, with
+    /// nothing written. Otherwise written and refused as
+    /// [`read_plane_u16_into`](Self::read_plane_u16_into) is, with the box's
+    /// samples in place of the plane's.
+    ///
+    /// Provided: the whole plane read into a buffer made for the call, and
+    /// the box copied out of it — the same values, at the cost of the plane
+    /// and of an allocation per call. That is right for a test host; a host
+    /// that serves real runs overrides it, as FastTIFF's does. Across the C
+    /// table, `fasttiff-plugin`'s host asks the host for the box, and on a
+    /// host too old to answer reads the plane into a buffer it keeps for the
+    /// run.
+    fn read_region_f32_into(
+        &mut self,
+        plane: Plane,
+        region: (u32, u32, u32, u32),
+        out: &mut [f32],
+    ) -> Result<(), PluginError> {
+        let image = self.image();
+        image.fits_region(plane, region, out.len())?;
+        let mut whole = Vec::new();
+        fit(self, plane, &mut whole)?;
+        self.read_plane_f32_into(plane, &mut whole)?;
+        image.copy_region(&whole, region, out)
+    }
+
+    /// As [`read_region_f32_into`](Self::read_region_f32_into), as `f64`: the
+    /// values [`read_plane_f64_into`](Self::read_plane_f64_into) gives, exact
+    /// for every integer of 32 bits or fewer and every double.
+    ///
+    /// Provided as that one is, from the whole plane's `f64` read.
+    fn read_region_f64_into(
+        &mut self,
+        plane: Plane,
+        region: (u32, u32, u32, u32),
+        out: &mut [f64],
+    ) -> Result<(), PluginError> {
+        let image = self.image();
+        image.fits_region(plane, region, out.len())?;
+        let mut whole = Vec::new();
+        fit(self, plane, &mut whole)?;
+        self.read_plane_f64_into(plane, &mut whole)?;
+        image.copy_region(&whole, region, out)
+    }
+
+    /// As [`read_region_f32_into`](Self::read_region_f32_into), in the
+    /// stack's own sample type: the samples
+    /// [`read_plane_native`](Self::read_plane_native) gives at those pixels,
+    /// into `out`, which must be the lane that type travels in and exactly
+    /// the box's `width * height` long. A buffer in another lane is refused
+    /// with nothing written, as a box outside the plane is.
+    ///
+    /// What measures a region in the samples' own type, with no conversion:
+    /// read with [`read_region_native_vec`](HostContextExt::read_region_native_vec)
+    /// and add to a [`RegionStats`](crate::RegionStats) of that type.
+    ///
+    /// Provided as that one is, from the whole plane's native read.
+    fn read_region_native(
+        &mut self,
+        plane: Plane,
+        region: (u32, u32, u32, u32),
+        out: NativeMut<'_>,
+    ) -> Result<(), PluginError> {
+        /// `plane` read whole into a buffer made for the call, in `T`'s lane,
+        /// and the box copied out into `out`.
+        fn cut<H: HostContext + ?Sized, T: Lane>(
+            host: &mut H,
+            plane: Plane,
+            region: (u32, u32, u32, u32),
+            out: &mut [T],
+        ) -> Result<(), PluginError> {
+            let image = host.image();
+            let mut whole: Vec<T> = Vec::new();
+            fit(host, plane, &mut whole)?;
+            host.read_plane_native(plane, T::native(&mut whole))?;
+            image.copy_region(&whole, region, out)
+        }
+        out.fits_region(&self.image(), plane, region)?;
+        match out {
+            NativeMut::U8(o) => cut(self, plane, region, o),
+            NativeMut::U16(o) => cut(self, plane, region, o),
+            NativeMut::F32(o) => cut(self, plane, region, o),
+            NativeMut::U32(o) => cut(self, plane, region, o),
+            NativeMut::F64(o) => cut(self, plane, region, o),
+        }
     }
 
     /// How long a buffer a read of `plane` takes — `image().plane_len()` —
@@ -476,6 +591,61 @@ pub trait HostContextExt: HostContext {
         self.read_plane_native(plane, T::native(out))
     }
 
+    /// Decode the box `region`, `(x, y, width, height)`, of one plane as
+    /// `f32` into `out`, resized to the box's `width * height` if it is not
+    /// that already. See
+    /// [`read_region_f32_into`](HostContext::read_region_f32_into) for what
+    /// the values are and what a host decodes for them.
+    ///
+    /// A box outside the plane is refused before `out` is grown, and so is
+    /// a plane the host's [`check_plane`](HostContext::check_plane) says
+    /// cannot be read.
+    fn read_region_f32(
+        &mut self,
+        plane: Plane,
+        region: (u32, u32, u32, u32),
+        out: &mut Vec<f32>,
+    ) -> Result<(), PluginError> {
+        fit_region(self, plane, region, out)?;
+        self.read_region_f32_into(plane, region, out)
+    }
+
+    /// As [`read_region_f32`](Self::read_region_f32), as `f64`; see
+    /// [`read_region_f64_into`](HostContext::read_region_f64_into).
+    fn read_region_f64(
+        &mut self,
+        plane: Plane,
+        region: (u32, u32, u32, u32),
+        out: &mut Vec<f64>,
+    ) -> Result<(), PluginError> {
+        fit_region(self, plane, region, out)?;
+        self.read_region_f64_into(plane, region, out)
+    }
+
+    /// Decode the box `region` of one plane in the stack's own sample type
+    /// into `out`, a `Vec` of the lane that type travels in, resized to the
+    /// box if it is not that already: what
+    /// [`read_plane_native_vec`](Self::read_plane_native_vec) is to the
+    /// plane. See [`read_region_native`](HostContext::read_region_native).
+    ///
+    /// A `T` that is not the lane of `image().pixel_type` is refused before
+    /// `out` is grown, with nothing written, as a box outside the plane is.
+    fn read_region_native_vec<T: Lane>(
+        &mut self,
+        plane: Plane,
+        region: (u32, u32, u32, u32),
+        out: &mut Vec<T>,
+    ) -> Result<(), PluginError> {
+        let image = self.image();
+        if !T::native(&mut []).holds(image.pixel_type) {
+            // The refusal `read_region_native` would give, which names the
+            // lane, without a buffer grown for it first.
+            return T::native(out).fits_region(&image, plane, region);
+        }
+        fit_region(self, plane, region, out)?;
+        self.read_region_native(plane, region, T::native(out))
+    }
+
     /// Read the plane the viewer is currently showing for display channel 0 —
     /// the common case for a filter that just wants "the frame on screen".
     fn read_current_plane_f32(&mut self, out: &mut Vec<f32>) -> Result<(), PluginError> {
@@ -542,6 +712,28 @@ fn fits_len(image: &ImageInfo, plane: Plane, len: usize) -> Result<(), PluginErr
         "a buffer of {len} samples cannot hold plane (c{}, z{}, t{}), which has {n}",
         plane.c, plane.z, plane.t
     )))
+}
+
+/// Make `out` the length a region read of `region` in `plane` takes. As
+/// [`fit`]: a buffer that length already is left alone; any other is grown
+/// only once the box is known to be in the plane and the host's
+/// [`check_plane`](HostContext::check_plane) has not refused the plane.
+fn fit_region<H, T>(
+    host: &H,
+    plane: Plane,
+    region: (u32, u32, u32, u32),
+    out: &mut Vec<T>,
+) -> Result<(), PluginError>
+where
+    H: HostContext + ?Sized,
+    T: Copy + Default,
+{
+    let n = host.image().region_samples(plane, region)?;
+    if out.len() == n {
+        return Ok(());
+    }
+    host.check_plane(plane)?;
+    grow(out, n)
 }
 
 /// Make `out` `n` long, keeping what it holds: grown fallibly, zero-filled
@@ -629,6 +821,30 @@ impl NativeMut<'_> {
             )));
         }
         Ok(())
+    }
+
+    /// `Ok` when the box `region`, `(x, y, width, height)`, of a plane of
+    /// `image` can be read into this: the lane of its type, a box with a
+    /// pixel inside the plane ([`ImageInfo::region_len`]; one outside is
+    /// [`PluginError::OutOfRange`]), and exactly the box's samples long.
+    /// What a host checks before a region read writes anything.
+    pub fn fits_region(
+        &self,
+        image: &ImageInfo,
+        plane: Plane,
+        region: (u32, u32, u32, u32),
+    ) -> Result<(), PluginError> {
+        if !self.holds(image.pixel_type) {
+            return Err(PluginError::failed(format!(
+                "a {} buffer cannot hold a box of plane (c{}, z{}, t{}), whose samples are {:?}",
+                self.lane(),
+                plane.c,
+                plane.z,
+                plane.t,
+                image.pixel_type
+            )));
+        }
+        image.fits_region(plane, region, self.len()).map(drop)
     }
 
     /// Store `values` here as `pixel_type`'s samples: each rounded to the

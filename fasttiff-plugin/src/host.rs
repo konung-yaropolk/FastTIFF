@@ -3,9 +3,9 @@
 
 use crate::abi::*;
 use crate::api::{
-    ChannelView, DisplayMode, HostContext, ImageInfo, ImageSpec, NativeMut, Params, PixelType,
-    Plane, PlaneRef, PluginError, Roi, Selection, Spacing, StackInfo, ViewParams, VolumeMode,
-    VolumeView,
+    ChannelView, DisplayMode, HostContext, HostContextExt, ImageInfo, ImageSpec, NativeBuf,
+    NativeMut, Params, PixelType, Plane, PlaneRef, PluginError, Roi, Selection, Spacing, StackInfo,
+    Vertex, ViewParams, VolumeMode, VolumeView,
 };
 
 /// Stands in for `stack_info` on a host too old to have it.
@@ -125,9 +125,76 @@ unsafe extern "C" fn no_check_plane(
     FtStatus::Unsupported
 }
 
+/// Stands in for `selection_vertices` on a host too old to have it. Never
+/// reached through a sound caller: such a host sends no region with
+/// vertices, and `CHost` asks only a host whose table has the call.
+unsafe extern "C" fn no_selection_vertices(
+    _ctx: *mut core::ffi::c_void,
+    _index: u64,
+    _out: *mut i32,
+    _cap: u64,
+) -> FtStatus {
+    FtStatus::Unsupported
+}
+
+/// Stands in for `read_region_native` on a host too old to have it:
+/// `Unsupported`, which the contract says a plugin answers by reading the
+/// whole plane and copying the box out. `CHost` does. Writes nothing.
+unsafe extern "C" fn no_read_region_native(
+    _ctx: *mut core::ffi::c_void,
+    _c: u64,
+    _z: u64,
+    _t: u64,
+    _x: u32,
+    _y: u32,
+    _w: u32,
+    _h: u32,
+    _out: *mut core::ffi::c_void,
+    _cap_bytes: u64,
+) -> FtStatus {
+    FtStatus::Unsupported
+}
+
+/// Stands in for `read_region_f32`, likewise.
+unsafe extern "C" fn no_read_region_f32(
+    _ctx: *mut core::ffi::c_void,
+    _c: u64,
+    _z: u64,
+    _t: u64,
+    _x: u32,
+    _y: u32,
+    _w: u32,
+    _h: u32,
+    _out: *mut f32,
+    _cap: u64,
+) -> FtStatus {
+    FtStatus::Unsupported
+}
+
+/// Stands in for `read_region_f64`, likewise.
+unsafe extern "C" fn no_read_region_f64(
+    _ctx: *mut core::ffi::c_void,
+    _c: u64,
+    _z: u64,
+    _t: u64,
+    _x: u32,
+    _y: u32,
+    _w: u32,
+    _h: u32,
+    _out: *mut f64,
+    _cap: u64,
+) -> FtStatus {
+    FtStatus::Unsupported
+}
+
 /// More regions than anyone draws, so a host answering nonsense cannot make a
 /// plugin allocate without bound before it has looked at a single one.
 const MAX_REGIONS: u64 = 4096;
+
+/// More vertices than one region drawn or traced by hand has, for the same
+/// reason: a million, 8 MiB of them. A region with more is read as its box,
+/// as a shape this plugin does not know is, and the host's log says so.
+const MAX_VERTICES: u32 = 1 << 20;
 
 /// More colour tables than any stack has channels, for the same reason.
 const MAX_LUTS: u64 = 1024;
@@ -177,12 +244,12 @@ pub unsafe fn host_of(host: *const FtHost) -> Result<FtHost, FtStatus> {
     //
     // Nothing at compile time ties this list to the table. An append has to
     // move the ABI crate's last-field assertion
-    // (`offset_of!(FtHost, check_plane) + p == size_of`) and bump
+    // (`offset_of!(FtHost, read_region_f64) + p == size_of`) and bump
     // `ABI_MINOR` beside it, which is the reminder to add a line here; what
     // catches a line forgotten is a Miri test of a host that ends before the
     // new field, as `a_host_ending_inside_its_last_field_is_stubbed` is for
-    // `check_plane`. Without the line, `assume_init` below reads the field
-    // uninitialised, which only Miri reports.
+    // `read_region_f64`. Without the line, `assume_init` below reads the
+    // field uninitialised, which only Miri reports.
     let p = buf.as_mut_ptr();
     if !crate::abi::ft_covers!(host, FtHost, stack_info) {
         core::ptr::addr_of_mut!((*p).stack_info).write(no_stack_info);
@@ -216,6 +283,18 @@ pub unsafe fn host_of(host: *const FtHost) -> Result<FtHost, FtStatus> {
     }
     if !crate::abi::ft_covers!(host, FtHost, check_plane) {
         core::ptr::addr_of_mut!((*p).check_plane).write(no_check_plane);
+    }
+    if !crate::abi::ft_covers!(host, FtHost, selection_vertices) {
+        core::ptr::addr_of_mut!((*p).selection_vertices).write(no_selection_vertices);
+    }
+    if !crate::abi::ft_covers!(host, FtHost, read_region_native) {
+        core::ptr::addr_of_mut!((*p).read_region_native).write(no_read_region_native);
+    }
+    if !crate::abi::ft_covers!(host, FtHost, read_region_f32) {
+        core::ptr::addr_of_mut!((*p).read_region_f32).write(no_read_region_f32);
+    }
+    if !crate::abi::ft_covers!(host, FtHost, read_region_f64) {
+        core::ptr::addr_of_mut!((*p).read_region_f64).write(no_read_region_f64);
     }
     Ok(buf.assume_init())
 }
@@ -255,6 +334,14 @@ pub struct CHost {
     /// A plane as `f64`, for a native read in a wide lane the host cannot
     /// answer: read here, then narrowed. Kept for the run, like `narrowing`.
     widened: Vec<f64>,
+    /// Whether to ask the host for a box of a plane: its table has the
+    /// region reads, which a host of minor 10 or older does not. Without
+    /// them, or answered `Unsupported`, a region read is the plane read whole
+    /// — into `narrowing`, `widened` or `whole` — and the box copied out.
+    has_regions: bool,
+    /// A plane in the stack's own type, for a native region read the host
+    /// cannot answer. Kept for the run, like `narrowing`.
+    whole: NativeBuf,
     /// Where a result goes while the run is still going: the sink the run
     /// was handed, which takes a plane at a time whenever it is pushed. `None`
     /// outside a run — a dialog has no result to stream.
@@ -327,6 +414,8 @@ impl CHost {
             );
         let has_f64 = crate::abi::ft_covers!(&h as *const FtHost, FtHost, read_plane_f64);
         let has_check = crate::abi::ft_covers!(&h as *const FtHost, FtHost, check_plane);
+        // The three reads were appended together, so the last decides.
+        let has_regions = crate::abi::ft_covers!(&h as *const FtHost, FtHost, read_region_f64);
         let mut vp = core::mem::zeroed::<FtViewParams>();
         vp.struct_size = core::mem::size_of::<FtViewParams>() as u32;
         if (h.view_params)(h.ctx, &mut vp) != FtStatus::Ok {
@@ -417,6 +506,7 @@ impl CHost {
         // the run's inputs so a plugin sees one consistent set for the whole
         // call, however many times it asks.
         let mut selection = Vec::new();
+        let has_vertices = crate::abi::ft_covers!(&h as *const FtHost, FtHost, selection_vertices);
         if has_selection {
             let n = (h.selection_count)(h.ctx).min(MAX_REGIONS);
             for i in 0..n {
@@ -434,10 +524,21 @@ impl CHost {
                 let (Ok(x), Ok(y)) = (i32::try_from(r.x), i32::try_from(r.y)) else {
                     continue;
                 };
-                // A shape from a newer host: its bounding box is the only
-                // thing this plugin can honestly use, and that is a rect.
+                // A shape with vertices is rebuilt from them, and so is an
+                // ellipse sent with its corners, which reaches above or left
+                // of the image. One whose vertices cannot be had, and a
+                // shape from a newer host, are their box: the only thing
+                // this plugin can honestly use, and that is a rect. A host
+                // without `selection_vertices` sends no shape with vertices,
+                // but one sending a new number anyway is read by that rule
+                // too.
                 let roi = match r.shape {
-                    1 => Roi::ellipse(x, y, r.w, r.h),
+                    FT_SHAPE_ELLIPSE if r.vertex_count == 0 => Roi::ellipse(x, y, r.w, r.h),
+                    FT_SHAPE_ELLIPSE | FT_SHAPE_POLYGON | FT_SHAPE_POLYLINE | FT_SHAPE_POINTS
+                        if has_vertices =>
+                    {
+                        vertex_roi(&h, i, &r).or_else(|| Roi::rect(x, y, r.w, r.h))
+                    }
                     _ => Roi::rect(x, y, r.w, r.h),
                 };
                 selection.extend(roi);
@@ -477,6 +578,8 @@ impl CHost {
             has_check,
             narrowing: Vec::new(),
             widened: Vec::new(),
+            has_regions,
+            whole: NativeBuf::new(),
             sink: None,
             selection,
             image: ImageInfo {
@@ -557,6 +660,74 @@ impl CHost {
     pub(crate) fn asks_for_f64(&self) -> bool {
         self.has_f64
     }
+
+    /// Whether region reads go to the host, likewise.
+    #[cfg(test)]
+    pub(crate) fn asks_for_regions(&self) -> bool {
+        self.has_regions
+    }
+}
+
+/// Region `index`, of shape `r.shape` — a polygon, a polyline or points, or
+/// an ellipse sent as its box's two corners — rebuilt from the vertices the
+/// host gives for it; `None` when they cannot be had, which the host's log
+/// is told, and the caller reads the region as its box.
+///
+/// # Safety
+/// `h` must be the host's table, as `host_of` copied it, whose callbacks and
+/// context are valid for the call.
+unsafe fn vertex_roi(h: &FtHost, index: u64, r: &FtRoi) -> Option<Roi> {
+    let refuse = |why: &str| {
+        let message = format!("region {index} is measured as its bounding box: {why}");
+        // SAFETY: the host's callback, with its own context, and a string
+        // borrowed for the call.
+        unsafe { (h.log)(h.ctx, FtStr::from_str(&message)) };
+        None
+    };
+    if r.vertex_count == 0 {
+        return refuse("the host gave a shape with vertices and none of them");
+    }
+    if r.vertex_count > MAX_VERTICES {
+        return refuse(&format!(
+            "its {} vertices are more than {MAX_VERTICES}, the most this plugin takes",
+            r.vertex_count
+        ));
+    }
+    let n = 2 * r.vertex_count as usize;
+    let mut flat: Vec<i32> = Vec::new();
+    if flat.try_reserve_exact(n).is_err() {
+        return refuse("its vertices are more than this process can allocate");
+    }
+    flat.resize(n, 0);
+    // SAFETY: `flat` is a live, aligned, initialised buffer of `n` `i32`s,
+    // borrowed for the call; the host writes within the `cap` it is told and
+    // keeps no pointer past the return.
+    let st = unsafe { (h.selection_vertices)(h.ctx, index, flat.as_mut_ptr(), n as u64) };
+    if st != FtStatus::Ok {
+        return refuse(&format!("the host did not give its vertices ({st:?})"));
+    }
+    let vertices: Vec<Vertex> = flat
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&[x, y]| (x, y))
+        .collect();
+    if r.shape == FT_SHAPE_ELLIPSE {
+        let &[(x0, y0), (x1, y1)] = &vertices[..] else {
+            return refuse("an ellipse comes as the two corners of its box, and it did not");
+        };
+        let extent = |a: i32, b: i32| u32::try_from(i64::from(b) - i64::from(a)).ok();
+        return extent(x0, x1)
+            .zip(extent(y0, y1))
+            .and_then(|(w, h)| Roi::ellipse(x0, y0, w, h))
+            .or_else(|| refuse("its corners are not those of a box"));
+    }
+    let roi = match r.shape {
+        FT_SHAPE_POLYGON => Roi::polygon(vertices),
+        FT_SHAPE_POLYLINE => Roi::polyline(vertices, r.line_width),
+        _ => Roi::points(vertices),
+    };
+    roi.or_else(|| refuse("its vertices are too few for its shape"))
 }
 
 impl HostContext for CHost {
@@ -706,13 +877,7 @@ impl HostContext for CHost {
     ) -> Result<(), PluginError> {
         out.fits(&self.image, plane)?;
         if self.has_native {
-            let (at, bytes): (*mut core::ffi::c_void, usize) = match &mut out {
-                NativeMut::U8(s) => (s.as_mut_ptr().cast(), core::mem::size_of_val(&**s)),
-                NativeMut::U16(s) => (s.as_mut_ptr().cast(), core::mem::size_of_val(&**s)),
-                NativeMut::F32(s) => (s.as_mut_ptr().cast(), core::mem::size_of_val(&**s)),
-                NativeMut::U32(s) => (s.as_mut_ptr().cast(), core::mem::size_of_val(&**s)),
-                NativeMut::F64(s) => (s.as_mut_ptr().cast(), core::mem::size_of_val(&**s)),
-            };
+            let (at, bytes) = lent(&mut out);
             // SAFETY: `at` starts a live slice of exactly the plane's
             // samples, in the lane of the stack's type (`fits` checked both),
             // so it is non-null, aligned for that type's sample, initialised
@@ -742,6 +907,132 @@ impl HostContext for CHost {
         let mut values = core::mem::take(&mut self.narrowing);
         let read = self.read_narrowed(plane, &mut values, &mut out);
         self.narrowing = values;
+        read
+    }
+
+    // A box of a plane. The host is asked for just the box when its table has
+    // the call — minor 11 and later, known from `has_regions` — and decodes
+    // only the strips or tiles under it. One without it, or answering
+    // `Unsupported`, is read for the whole plane, into the buffer kept for
+    // the run, and the box copied out: what the ABI says a plugin does then,
+    // and the same values at the plane's cost.
+    fn read_region_f32_into(
+        &mut self,
+        plane: Plane,
+        region: (u32, u32, u32, u32),
+        out: &mut [f32],
+    ) -> Result<(), PluginError> {
+        self.image.fits_region(plane, region, out.len())?;
+        if self.has_regions {
+            let (x, y, w, h) = region;
+            // SAFETY: `out` is a live, aligned slice of exactly the box's
+            // `f32`s, initialised as every slice is, borrowed for the call;
+            // the host writes within the `cap` it is told and keeps no
+            // pointer past the return.
+            let st = unsafe {
+                (self.host.read_region_f32)(
+                    self.host.ctx,
+                    plane.c as u64,
+                    plane.z as u64,
+                    plane.t as u64,
+                    x,
+                    y,
+                    w,
+                    h,
+                    out.as_mut_ptr(),
+                    out.len() as u64,
+                )
+            };
+            if st != FtStatus::Unsupported {
+                return status_to_result(st, plane);
+            }
+        }
+        let mut whole = core::mem::take(&mut self.narrowing);
+        let read = plane_sized(&mut whole, self.image.plane_len())
+            .and_then(|()| self.read_plane_f32_into(plane, &mut whole));
+        let read = read.and_then(|()| self.image.copy_region(&whole, region, out));
+        self.narrowing = whole;
+        read
+    }
+
+    fn read_region_f64_into(
+        &mut self,
+        plane: Plane,
+        region: (u32, u32, u32, u32),
+        out: &mut [f64],
+    ) -> Result<(), PluginError> {
+        self.image.fits_region(plane, region, out.len())?;
+        if self.has_regions {
+            let (x, y, w, h) = region;
+            // SAFETY: as above, for `f64`.
+            let st = unsafe {
+                (self.host.read_region_f64)(
+                    self.host.ctx,
+                    plane.c as u64,
+                    plane.z as u64,
+                    plane.t as u64,
+                    x,
+                    y,
+                    w,
+                    h,
+                    out.as_mut_ptr(),
+                    out.len() as u64,
+                )
+            };
+            if st != FtStatus::Unsupported {
+                return status_to_result(st, plane);
+            }
+        }
+        let mut whole = core::mem::take(&mut self.widened);
+        let read = plane_sized(&mut whole, self.image.plane_len())
+            .and_then(|()| self.read_plane_f64_into(plane, &mut whole));
+        let read = read.and_then(|()| self.image.copy_region(&whole, region, out));
+        self.widened = whole;
+        read
+    }
+
+    // Asked of the host only for a type this plugin knows (`has_native`), as
+    // a whole plane is: a newer host's type has samples of another size.
+    fn read_region_native(
+        &mut self,
+        plane: Plane,
+        region: (u32, u32, u32, u32),
+        mut out: NativeMut<'_>,
+    ) -> Result<(), PluginError> {
+        out.fits_region(&self.image, plane, region)?;
+        if self.has_regions && self.has_native {
+            let (x, y, w, h) = region;
+            let (at, bytes) = lent(&mut out);
+            // SAFETY: `at` starts a live slice of exactly the box's samples,
+            // in the lane of the stack's type (`fits_region` checked both),
+            // so it is non-null, aligned for that type's sample, initialised
+            // and `bytes` long; it stays borrowed for the call, and the host
+            // writes within the `cap_bytes` it is told and keeps no pointer
+            // past the return.
+            let st = unsafe {
+                (self.host.read_region_native)(
+                    self.host.ctx,
+                    plane.c as u64,
+                    plane.z as u64,
+                    plane.t as u64,
+                    x,
+                    y,
+                    w,
+                    h,
+                    at,
+                    bytes as u64,
+                )
+            };
+            if st != FtStatus::Unsupported {
+                return status_to_result(st, plane);
+            }
+        }
+        let image = self.image;
+        let mut whole = core::mem::take(&mut self.whole);
+        let read = self
+            .read_plane_native_buf(plane, &mut whole)
+            .and_then(|from| copy_native_region(&image, from, region, &mut out));
+        self.whole = whole;
         read
     }
 
@@ -889,6 +1180,39 @@ fn plane_sized<T: Copy + Default>(values: &mut Vec<T>, n: usize) -> Result<(), P
         values.resize(n, T::default());
     }
     Ok(())
+}
+
+/// Where `out`'s samples start and how many bytes they take: what a native
+/// read hands the host.
+fn lent(out: &mut NativeMut<'_>) -> (*mut core::ffi::c_void, usize) {
+    match out {
+        NativeMut::U8(s) => (s.as_mut_ptr().cast(), core::mem::size_of_val(&**s)),
+        NativeMut::U16(s) => (s.as_mut_ptr().cast(), core::mem::size_of_val(&**s)),
+        NativeMut::F32(s) => (s.as_mut_ptr().cast(), core::mem::size_of_val(&**s)),
+        NativeMut::U32(s) => (s.as_mut_ptr().cast(), core::mem::size_of_val(&**s)),
+        NativeMut::F64(s) => (s.as_mut_ptr().cast(), core::mem::size_of_val(&**s)),
+    }
+}
+
+/// [`ImageInfo::copy_region`] from a plane of `image` read in the stack's
+/// own type into `out`, which is in the same lane: both follow the stack's
+/// type.
+fn copy_native_region(
+    image: &ImageInfo,
+    whole: PlaneRef<'_>,
+    region: (u32, u32, u32, u32),
+    out: &mut NativeMut<'_>,
+) -> Result<(), PluginError> {
+    match (whole, out) {
+        (PlaneRef::U8(w), NativeMut::U8(o)) => image.copy_region(w, region, o),
+        (PlaneRef::U16(w), NativeMut::U16(o)) => image.copy_region(w, region, o),
+        (PlaneRef::F32(w), NativeMut::F32(o)) => image.copy_region(w, region, o),
+        (PlaneRef::U32(w), NativeMut::U32(o)) => image.copy_region(w, region, o),
+        (PlaneRef::F64(w), NativeMut::F64(o)) => image.copy_region(w, region, o),
+        _ => Err(PluginError::failed(
+            "the plane was read in another lane than the box was asked for in",
+        )),
+    }
 }
 
 /// A refusal from the host's sink, as an error. The host keeps its own reason

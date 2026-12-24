@@ -36,33 +36,65 @@ fn job() -> ChannelJob {
     }
 }
 
+/// A raw RGB strip, chunky or a plane to a run, is decoded for just the
+/// band's rows: with every other byte of its pixels changed, each band reads
+/// what it did.
 #[test]
 fn an_interleaved_raw_strip_only_decodes_the_requested_band() {
-    let opts = WriterOptions::new(W, H, SampleType::U8).samples_per_pixel(3);
-    let mut writer = TiffWriter::new(std::io::Cursor::new(Vec::new()), opts).unwrap();
-    let pixels: Vec<u8> = (0..W * H * 3).map(|i| i as u8).collect();
-    writer.write_frame_u8(&pixels).unwrap();
-    let tiff = TiffStack::from_bytes(writer.finish().unwrap().into_inner()).unwrap();
-    let jobs = [2, 0].map(|plane| ChannelJob {
-        channel: plane,
-        plane,
-        kind: ChannelKind::Int8,
-        rgb: true,
-        ..job()
-    });
-    let mut bufs = ChannelBufs::default();
-    let mut scratch = ReadScratch::default();
-    for rows in [1..3, 3..H] {
-        let planes =
-            decode_band(&tiff, &jobs, 1..4, rows.clone(), &mut bufs, &mut scratch).unwrap();
-        let coverage = planes.coverage.as_ref().unwrap();
-        assert_eq!(coverage.rows, rows);
-        assert_eq!(coverage.cols, 0..W);
-        for (job, samples) in jobs.iter().zip(planes.views(&bufs)) {
-            let want: Vec<u8> = (rows.start * W..rows.end * W)
-                .map(|i| pixels[i as usize * 3 + job.plane])
-                .collect();
-            assert!(matches!(samples, Samples::U8(got) if got == want));
+    for planar in [false, true] {
+        let opts = WriterOptions::new(W, H, SampleType::U8)
+            .samples_per_pixel(3)
+            .planar(planar);
+        let mut writer = TiffWriter::new(std::io::Cursor::new(Vec::new()), opts).unwrap();
+        let pixels: Vec<u8> = (0..W * H * 3).map(|i| i as u8).collect();
+        writer.write_frame_u8(&pixels).unwrap();
+        let file = writer.finish().unwrap().into_inner();
+        let sample = |i: u32, plane: usize| {
+            if planar {
+                pixels[plane * (W * H) as usize + i as usize]
+            } else {
+                pixels[i as usize * 3 + plane]
+            }
+        };
+        let jobs = [2, 0].map(|plane| ChannelJob {
+            channel: plane,
+            plane,
+            kind: ChannelKind::Int8,
+            rgb: true,
+            ..job()
+        });
+        for rows in [1..3, 3..H] {
+            // The pixels lie in the file as written, so a byte of a pixel
+            // is found by its value; change every one outside the band.
+            let run = if planar { W } else { W * 3 };
+            let row_of = |b: u8| u32::from(b) / run % H;
+            let mut changed = file.clone();
+            let at = changed
+                .windows(pixels.len())
+                .position(|w| w == &pixels[..])
+                .expect("the pixels in one run");
+            for b in &mut changed[at..at + pixels.len()] {
+                if !rows.contains(&row_of(*b)) {
+                    *b ^= 0x5a;
+                }
+            }
+            let tiff = TiffStack::from_bytes(changed).unwrap();
+            let mut bufs = ChannelBufs::default();
+            let mut scratch = ReadScratch::default();
+            let planes =
+                decode_band(&tiff, &jobs, 1..4, rows.clone(), &mut bufs, &mut scratch).unwrap();
+            let coverage = planes.coverage.as_ref().unwrap();
+            assert_eq!(coverage.rows, rows);
+            assert_eq!(coverage.cols, 0..W);
+            for (job, samples) in jobs.iter().zip(planes.views(&bufs)) {
+                let want: Vec<u8> = (rows.start * W..rows.end * W)
+                    .map(|i| sample(i, job.plane))
+                    .collect();
+                assert!(
+                    matches!(samples, Samples::U8(got) if got == want),
+                    "planar {planar}, rows {rows:?}"
+                );
+            }
         }
     }
 }

@@ -936,3 +936,227 @@ fn a_typed_native_read_into_another_lane_is_refused_before_it_grows() {
         .is_err());
     assert_eq!(u.capacity(), 0);
 }
+
+// ------------------------------------------------------- reads of part of a plane
+
+/// A 5x4 host of one plane per (c, z, t) — two channels — of the stated
+/// type, whose sample at `(x, y)` of channel `c` is `100c + 10y + x`, with
+/// only the reads every host must provide, and a count of whole-plane
+/// reads: so the provided region reads are the trait's own.
+struct Ramp {
+    base: Recording,
+    reads: usize,
+}
+
+impl Ramp {
+    fn new(pixel_type: PixelType) -> Self {
+        let mut base = Recording::new();
+        (base.width, base.height, base.pixel_type) = (5, 4, pixel_type);
+        Ramp { base, reads: 0 }
+    }
+
+    fn sample(p: Plane, i: usize) -> u32 {
+        (100 * p.c + 10 * (i / 5) + i % 5) as u32
+    }
+}
+
+impl HostContext for Ramp {
+    fn image(&self) -> ImageInfo {
+        ImageInfo {
+            channels: 2,
+            slices: 1,
+            frames: 1,
+            ..self.base.image()
+        }
+    }
+    fn view(&self) -> &ViewParams {
+        self.base.view()
+    }
+    fn stack_info(&self) -> &StackInfo {
+        self.base.stack_info()
+    }
+    fn read_plane_u16_into(&mut self, p: Plane, out: &mut [u16]) -> Result<(), PluginError> {
+        fits_len(&self.image(), p, out.len())?;
+        self.reads += 1;
+        for (i, o) in out.iter_mut().enumerate() {
+            *o = Ramp::sample(p, i) as u16;
+        }
+        Ok(())
+    }
+    fn read_plane_f32_into(&mut self, p: Plane, out: &mut [f32]) -> Result<(), PluginError> {
+        if !self.image().contains(p.c, p.z, p.t) {
+            return Err(PluginError::OutOfRange(format!("{p:?}")));
+        }
+        fits_len(&self.image(), p, out.len())?;
+        self.reads += 1;
+        for (i, o) in out.iter_mut().enumerate() {
+            *o = Ramp::sample(p, i) as f32 + 0.5;
+        }
+        Ok(())
+    }
+    fn check_plane(&self, p: Plane) -> Result<usize, PluginError> {
+        self.base.check_plane(p)
+    }
+    fn progress(&mut self, _f: f32) -> bool {
+        true
+    }
+    fn log(&mut self, _m: &str) {}
+}
+
+/// A box's samples by the ramp's rule, in reading order.
+fn ramp_box(p: Plane, (x, y, w, h): (u32, u32, u32, u32)) -> Vec<u32> {
+    (y..y + h)
+        .flat_map(|r| (x..x + w).map(move |c| (100 * p.c) as u32 + 10 * r + c))
+        .collect()
+}
+
+/// The provided region reads are the box of the plane read, row by row, as
+/// `f32`, as `f64` and in the stack's type; and the `Vec` forms size the
+/// buffer to the box.
+#[test]
+fn a_region_read_by_default_is_the_box_of_the_plane_read() {
+    let p = Plane::new(1, 0, 0);
+    let b = (1, 2, 3, 2);
+    let want = ramp_box(p, b);
+    let mut host = Ramp::new(PixelType::U16);
+
+    let mut values = Vec::new();
+    host.read_region_f32(p, b, &mut values).unwrap();
+    let as_f32: Vec<f32> = want.iter().map(|&v| v as f32 + 0.5).collect();
+    assert_eq!(values, as_f32);
+    let mut wide = Vec::new();
+    host.read_region_f64(p, b, &mut wide).unwrap();
+    assert_eq!(
+        wide,
+        as_f32.iter().map(|&v| f64::from(v)).collect::<Vec<_>>()
+    );
+    // The stack's type: a U16 stack's samples, narrowed from the f32 read.
+    let mut native: Vec<u16> = Vec::new();
+    host.read_region_native_vec(p, b, &mut native).unwrap();
+    // Half away from zero, the contract's rounding.
+    let rounded: Vec<u16> = as_f32.iter().map(|&v| v.round() as u16).collect();
+    assert_eq!(native, rounded);
+    assert_eq!(host.reads, 3, "one plane read a region read");
+
+    // A whole-plane box is the plane.
+    let mut all = Vec::new();
+    host.read_region_f32(p, (0, 0, 5, 4), &mut all).unwrap();
+    let mut plane = Vec::new();
+    host.read_plane_f32(p, &mut plane).unwrap();
+    assert_eq!(all, plane);
+}
+
+/// A box with no pixel, or reaching past the plane, and a plane outside the
+/// stack, are out of range before anything is read or grown; a slice that
+/// is not the box's length, or a native buffer in another lane, is refused
+/// with nothing written.
+#[test]
+fn a_region_outside_the_plane_is_refused_before_anything_is_read() {
+    let mut host = Ramp::new(PixelType::F32);
+    let p = Plane::new(0, 0, 0);
+    for b in [
+        (0, 0, 0, 1),
+        (0, 0, 1, 0),
+        (5, 0, 1, 1),
+        (4, 0, 2, 1),
+        (0, 3, 1, 2),
+        (u32::MAX, 0, 2, 1),
+        (0, u32::MAX, 1, 2),
+    ] {
+        let mut out = Vec::<f32>::new();
+        let r = host.read_region_f32(p, b, &mut out);
+        assert!(matches!(r, Err(PluginError::OutOfRange(_))), "{b:?}: {r:?}");
+        assert_eq!(out.capacity(), 0, "{b:?}: grown for a box that is not one");
+        let mut out = vec![DIRTY; 2];
+        let r = host.read_region_f32_into(p, b, &mut out);
+        assert!(matches!(r, Err(PluginError::OutOfRange(_))), "{b:?}: {r:?}");
+        assert_eq!(out, [DIRTY; 2]);
+    }
+    let r = host.read_region_f64(Plane::new(2, 0, 0), (0, 0, 1, 1), &mut Vec::new());
+    assert!(matches!(r, Err(PluginError::OutOfRange(_))), "{r:?}");
+
+    let mut short = vec![DIRTY; 3];
+    let r = host.read_region_f32_into(p, (0, 0, 2, 2), &mut short);
+    assert!(matches!(r, Err(PluginError::Failed(_))), "{r:?}");
+    assert_eq!(short, [DIRTY; 3]);
+    let mut lane: Vec<u16> = Vec::new();
+    let r = host.read_region_native_vec(p, (0, 0, 2, 2), &mut lane);
+    assert!(matches!(r, Err(PluginError::Failed(_))), "{r:?}");
+    assert_eq!(lane.capacity(), 0, "grown in a lane the stack is not in");
+    assert_eq!(host.reads, 0, "a plane was read for a refused region");
+}
+
+/// A plane the host says it cannot read is refused before a `Vec` is grown
+/// for a box of it.
+#[test]
+fn a_vec_region_read_asks_the_host_before_it_grows() {
+    let mut host = Ramp::new(PixelType::F32);
+    let p = Plane::new(1, 0, 0);
+    host.base.unreadable = Some(p);
+    let mut out = Vec::<f32>::new();
+    let r = host.read_region_f32(p, (0, 0, 2, 2), &mut out);
+    assert!(matches!(r, Err(PluginError::Failed(_))), "{r:?}");
+    assert_eq!(out.capacity(), 0);
+    assert_eq!(host.reads, 0);
+}
+
+/// What a box's samples are, and which boxes have none.
+#[test]
+fn a_region_is_counted_in_the_plane_it_is_inside() {
+    let image = Ramp::new(PixelType::F32).image();
+    assert_eq!(image.region_len((0, 0, 5, 4)), Some(20));
+    assert_eq!(image.region_len((4, 3, 1, 1)), Some(1));
+    assert_eq!(image.region_len((1, 1, 3, 2)), Some(6));
+    for b in [
+        (0, 0, 0, 4),
+        (0, 0, 5, 0),
+        (1, 0, 5, 4),
+        (0, 1, 5, 4),
+        (u32::MAX, 0, 1, 1),
+    ] {
+        assert_eq!(image.region_len(b), None, "{b:?}");
+    }
+}
+
+/// The one check of a box and the buffer for it, as every region read
+/// makes it: the box's samples when the buffer is that long; out of range
+/// for a box outside the plane or a plane outside the stack; refused for a
+/// buffer of another length. And a box cut out of a plane held whole is the
+/// box a region read gives, refused with nothing written when the plane or
+/// the buffer is not the length it says.
+#[test]
+fn a_box_is_checked_and_cut_out_of_a_whole_plane_as_a_region_read_does() {
+    let mut host = Ramp::new(PixelType::F32);
+    let image = host.image();
+    let (p, b) = (Plane::new(1, 0, 0), (1, 1, 3, 2));
+    assert_eq!(image.fits_region(p, b, 6), Ok(6));
+    for (p, b) in [
+        (p, (1, 0, 5, 4)),
+        (p, (0, 0, 0, 1)),
+        (Plane::new(2, 0, 0), b),
+    ] {
+        let err = image.fits_region(p, b, 6).unwrap_err();
+        assert!(
+            matches!(err, PluginError::OutOfRange(_)),
+            "{p:?} {b:?}: {err}"
+        );
+    }
+    let err = image.fits_region(p, b, 5).unwrap_err();
+    assert!(matches!(err, PluginError::Failed(_)), "{err}");
+
+    let mut whole = Vec::new();
+    host.read_plane_f32(p, &mut whole).unwrap();
+    let mut out = vec![0f32; 6];
+    image.copy_region(&whole, b, &mut out).unwrap();
+    let want: Vec<f32> = ramp_box(p, b).iter().map(|&v| v as f32 + 0.5).collect();
+    assert_eq!(out, want);
+    let mut short = vec![7f32; 5];
+    assert!(image.copy_region(&whole, b, &mut short).is_err());
+    assert_eq!(short, [7.0; 5]);
+    let mut out = vec![7f32; 6];
+    assert!(image.copy_region(&whole[1..], b, &mut out).is_err());
+    assert!(image
+        .copy_region(&whole, (3, 0, 3, 1), &mut out[..3])
+        .is_err());
+    assert_eq!(out, [7.0; 6]);
+}

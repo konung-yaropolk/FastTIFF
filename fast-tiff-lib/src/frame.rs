@@ -240,29 +240,77 @@ impl<'a> Frame<'a> {
         }
     }
 
-    /// A view of exactly these full-width rows when one uncompressed strip
-    /// holds the frame in row order. Returns `None` for an empty or invalid
-    /// range, or when the layout does not allow this shortcut.
+    /// A view of exactly these full-width rows when the frame is stored
+    /// uncompressed in row order, each plane in one run: one strip holding
+    /// the frame, or for a planar frame one strip holding every plane or one
+    /// strip a plane. Returns `None` for an empty or invalid range, or when
+    /// the layout does not allow this shortcut.
     ///
     /// Unlike [`crop`](Self::crop), this can split a strip. A viewer reading
     /// a large interleaved image in bands can then deinterleave just one
-    /// band at a time. Horizontal prediction starts afresh on every row.
+    /// band at a time, and a read of a few rows of one sample of a planar
+    /// frame reads those rows of its plane rather than the whole plane.
+    /// Horizontal prediction starts afresh on every row.
+    ///
+    /// The band of a planar frame is planar too, a strip a plane, so it
+    /// allocates its two strip tables; any other band allocates nothing.
     pub fn uncompressed_rows(&self, rows: Range<u32>) -> Option<Frame<'a>> {
         let info = self.info();
-        if info.is_planar() || rows.is_empty() || rows.end > info.height {
+        if rows.is_empty() || rows.end > info.height {
             return None;
         }
-        // whole_strip checks the decoded length and that offset + length
-        // fits in u64. Both endpoints below are within that interval.
-        let offset = info.whole_strip()?;
-        let row_bytes = info.decoded_len().ok()? as u64 / u64::from(info.height);
-        let mut band = info.clone();
-        band.height = rows.end - rows.start;
-        band.rows_per_strip = band.height;
-        band.strip_offsets = crate::Strips::One(offset + u64::from(rows.start) * row_bytes);
-        band.strip_byte_counts = crate::Strips::One(u64::from(band.height) * row_bytes);
+        let height = rows.end - rows.start;
+        let band = if info.is_planar() {
+            let planes = u64::from(info.samples_per_pixel);
+            let plane_bytes = info.decoded_len().ok()? as u64 / planes;
+            let row_bytes = plane_bytes / u64::from(info.height);
+            let first = u64::from(rows.start) * row_bytes;
+            // Where each plane's band starts. Each check below keeps every
+            // plane's run — `offset + plane_bytes`, which the band's rows lie
+            // inside — from wrapping a `u64`.
+            let offsets = match info.whole_strip() {
+                // Every plane in the one strip, back to back: `whole_strip`
+                // checked that the strip holds them all.
+                Some(offset) => (0..planes)
+                    .map(|p| offset + p * plane_bytes + first)
+                    .collect(),
+                // A strip a plane, each holding all of it.
+                None => {
+                    let one_a_plane = !info.is_tiled()
+                        && info.compression == Compression::None
+                        && info.rows_per_strip >= info.height
+                        && info.strip_offsets.len() as u64 == planes
+                        && info.strip_byte_counts.len() as u64 == planes;
+                    let held = info
+                        .strip_offsets
+                        .iter()
+                        .zip(info.strip_byte_counts.iter())
+                        .all(|(&o, &n)| n >= plane_bytes && o.checked_add(plane_bytes).is_some());
+                    if !(one_a_plane && held) {
+                        return None;
+                    }
+                    info.strip_offsets.iter().map(|&o| o + first).collect()
+                }
+            };
+            let counts = (0..planes).map(|_| u64::from(height) * row_bytes).collect();
+            info.cut(info.width, height, offsets, counts)
+        } else {
+            // whole_strip checks the decoded length and that offset + length
+            // fits in u64. Both endpoints below are within that interval.
+            let offset = info.whole_strip()?;
+            let row_bytes = info.decoded_len().ok()? as u64 / u64::from(info.height);
+            info.cut(
+                info.width,
+                height,
+                crate::Strips::One(offset + u64::from(rows.start) * row_bytes),
+                crate::Strips::One(u64::from(height) * row_bytes),
+            )
+        };
         Some(Frame {
-            info: Cow::Owned(band),
+            info: Cow::Owned(FrameInfo {
+                rows_per_strip: height,
+                ..band
+            }),
             order: self.order,
             bytes: self.bytes,
         })

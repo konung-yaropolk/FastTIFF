@@ -420,3 +420,70 @@ fn a_warm_c_read_allocates_nothing_frame_sized() {
     }
     unsafe { ftl_stack_free(s) };
 }
+
+/// A crop is arithmetic on the strip or tile table, and allocates only the
+/// table of what it covers: nothing for a box inside one strip or tile, the
+/// two tables of the pieces under it for a box over several, and never a
+/// copy of the frame's own tables — which, on a frame of 2048 strips or
+/// 4096 tiles, a read of a box of two pieces used to make before it
+/// replaced them.
+#[test]
+fn a_crop_allocates_only_the_table_of_what_it_covers() {
+    use fast_tiff_lib::{ByteOrder, Crop, FrameInfo, SampleFormat, Strips};
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let table = |n: u64| Strips::from((0..n).map(|i| 16 + 2 * i).collect::<Vec<u64>>());
+    let frame_of = |side: u32, tile_size: Option<(u32, u32)>, pieces: u64| FrameInfo {
+        width: side,
+        height: side,
+        bits_per_sample: 16,
+        samples_per_pixel: 1,
+        sample_format: SampleFormat::UnsignedInt,
+        compression: Compression::Deflate,
+        predictor: 1,
+        photometric: 1,
+        planar_config: 1,
+        tile_size,
+        ink_set: 1,
+        strip_offsets: table(pieces),
+        strip_byte_counts: table(pieces),
+        rows_per_strip: 1,
+    };
+    // Nothing is read: the bytes the tables point into need not be there.
+    let file = [0u8; 16];
+    let stripped = frame_of(2048, None, 2048);
+    let tiled = frame_of(4096, Some((64, 64)), 64 * 64);
+    for (label, info, inside, across) in [
+        ("stripped", &stripped, (10..20, 5..6), (10..20, 5..7)),
+        ("tiled", &tiled, (10..20, 5..6), (60..70, 5..6)),
+    ] {
+        let frame = Frame::new(&file, info, ByteOrder::Little);
+        let crop = |(cols, rows): (std::ops::Range<u32>, std::ops::Range<u32>)| {
+            let (sub, _) = frame.crop(Crop::Region { cols, rows }).unwrap();
+            std::hint::black_box(sub.info().strip_offsets.len())
+        };
+        assert_eq!(crop(inside.clone()), 1, "{label}");
+        assert_eq!(crop(across.clone()), 2, "{label}");
+        let source = info.strip_offsets.len() * 8;
+        assert_eq!(
+            allocations_of_at_least(1, || {
+                crop(inside.clone());
+            }),
+            0,
+            "{label}: a crop to one piece allocated"
+        );
+        assert_eq!(
+            allocations_of_at_least(1, || {
+                crop(across.clone());
+            }),
+            2,
+            "{label}: a crop to two pieces allocated other than its two tables"
+        );
+        assert_eq!(
+            allocations_of_at_least(source, || {
+                crop(across.clone());
+            }),
+            0,
+            "{label}: the frame's own tables were copied"
+        );
+    }
+}

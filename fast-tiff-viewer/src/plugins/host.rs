@@ -15,8 +15,9 @@ use crate::dimensions::plane_index;
 use crate::display::Dims;
 use crate::document::{Document, SampleUnits, Window};
 use crate::snapshot::{span_floor, windowed};
-use fast_tiff_lib::units::{Display, File, FileF64, Stored};
-use fast_tiff_lib::{ByteOrder, DecodeScratch, Frame, SampleFormat, TiffStack};
+use anyhow::{bail, Context};
+use fast_tiff_lib::units::{Display, File, FileF64, Stored, Units};
+use fast_tiff_lib::{ByteOrder, Crop, DecodeScratch, Frame, SampleFormat, TiffStack};
 use scivis_render::ChannelKind;
 use std::sync::Arc;
 
@@ -71,6 +72,20 @@ pub struct StackHost {
     /// 32-bit integers and doubles — of a frame not of the reported type.
     /// Kept for the run; empty unless such a plane is read.
     values64: Vec<f64>,
+    /// The strips or tiles covering a region a plugin reads, decoded, when
+    /// they are more than the region — a stripped frame's full-width rows,
+    /// or tiles reaching past the box — and are not the file's own bytes to
+    /// borrow: the box is copied out of them, at most `pieces_at_once` bytes
+    /// of them at a time. In `u64`s, so it is aligned for every sample type
+    /// and one buffer serves them all; kept for the run, grown to the
+    /// largest such read and never shrunk, so this buffer is allocated once
+    /// for a trace of a region through a thousand planes. Empty unless such
+    /// a region is read.
+    pieces: Vec<u64>,
+    /// The most bytes of `pieces` a region read decodes at once:
+    /// [`PIECES_AT_ONCE`], or less in a test, to make every box go a group
+    /// of pieces at a time.
+    pieces_at_once: usize,
     /// Whether a native read has said, this run, that it changed a plane's
     /// values to store them in the stack's type: said once, at the first.
     narrowed: bool,
@@ -117,6 +132,8 @@ impl StackHost {
             scratch: DecodeScratch::new(),
             values: Vec::new(),
             values64: Vec::new(),
+            pieces: Vec::new(),
+            pieces_at_once: PIECES_AT_ONCE,
             narrowed: false,
             selection: Vec::new(),
             pending: Default::default(),
@@ -362,6 +379,321 @@ impl StackHost {
         }
         Ok((ifd, sample))
     }
+
+    /// `part` of `plane`, which is sample `sample` of IFD `ifd`, decoded in
+    /// `units` into `out`: what the `f32` and `f64` region reads are.
+    fn read_part<U: Units>(
+        &mut self,
+        plane: Plane,
+        (ifd, sample): (usize, usize),
+        part: Part,
+        units: U,
+        out: &mut [U::Sample],
+    ) -> Result<(), PluginError> {
+        let failed = |e: anyhow::Error| decoding_failed(plane, &e);
+        let frame = self.tiff.frame(ifd).map_err(|e| failed(e.into()))?;
+        let mut reader = Reader {
+            frame: &frame,
+            size: (self.image.width, self.image.height),
+            sample,
+            part,
+            scratch: &mut self.scratch,
+            pieces: &mut self.pieces,
+            pieces_at_once: self.pieces_at_once,
+        };
+        reader.read(units, out).map_err(failed)
+    }
+
+    // Straight into `out`, and in one pass where the frame stores its
+    // samples in the type `image()` reports, which is every frame of a stack
+    // whose frames are frame 0's kind: read as stored, in this machine's
+    // byte order, so an uncompressed frame is one copy out of the memory
+    // map. 32-bit integers are read so too, the U32 lane taking an I32
+    // stack's samples as their bits. Signed 8-bit, reported as I16, is
+    // widened inside `out`. An F32 stack (32-bit floats and half floats,
+    // which `f32` holds exactly) is read in the file's units, and an F64
+    // stack (doubles, and 64-bit integers, exact to 2^53) in the file's units
+    // as `f64`, which for a frame of doubles in this machine's order is one
+    // copy too. A frame of another sign or format than frame 0's is read in
+    // the file's units — as `f64` for the wide lanes, which `f32` would round
+    // — and narrowed, which is what a plugin reading them and narrowing gets;
+    // a depth the `f32` read refuses (8-bit floats) is refused here too
+    // rather than handed over as raw bits. Narrowing such a frame can change
+    // a value — 40 000 in a frame of unsigned samples, read into a stack
+    // whose frame 0 is signed, is 32 767 — and a tool keeping the type would
+    // then give a result smaller than its own source, so the first plane that
+    // loses a value says so in the run's log.
+    //
+    // All of it for `part` of the plane, the whole of it or a box: `out` is
+    // that part's samples, and so is every buffer read through on the way.
+    fn read_native(
+        &mut self,
+        plane: Plane,
+        (ifd, sample): (usize, usize),
+        part: Part,
+        out: NativeMut<'_>,
+    ) -> Result<(), PluginError> {
+        let failed = |e: anyhow::Error| decoding_failed(plane, &e);
+        let frame = self.tiff.frame(ifd).map_err(|e| failed(e.into()))?;
+        let depth = (frame.info().bits_per_sample, frame.info().sample_format);
+        let stored = Stored(ByteOrder::host());
+        let mut reader = Reader {
+            frame: &frame,
+            size: (self.image.width, self.image.height),
+            sample,
+            part,
+            scratch: &mut self.scratch,
+            pieces: &mut self.pieces,
+            pieces_at_once: self.pieces_at_once,
+        };
+        use SampleFormat::{SignedInt, UnsignedInt};
+        // Whether a narrowed plane lost a value, while that has not been said.
+        let mut changed = false;
+        let read = match (out, self.image.pixel_type, depth) {
+            (NativeMut::U8(o), PixelType::U8, (4, _) | (8, UnsignedInt)) => reader.read(stored, o),
+            (NativeMut::U16(o), PixelType::U16, (16, UnsignedInt))
+            | (NativeMut::U16(o), PixelType::I16, (16, SignedInt)) => {
+                reader.read(stored, bytemuck::cast_slice_mut(o))
+            }
+            (NativeMut::U16(o), PixelType::I16, (8, SignedInt)) => read_i8_widened(&mut reader, o),
+            (NativeMut::F32(o), PixelType::F32, _) => reader.read(File, o),
+            (NativeMut::U32(o), PixelType::U32, (32, UnsignedInt))
+            | (NativeMut::U32(o), PixelType::I32, (32, SignedInt)) => {
+                reader.read(stored, bytemuck::cast_slice_mut(o))
+            }
+            (NativeMut::F64(o), PixelType::F64, _) => reader.read(FileF64, o),
+            (mut out, ty, _) if out.is_wide() => {
+                let values = plane_of_values(&mut self.values64, out.len())?;
+                reader.read(FileF64, values).map_err(failed)?;
+                changed = !self.narrowed && narrowing_changes(ty, values);
+                out.narrow_from_f64(ty, values)?;
+                Ok(())
+            }
+            (mut out, ty, _) => {
+                let values = plane_of_values(&mut self.values, out.len())?;
+                reader.read(File, values).map_err(failed)?;
+                changed = !self.narrowed && narrowing_changes(ty, values);
+                out.narrow_from(ty, values)?;
+                Ok(())
+            }
+        };
+        read.map_err(failed)?;
+        if changed {
+            self.note_narrowed(plane, depth);
+        }
+        Ok(())
+    }
+}
+
+/// What part of a plane a read is of.
+#[derive(Clone, Copy, Debug)]
+enum Part {
+    /// All of it.
+    Whole,
+    /// The box `(x, y, width, height)`, which is inside the plane and has a
+    /// pixel: the read's caller checked ([`ImageInfo::fits_region`]).
+    Region((u32, u32, u32, u32)),
+}
+
+/// What a read of part of one frame's plane needs: the frame, which plane of
+/// it, which part, and the host's buffers to decode through.
+struct Reader<'r, 'f> {
+    frame: &'r Frame<'f>,
+    /// The stack's plane size, `image()`'s, which a region is a box of.
+    size: (u32, u32),
+    sample: usize,
+    part: Part,
+    scratch: &'r mut DecodeScratch,
+    pieces: &'r mut Vec<u64>,
+    /// The most bytes of `pieces` decoded at once.
+    pieces_at_once: usize,
+}
+
+/// The most bytes of the pieces covering a box a region read decodes into
+/// the host's buffer at once. A box over more is read a group of whole
+/// strips or tile rows at a time, each group's rows of the box copied out
+/// before the next is decoded: the same pieces, each decoded once, with the
+/// buffer held to this (or one piece row, when that is more) rather than to
+/// every covering row at full width — a whole plane of `f64`, 128 MiB of a
+/// 4096x4096 one, for the box around a vertical line.
+///
+/// Measured on 2048- and 4096-wide 16-bit planes, read as `f64` and `f32`:
+/// a bound of 1 to 4 MiB reads as fast as any, a box over many groups
+/// about twice as fast as holding them all (the groups stay in cache),
+/// 8 MiB a little slower and 32 MiB as slow as all at once.
+const PIECES_AT_ONCE: usize = 2 << 20;
+
+impl<'f> Reader<'_, 'f> {
+    /// The part, in `units`, into `out`, which is exactly the part's samples
+    /// long: a plane read's [`plane_len`](Frame::plane_len), or a box's
+    /// pixels times the elements one pixel takes in `units` (its bytes, for
+    /// [`Stored`]).
+    ///
+    /// A box decodes only the strips or tiles covering it, the frame cropped
+    /// to them ([`Frame::crop`]) — for a stripped frame its full-width rows,
+    /// from a frame stored uncompressed a plane to a run just the box's rows
+    /// ([`Frame::uncompressed_rows`]). Pieces that are exactly the box are
+    /// decoded straight into `out`; otherwise the box is copied out of the
+    /// file's own bytes where the read would borrow them, or out of the
+    /// pieces decoded into the host's buffer, at most `pieces_at_once`
+    /// bytes of them ([`PIECES_AT_ONCE`]) at a time.
+    fn read<U: Units>(&mut self, units: U, out: &mut [U::Sample]) -> anyhow::Result<()> {
+        let (x, y, w, h) = match self.part {
+            Part::Whole => {
+                self.frame
+                    .read_into(units, self.sample, &mut [out], self.scratch)?;
+                return Ok(());
+            }
+            Part::Region(region) => region,
+        };
+        let (width, height) = (self.frame.info().width, self.frame.info().height);
+        if (width, height) != self.size {
+            // As a plane read refuses a frame whose plane is not frame 0's
+            // length: a box of it would be other pixels than the plugin asked.
+            bail!(
+                "its frame is {width}x{height} pixels where the stack's planes are {}x{}",
+                self.size.0,
+                self.size.1
+            );
+        }
+        let (rows, cols) = (y..y + h, x..x + w);
+        let (sub, cov_cols, cov_rows, any_rows) = self.cover(cols.clone(), rows.clone())?;
+        let n = sub.plane_len(units)?;
+        let held = (cov_cols.len(), cov_rows.len());
+        // Elements one pixel takes: 1, or a sample's bytes in `Stored`.
+        let k = n.checked_div(held.0 * held.1).unwrap_or(0);
+        if k == 0 || k * held.0 * held.1 != n || out.len() != w as usize * h as usize * k {
+            bail!(
+                "the {w}x{h} box at ({x}, {y}) is {} elements, and its pieces {n}",
+                out.len()
+            );
+        }
+        if cov_cols == cols && cov_rows == rows {
+            sub.read_into(units, self.sample, &mut [out], self.scratch)?;
+            return Ok(());
+        }
+        if let Some(pixels) = sub.borrowed(units, self.sample) {
+            copy_box(
+                &pixels,
+                (cov_cols.start, cov_rows.start),
+                held.0,
+                (x, y, w),
+                k,
+                out,
+            );
+            return Ok(());
+        }
+        // Rows of the pieces, at their full width, that fit the bound: whole
+        // pieces of them, at least one.
+        let row_bytes = held.0 * k * std::mem::size_of::<U::Sample>();
+        let piece_rows = if any_rows {
+            1
+        } else {
+            let info = self.frame.info();
+            info.tile_size
+                .map_or(info.rows_per_strip, |(_, th)| th)
+                .max(1) as usize
+        };
+        let fit = (self.pieces_at_once / row_bytes.max(1)).max(1);
+        let group = (fit / piece_rows).max(1).saturating_mul(piece_rows);
+        if group >= held.1 {
+            let decoded = typed::<U::Sample>(self.pieces, n)?;
+            sub.read_into(units, self.sample, &mut [&mut *decoded], self.scratch)?;
+            copy_box(
+                decoded,
+                (cov_cols.start, cov_rows.start),
+                held.0,
+                (x, y, w),
+                k,
+                out,
+            );
+            return Ok(());
+        }
+        let run = w as usize * k;
+        let mut top = y;
+        while top < y + h {
+            // To the end of the group the row `top` starts in: a piece
+            // boundary, so the next group starts on one and no piece is
+            // decoded twice.
+            let first = top - top % piece_rows as u32;
+            let end = first
+                .saturating_add(u32::try_from(group).unwrap_or(u32::MAX))
+                .min(y + h);
+            let (sub, cols_held, rows_held, _) = self.cover(cols.clone(), top..end)?;
+            let into = &mut out[(top - y) as usize * run..(end - y) as usize * run];
+            if cols_held == cols && rows_held == (top..end) {
+                sub.read_into(units, self.sample, &mut [into], self.scratch)?;
+            } else {
+                let n = sub.plane_len(units)?;
+                if n != cols_held.len() * rows_held.len() * k {
+                    bail!("the pieces covering rows {top}..{end} are {n} elements");
+                }
+                let decoded = typed::<U::Sample>(self.pieces, n)?;
+                sub.read_into(units, self.sample, &mut [&mut *decoded], self.scratch)?;
+                let at = (cols_held.start, rows_held.start);
+                copy_box(decoded, at, cols_held.len(), (x, top, w), k, into);
+            }
+            top = end;
+        }
+        Ok(())
+    }
+
+    /// The pieces of the frame covering the box `cols` x `rows`, as a frame
+    /// of their own, the columns and rows of the frame they hold, and
+    /// whether they could have been cut at any row: just the box's rows of a
+    /// frame stored uncompressed a plane to a run, or the frame cropped to
+    /// its strips or tiles, snapped outward to them.
+    fn cover(
+        &self,
+        cols: std::ops::Range<u32>,
+        rows: std::ops::Range<u32>,
+    ) -> anyhow::Result<(Frame<'f>, std::ops::Range<u32>, std::ops::Range<u32>, bool)> {
+        if let Some(band) = self.frame.uncompressed_rows(rows.clone()) {
+            return Ok((band, 0..self.frame.info().width, rows, true));
+        }
+        let (sub, cov) = self.frame.crop(Crop::Region { cols, rows })?;
+        Ok((sub, cov.cols, cov.rows, false))
+    }
+}
+
+/// Copy the box `(x, y, w)` — `out`'s rows, `w` pixels wide — out of
+/// `from`, pieces whose top-left pixel is `at` in the frame and that are
+/// `across` pixels wide, `k` elements a pixel.
+fn copy_box<S: Copy>(
+    from: &[S],
+    at: (u32, u32),
+    across: usize,
+    (x, y, w): (u32, u32, u32),
+    k: usize,
+    out: &mut [S],
+) {
+    let (row, run) = (across * k, w as usize * k);
+    let left = (x - at.0) as usize * k;
+    let top = (y - at.1) as usize;
+    for (r, dst) in out.chunks_exact_mut(run).enumerate() {
+        let start = (top + r) * row + left;
+        dst.copy_from_slice(&from[start..start + run]);
+    }
+}
+
+/// The first `n` samples of `S` of `words`, grown fallibly to hold them if
+/// it does not: the host's buffer for a region's pieces, whatever their type.
+fn typed<S: bytemuck::Pod>(words: &mut Vec<u64>, n: usize) -> anyhow::Result<&mut [S]> {
+    let bytes = n
+        .checked_mul(std::mem::size_of::<S>())
+        .context("the pieces covering the region are more than memory holds")?;
+    let need = bytes.div_ceil(8);
+    if words.len() < need {
+        words
+            .try_reserve_exact(need - words.len())
+            .ok()
+            .with_context(|| format!("{bytes} bytes for the pieces covering the region"))?;
+        words.resize(need, 0);
+    }
+    // A sample is 1, 2, 4 or 8 bytes, each dividing a `u64`'s 8 and
+    // aligned by its alignment.
+    let all: &mut [S] = bytemuck::cast_slice_mut(&mut words[..need]);
+    Ok(&mut all[..n])
 }
 
 impl HostContext for StackHost {
@@ -474,81 +806,49 @@ impl HostContext for StackHost {
             .map_err(failed)
     }
 
-    // Straight into `out` as well, and in one pass where the frame stores
-    // its samples in the type `image()` reports, which is every frame of a
-    // stack whose frames are frame 0's kind: read as stored, in this
-    // machine's byte order, so an uncompressed frame is one copy out of the
-    // memory map. 32-bit integers are read so too, the U32 lane taking an
-    // I32 stack's samples as their bits. Signed 8-bit, reported as I16, is
-    // widened inside `out`. An F32 stack (32-bit floats and half floats,
-    // which `f32` holds exactly) is read in the file's units, and an F64
-    // stack (doubles, and 64-bit integers, exact to 2^53) in the file's
-    // units as `f64`, which for a frame of doubles in this machine's order
-    // is one copy too. A frame of another sign or format than frame 0's is
-    // read in the file's units — as `f64` for the wide lanes, which `f32`
-    // would round — and narrowed, which is what a plugin reading them and
-    // narrowing gets; a depth the `f32` read refuses (8-bit floats) is
-    // refused here too rather than handed over as raw bits. Narrowing such a
-    // frame can change a value — 40 000 in a frame of unsigned samples, read
-    // into a stack whose frame 0 is signed, is 32 767 — and a tool keeping
-    // the type would then give a result smaller than its own source, so the
-    // first plane that loses a value says so in the run's log.
+    // Straight into `out` as well, in the stack's own type: see
+    // `StackHost::read_native`, which the region read shares.
     fn read_plane_native(&mut self, plane: Plane, out: NativeMut<'_>) -> Result<(), PluginError> {
-        let (ifd, sample) = self.locate(plane)?;
+        let at = self.locate(plane)?;
         out.fits(&self.image, plane)?;
-        let failed = |e: fast_tiff_lib::Error| decoding_failed(plane, &anyhow::Error::from(e));
-        let frame = self.tiff.frame(ifd).map_err(failed)?;
-        let depth = (frame.info().bits_per_sample, frame.info().sample_format);
-        let stored = Stored(ByteOrder::host());
-        let scratch = &mut self.scratch;
-        use SampleFormat::{SignedInt, UnsignedInt};
-        // Whether a narrowed plane lost a value, while that has not been said.
-        let mut changed = false;
-        let read = match (out, self.image.pixel_type, depth) {
-            (NativeMut::U8(o), PixelType::U8, (4, _) | (8, UnsignedInt)) => {
-                frame.read_into(stored, sample, &mut [o], scratch)
-            }
-            (NativeMut::U16(o), PixelType::U16, (16, UnsignedInt))
-            | (NativeMut::U16(o), PixelType::I16, (16, SignedInt)) => {
-                frame.read_into(stored, sample, &mut [bytemuck::cast_slice_mut(o)], scratch)
-            }
-            (NativeMut::U16(o), PixelType::I16, (8, SignedInt)) => {
-                read_i8_widened(&frame, sample, o, scratch)
-            }
-            (NativeMut::F32(o), PixelType::F32, _) => {
-                frame.read_into(File, sample, &mut [o], scratch)
-            }
-            (NativeMut::U32(o), PixelType::U32, (32, UnsignedInt))
-            | (NativeMut::U32(o), PixelType::I32, (32, SignedInt)) => {
-                frame.read_into(stored, sample, &mut [bytemuck::cast_slice_mut(o)], scratch)
-            }
-            (NativeMut::F64(o), PixelType::F64, _) => {
-                frame.read_into(FileF64, sample, &mut [o], scratch)
-            }
-            (mut out, ty, _) if out.is_wide() => {
-                let values = plane_of_values(&mut self.values64, out.len())?;
-                frame
-                    .read_into(FileF64, sample, &mut [&mut *values], scratch)
-                    .map_err(failed)?;
-                changed = !self.narrowed && narrowing_changes(ty, values);
-                out.narrow_from_f64(ty, values)?;
-                Ok(())
-            }
-            (mut out, ty, _) => {
-                let values = plane_of_values(&mut self.values, out.len())?;
-                frame
-                    .read_into(File, sample, &mut [&mut *values], scratch)
-                    .map_err(failed)?;
-                changed = !self.narrowed && narrowing_changes(ty, values);
-                out.narrow_from(ty, values)?;
-                Ok(())
-            }
-        };
-        read.map_err(failed)?;
-        if changed {
-            self.note_narrowed(plane, depth);
-        }
-        Ok(())
+        self.read_native(plane, at, Part::Whole, out)
+    }
+
+    // A box of a plane: only the strips or tiles covering it are decoded
+    // (`Reader::read`), and the box is copied out of them, or decoded
+    // straight into the plugin's buffer when they are exactly the box. The
+    // values are the whole-plane reads' at those pixels, by the same units.
+    fn read_region_f32_into(
+        &mut self,
+        plane: Plane,
+        region: (u32, u32, u32, u32),
+        out: &mut [f32],
+    ) -> Result<(), PluginError> {
+        let at = self.locate(plane)?;
+        self.image.fits_region(plane, region, out.len())?;
+        self.read_part(plane, at, Part::Region(region), File, out)
+    }
+
+    fn read_region_f64_into(
+        &mut self,
+        plane: Plane,
+        region: (u32, u32, u32, u32),
+        out: &mut [f64],
+    ) -> Result<(), PluginError> {
+        let at = self.locate(plane)?;
+        self.image.fits_region(plane, region, out.len())?;
+        self.read_part(plane, at, Part::Region(region), FileF64, out)
+    }
+
+    fn read_region_native(
+        &mut self,
+        plane: Plane,
+        region: (u32, u32, u32, u32),
+        out: NativeMut<'_>,
+    ) -> Result<(), PluginError> {
+        let at = self.locate(plane)?;
+        out.fits_region(&self.image, plane, region)?;
+        self.read_native(plane, at, Part::Region(region), out)
     }
 
     /// The plane's frame, vetted against its strips before a plugin's buffer
@@ -667,29 +967,19 @@ fn fits_plane(image: &ImageInfo, plane: Plane, len: usize) -> Result<(), PluginE
 }
 
 /// Signed 8-bit samples into `out` as the bits of `i16`s, the lane an I16
-/// stack's samples travel in.
+/// stack's samples travel in: the reader's part, the whole plane or a box.
 ///
-/// The plane is read as stored into the upper half of `out`'s own bytes,
+/// The part is read as stored into the upper half of `out`'s own bytes,
 /// then widened from the front, in place: sample `i` is read from byte
 /// `n + i` and then written to bytes `2i` and `2i + 1`. No earlier write
 /// reached byte `n + i` (they end at `2i`, and `2i <= n + i` for `i < n`),
 /// and this one ends before byte `n + i + 1`, the next to be read; so the
-/// plane needs no buffer of its own, and every byte read was written by this
+/// part needs no buffer of its own, and every byte read was written by this
 /// call.
-fn read_i8_widened(
-    frame: &Frame<'_>,
-    sample: usize,
-    out: &mut [u16],
-    scratch: &mut DecodeScratch,
-) -> fast_tiff_lib::Result<()> {
+fn read_i8_widened(reader: &mut Reader<'_, '_>, out: &mut [u16]) -> anyhow::Result<()> {
     let n = out.len();
     let bytes: &mut [u8] = bytemuck::cast_slice_mut(out);
-    frame.read_into(
-        Stored(ByteOrder::host()),
-        sample,
-        &mut [&mut bytes[n..]],
-        scratch,
-    )?;
+    reader.read(Stored(ByteOrder::host()), &mut bytes[n..])?;
     for i in 0..n {
         let v = bytes[n + i] as i8 as i16;
         bytes[2 * i..2 * i + 2].copy_from_slice(&v.to_ne_bytes());

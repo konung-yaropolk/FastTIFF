@@ -174,7 +174,26 @@ pub const ABI_MAJOR: u32 = 1;
 ///   plane of billions of samples, and a plugin sizing its buffer from
 ///   [`FtImageInfo`] alone would allocate them only for the read to refuse.
 ///   Both appended to a table read with [`covers`].
-pub const ABI_MINOR: u32 = 10;
+/// * **11** — selections with vertices, and reads of part of a plane. An
+///   [`FtRoi`] may be a polygon, a polyline or points
+///   ([`FT_SHAPE_POLYGON`], [`FT_SHAPE_POLYLINE`], [`FT_SHAPE_POINTS`]):
+///   new shape numbers, which a reader that does not know one already takes
+///   as its box. The record gains [`FtRoi::line_width`] and
+///   [`FtRoi::vertex_count`], appended and filled only as far as the
+///   plugin's `struct_size` reaches, and [`FtHost::selection_vertices`]
+///   hands over the vertices themselves, so the record stays one fixed size.
+///   An ellipse reaching above or left of the image, which the record's
+///   unsigned corner cannot hold, comes as [`FT_SHAPE_ELLIPSE`] with two
+///   vertices, its box's corners. A host sends the new shapes, and such an
+///   ellipse, only to a plugin registered at this minor or later; one built
+///   before is sent the tight box of the pixels such a region covers, a
+///   rectangle, as it always was.
+///   [`FtHost::read_region_native`], [`FtHost::read_region_f32`] and
+///   [`FtHost::read_region_f64`] read a box of a plane, the host decoding
+///   only the strips or tiles that cover it; on an older host
+///   `fasttiff-plugin` reads the whole plane and copies the box out. All four
+///   appended to a table read with [`covers`].
+pub const ABI_MINOR: u32 = 11;
 
 /// The one symbol a plugin library must export, NUL-terminated for `dlsym`.
 ///
@@ -606,26 +625,72 @@ open_enum! {
 ///
 /// An out-parameter rather than an array, so it may grow like every other
 /// struct here: the host fills as much of it as the plugin's own `struct_size`
-/// says the plugin allocated.
+/// says the plugin allocated. Minor 11 grew it by `line_width` and
+/// `vertex_count`; a plugin built before declares the 24 bytes it knows and
+/// is written those, and a plugin built since, on an older host, keeps what
+/// it put in the two (zeros, read as "no vertices") — such a host sends no
+/// shape that has any.
 ///
 /// Integers because a selection is over samples. Half a pixel is not something
 /// the data has, and a region whose edge fell between samples would measure
 /// differently depending on how it was rounded later.
+///
+/// The vertices of a polygon, a polyline or points are not in here: they are
+/// as many as the user drew, and an array in an out-parameter would make the
+/// host promise a lifetime it cannot state. They come from
+/// [`FtHost::selection_vertices`], into the plugin's own buffer, sized from
+/// `vertex_count`.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct FtRoi {
     pub struct_size: u32,
-    /// 0 rectangle, 1 ellipse — matching `fasttiff_plugin_api::Shape`. An
-    /// unknown shape should be read as a rectangle: its bounding box is the
-    /// only thing a reader that does not know the shape can honestly use.
+    /// An `FT_SHAPE_*` constant, matching `fasttiff_plugin_api::Shape`:
+    /// [`FT_SHAPE_RECT`], [`FT_SHAPE_ELLIPSE`], and since minor 11
+    /// [`FT_SHAPE_POLYGON`], [`FT_SHAPE_POLYLINE`] and [`FT_SHAPE_POINTS`].
+    /// An unknown shape should be read as a rectangle of the box below: the
+    /// box is the only thing a reader that does not know the shape can
+    /// honestly use.
     pub shape: u32,
-    /// The top-left corner, from the image's top-left.
+    /// The top-left corner, from the image's top-left. For a rectangle or an
+    /// ellipse, the region's own box. For a shape with vertices — an
+    /// ellipse sent with its corners among them — the tight box of the
+    /// pixels it covers on the image, the box a region read has to fetch,
+    /// with the vertices themselves free to lie outside it.
     pub x: u32,
     pub y: u32,
-    /// The extent. Never zero: a region covering nothing has no mean.
+    /// The extent. Never zero: a region covering nothing has no mean. One
+    /// that covers no pixel of the image is a 1x1 box just past its
+    /// bottom-right corner, which covers none either.
     pub w: u32,
     pub h: u32,
+    /// A polyline's width in pixels, from 1; 0 for every other shape.
+    /// Appended in minor 11.
+    pub line_width: u32,
+    /// How many vertices [`FtHost::selection_vertices`] gives for this
+    /// region: at least three for a polygon, two for a polyline, one for
+    /// points; 0 for a rectangle. 0 for an ellipse too, but for one whose
+    /// box reaches above or left of the image, which the unsigned corner
+    /// above cannot hold: two, the corners of its box. Appended in minor 11.
+    pub vertex_count: u32,
 }
+
+/// [`FtRoi::shape`]: a rectangle, the record's box.
+pub const FT_SHAPE_RECT: u32 = 0;
+/// [`FtRoi::shape`]: the ellipse inscribed in the record's box; or, from
+/// minor 11, when [`FtRoi::vertex_count`] is two, in the box between its
+/// vertices — the top-left corner and the corner past the bottom-right
+/// pixel — which may start above or left of the image, the record's box
+/// then being the tight box of the pixels it covers there.
+pub const FT_SHAPE_ELLIPSE: u32 = 1;
+/// [`FtRoi::shape`]: a closed outline through the vertices, filled even-odd.
+/// Added in minor 11.
+pub const FT_SHAPE_POLYGON: u32 = 2;
+/// [`FtRoi::shape`]: an open line through the vertices,
+/// [`FtRoi::line_width`] pixels wide. Added in minor 11.
+pub const FT_SHAPE_POLYLINE: u32 = 3;
+/// [`FtRoi::shape`]: the pixels at the vertices, each the top-left corner of
+/// its pixel. Added in minor 11.
+pub const FT_SHAPE_POINTS: u32 = 4;
 
 /// Callbacks the host provides. Every one takes the opaque `ctx` first.
 ///
@@ -853,6 +918,111 @@ pub struct FtHost {
     /// one built on `fasttiff-plugin-api`'s provided `check_plane` — answers
     /// `Ok`, and there too the read decides.
     pub check_plane: unsafe extern "C" fn(ctx: *mut c_void, c: u64, z: u64, t: u64) -> FtStatus,
+
+    /// The vertices of region `index` — the record
+    /// [`selection_roi`](Self::selection_roi) fills — into a buffer the
+    /// **plugin** owns. Appended in minor 11.
+    ///
+    /// Each vertex is two `i32`s, `x` then `y`, a pixel corner: `(x, y)` is
+    /// the top-left corner of pixel `(x, y)`. A polygon's are its corners in
+    /// order, closed back to the first; a polyline's its path; each of a
+    /// points region's is the corner of the pixel it marks, and one marked
+    /// twice is there twice; an ellipse's, when it has them, the top-left
+    /// corner of its box and the corner past its bottom-right pixel. They
+    /// may be negative or past the image, as the region may reach outside
+    /// it.
+    ///
+    /// `out` holds `cap` `i32`s, and `cap` must be at least twice the
+    /// record's [`vertex_count`](FtRoi::vertex_count). The host writes
+    /// exactly that many, never more, and never reads `out`, which therefore
+    /// need not be initialised. A region of none — a rectangle, and an
+    /// ellipse whose record holds its box — is `Ok` with nothing written,
+    /// and `out` may be null. A null (for a
+    /// region that has vertices), misaligned or short `out` is `BadArgument`
+    /// with nothing written; an index past the last region is `OutOfRange`.
+    /// A plugin registered before minor 11 has every region as a rectangle
+    /// or an ellipse whose record holds its box, so none with vertices.
+    ///
+    /// The selection only changes between runs, never during one, so what
+    /// this says for a region agrees with its record for the whole run.
+    ///
+    /// A host that predates it does not have it, and sends no region with
+    /// vertices.
+    pub selection_vertices:
+        unsafe extern "C" fn(ctx: *mut c_void, index: u64, out: *mut i32, cap: u64) -> FtStatus,
+
+    /// Decode a box of one plane in the stack's own sample type,
+    /// [`FtImageInfo::pixel_type`], into a buffer the **plugin** owns: the
+    /// `w * h` samples of columns `x..x + w` of rows `y..y + h`, row by row,
+    /// as [`read_plane_native`](Self::read_plane_native) gives them in the
+    /// whole plane. Appended in minor 11.
+    ///
+    /// Only the strips or tiles covering the box are decoded, so the cost is
+    /// that of the region rather than of the plane: a measurement over a
+    /// small region of a large stack reads about the region. A stripped file
+    /// decodes its strips' rows whole, so there the cost follows the box's
+    /// height; a tiled one's follows its area.
+    ///
+    /// The box must have a pixel and lie in the plane: `w` and `h` at least
+    /// 1, `x + w` at most the width, `y + h` at most the height. One that
+    /// does not is `OutOfRange`, as a plane outside the stack is.
+    ///
+    /// `out` holds `cap_bytes` bytes, under the rules of `read_plane_native`
+    /// with `w * h` samples in place of the plane's: non-null, aligned for
+    /// the type's sample, initialised, and holding at least `w * h` samples'
+    /// worth. The host writes exactly that many bytes, never more, and never
+    /// reads what `out` held. A null, misaligned or short buffer is
+    /// `BadArgument` with nothing written; on any other failure what `out`
+    /// holds is unspecified.
+    ///
+    /// A host that predates it does not have it, and `Unsupported` from one
+    /// that does means the same: read the whole plane and copy the box out
+    /// of it. `fasttiff-plugin` does that itself, into a plane it keeps for
+    /// the run, so a plugin built on it sees one read either way.
+    pub read_region_native: unsafe extern "C" fn(
+        ctx: *mut c_void,
+        c: u64,
+        z: u64,
+        t: u64,
+        x: u32,
+        y: u32,
+        w: u32,
+        h: u32,
+        out: *mut c_void,
+        cap_bytes: u64,
+    ) -> FtStatus,
+
+    /// As [`read_region_native`](Self::read_region_native), as `f32` in the
+    /// file's own units — the values [`read_plane_f32`](Self::read_plane_f32)
+    /// gives — with `out` holding `cap` `f32`s. Appended in minor 11.
+    pub read_region_f32: unsafe extern "C" fn(
+        ctx: *mut c_void,
+        c: u64,
+        z: u64,
+        t: u64,
+        x: u32,
+        y: u32,
+        w: u32,
+        h: u32,
+        out: *mut f32,
+        cap: u64,
+    ) -> FtStatus,
+
+    /// As [`read_region_native`](Self::read_region_native), as `f64` in the
+    /// file's own units — the values [`read_plane_f64`](Self::read_plane_f64)
+    /// gives — with `out` holding `cap` `f64`s. Appended in minor 11.
+    pub read_region_f64: unsafe extern "C" fn(
+        ctx: *mut c_void,
+        c: u64,
+        z: u64,
+        t: u64,
+        x: u32,
+        y: u32,
+        w: u32,
+        h: u32,
+        out: *mut f64,
+        cap: u64,
+    ) -> FtStatus,
 }
 
 /// One channel's colour table as [`FtHost::channel_lut`] writes it: 256
@@ -1428,7 +1598,7 @@ const _: () = {
     assert!(size_of::<FtExporterVtable>() == 8 + 3 * p);
     assert!(size_of::<FtParamSink>() == 8 + 2 * p);
     assert!(size_of::<FtSink>() == 8 + 12 * p);
-    assert!(size_of::<FtHost>() == 8 + 21 * p);
+    assert!(size_of::<FtHost>() == 8 + 25 * p);
 
     // The append rule, pinned. `CORE` is what an older host declares, so it
     // has to end exactly where the appended field begins; and the appended
@@ -1438,7 +1608,7 @@ const _: () = {
     assert!(FtRegistrar::CORE == offset_of!(FtRegistrar, add_exporter));
     assert!(FtRegistrar::WITH_EXPORTERS == size_of::<FtRegistrar>());
 
-    // The same rule for the two tables minors 2 to 10 appended to. `CORE` still
+    // The same rule for the two tables minors 2 to 11 appended to. `CORE` still
     // ends where the first optional field begins, and the newest field is last
     // — which is what every `ft_covers!` check in the workspace assumes, and
     // what the stub-the-uncovered-tail code in `fasttiff-plugin` relies on.
@@ -1454,21 +1624,35 @@ const _: () = {
     assert!(offset_of!(FtHost, animating) + p == offset_of!(FtHost, read_plane_native));
     assert!(offset_of!(FtHost, read_plane_native) + p == offset_of!(FtHost, read_plane_f64));
     assert!(offset_of!(FtHost, read_plane_f64) + p == offset_of!(FtHost, check_plane));
-    assert!(offset_of!(FtHost, check_plane) + p == size_of::<FtHost>());
+    assert!(offset_of!(FtHost, check_plane) + p == offset_of!(FtHost, selection_vertices));
+    assert!(offset_of!(FtHost, selection_vertices) + p == offset_of!(FtHost, read_region_native));
+    assert!(offset_of!(FtHost, read_region_native) + p == offset_of!(FtHost, read_region_f32));
+    assert!(offset_of!(FtHost, read_region_f32) + p == offset_of!(FtHost, read_region_f64));
+    assert!(offset_of!(FtHost, read_region_f64) + p == size_of::<FtHost>());
     assert!(FT_LUT_BYTES == 768);
     // The minor the newest field was appended in, beside the assertions an
     // append has to move: one that moves them without the bump fails here.
-    assert!(ABI_MINOR == 10);
+    assert!(ABI_MINOR == 11);
 
     // Carried by value into a plugin's own allocation, so its prologue is
-    // where a shorter one is detected.
-    assert!(size_of::<FtRoi>() == 24);
+    // where a shorter one is detected. Grown in minor 11 from 24 bytes, the
+    // size a plugin built before declares, by two `u32`s, so its alignment
+    // is still a `u32`'s and an older plugin's allocation still fits it.
+    assert!(size_of::<FtRoi>() == 32);
+    assert!(align_of::<FtRoi>() == 4);
     assert!(offset_of!(FtRoi, struct_size) == 0);
     assert!(offset_of!(FtRoi, shape) == 4);
     assert!(offset_of!(FtRoi, x) == 8);
     assert!(offset_of!(FtRoi, y) == 12);
     assert!(offset_of!(FtRoi, w) == 16);
     assert!(offset_of!(FtRoi, h) == 20);
+    assert!(offset_of!(FtRoi, line_width) == 24);
+    assert!(offset_of!(FtRoi, vertex_count) == 28);
+    assert!(FT_SHAPE_RECT == 0);
+    assert!(FT_SHAPE_ELLIPSE == 1);
+    assert!(FT_SHAPE_POLYGON == 2);
+    assert!(FT_SHAPE_POLYLINE == 3);
+    assert!(FT_SHAPE_POINTS == 4);
 
     assert!(size_of::<FtStackInfo>() == 64);
     assert!(offset_of!(FtStackInfo, mode) == 4);

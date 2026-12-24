@@ -1,5 +1,7 @@
 //! What a plugin is looking at, and how it asks for pixels.
 
+use crate::PluginError;
+
 /// The sample format a plane's pixels arrive in.
 ///
 /// This is the *file's* format, not the display's. A plugin that wants to work
@@ -98,6 +100,106 @@ impl ImageInfo {
     /// Whether `(c, z, t)` is in range.
     pub fn contains(&self, c: usize, z: usize, t: usize) -> bool {
         c < self.channels.max(1) && z < self.slices.max(1) && t < self.frames.max(1)
+    }
+
+    /// Samples in the box `(x, y, width, height)` of a plane — its top-left
+    /// pixel and its extent, the shape
+    /// [`RowSpans::bounds`](crate::RowSpans::bounds) gives a selection's —
+    /// or `None` when it is not a box a region read takes: one with no
+    /// pixel, or one reaching past the plane's right or bottom edge.
+    pub fn region_len(&self, (x, y, w, h): (u32, u32, u32, u32)) -> Option<usize> {
+        let inside = w > 0
+            && h > 0
+            && u64::from(x) + u64::from(w) <= u64::from(self.width)
+            && u64::from(y) + u64::from(h) <= u64::from(self.height);
+        if !inside {
+            return None;
+        }
+        (w as usize).checked_mul(h as usize)
+    }
+
+    /// The samples a region read of the box `region` of `plane` takes into a
+    /// buffer `len` long, or why it cannot: a plane outside the stack, or a
+    /// box with no pixel or reaching past the plane's edge
+    /// ([`region_len`](Self::region_len)), is
+    /// [`PluginError::OutOfRange`]; a buffer that is not exactly the box's
+    /// samples long is [`PluginError::Failed`]. Each error names the plane.
+    ///
+    /// What a host checks before a region read writes anything, and what a
+    /// region read made from a whole-plane read checks before it reads the
+    /// plane; [`NativeMut::fits_region`](crate::NativeMut::fits_region)
+    /// checks the lane too.
+    pub fn fits_region(
+        &self,
+        plane: Plane,
+        region: (u32, u32, u32, u32),
+        len: usize,
+    ) -> Result<usize, PluginError> {
+        let n = self.region_samples(plane, region)?;
+        if len == n {
+            return Ok(n);
+        }
+        let (x, y, w, h) = region;
+        Err(PluginError::failed(format!(
+            "a buffer of {len} samples cannot hold the {w}x{h} box at ({x}, {y}) of plane \
+             (c{}, z{}, t{}), which has {n}",
+            plane.c, plane.z, plane.t
+        )))
+    }
+
+    /// The samples in the box `region` of `plane`, or why a region read of
+    /// it cannot be: [`fits_region`](Self::fits_region) without the buffer.
+    pub(crate) fn region_samples(
+        &self,
+        plane: Plane,
+        (x, y, w, h): (u32, u32, u32, u32),
+    ) -> Result<usize, PluginError> {
+        let at = || format!("plane (c{}, z{}, t{})", plane.c, plane.z, plane.t);
+        if !self.contains(plane.c, plane.z, plane.t) {
+            return Err(PluginError::OutOfRange(at()));
+        }
+        self.region_len((x, y, w, h)).ok_or_else(|| {
+            PluginError::OutOfRange(format!(
+                "the {w}x{h} box at ({x}, {y}) is not inside the {}x{} {}",
+                self.width,
+                self.height,
+                at()
+            ))
+        })
+    }
+
+    /// Copy the box `region` of `whole`, one plane of this image row by
+    /// row, into `out`, row by row: what a region read made from a
+    /// whole-plane read hands back, and what a tool cutting a box out of a
+    /// plane it holds does — the same samples a region read of the box
+    /// gives.
+    ///
+    /// Refused with nothing written, as [`fits_region`](Self::fits_region)
+    /// refuses, when the box is not in the plane or `out` is not its
+    /// samples long, and when `whole` is not one plane long.
+    pub fn copy_region<T: Copy>(
+        &self,
+        whole: &[T],
+        region: (u32, u32, u32, u32),
+        out: &mut [T],
+    ) -> Result<(), PluginError> {
+        let (x, y, w, h) = region;
+        if self.region_len(region) != Some(out.len()) || whole.len() != self.plane_len() {
+            return Err(PluginError::failed(format!(
+                "the {w}x{h} box at ({x}, {y}) of a {}x{} plane cannot be copied from {} \
+                 samples into {}",
+                self.width,
+                self.height,
+                whole.len(),
+                out.len()
+            )));
+        }
+        let (x, y, w, width) = (x as usize, y as usize, w as usize, self.width as usize);
+        for (r, row) in out.chunks_exact_mut(w).enumerate() {
+            let at = (y + r) * width + x;
+            row.copy_from_slice(&whole[at..at + w]);
+        }
+        Ok(())
     }
 }
 

@@ -189,4 +189,14 @@ pub const API_VERSION_MAJOR: u32 = 1;
 /// (ImageJ's rule), [`RegionStats`] measures them and [`Table`] holds
 /// results. No C ABI change: a host hands a vertex shape across it as the
 /// tight box of the pixels it covers.
-pub const API_VERSION_MINOR: u32 = 8;
+/// 9: reads of part of a plane. [`HostContext::read_region_f32_into`],
+/// [`HostContext::read_region_f64_into`] and [`HostContext::read_region_native`]
+/// read a box of a plane, with the `Vec` forms in [`HostContextExt`];
+/// [`ImageInfo::region_len`], [`ImageInfo::fits_region`] and
+/// [`NativeMut::fits_region`] check a box, and [`ImageInfo::copy_region`]
+/// cuts one out of a plane held whole. The reads are provided from
+/// the whole-plane reads, so a host that does not override them still
+/// answers. Carried by the C ABI's minor 11, which also carries a selection's
+/// vertices, so a polygon, a polyline or points reach a plugin across it as
+/// themselves.
+pub const API_VERSION_MINOR: u32 = 9;

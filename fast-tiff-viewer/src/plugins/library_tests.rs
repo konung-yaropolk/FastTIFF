@@ -18,7 +18,8 @@
 
 use super::*;
 use fasttiff_plugin_api::{
-    HostContextExt, ImageInfo, ImageResult, StackInfo, ViewParams, VolumeMode, VolumeView,
+    HostContextExt, ImageInfo, ImageResult, NativeBuf, StackInfo, ViewParams, VolumeMode,
+    VolumeView,
 };
 
 // ------------------------------------------------------------ a host to run in
@@ -2805,6 +2806,8 @@ fn a_region_that_was_never_drawn_is_out_of_range() {
             y: 0,
             w: 0,
             h: 0,
+            line_width: 0,
+            vertex_count: 0,
         };
         assert_eq!(
             (table.selection_roi)(table.ctx, 0, &mut roi),
@@ -3692,4 +3695,519 @@ fn a_colour_set_after_the_planes_is_in_the_file() {
     assert_eq!(back.meta.channel_display[0].lut[255], [255, 0, 255]);
     drop(file);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ------------------------------------- regions with vertices, and reads of boxes
+
+/// A [`FakeHost`] whose user drew `regions` on its 2x2 plane.
+struct Drawn {
+    base: FakeHost,
+    regions: Vec<fasttiff_plugin_api::Roi>,
+}
+
+impl HostContext for Drawn {
+    fn image(&self) -> ImageInfo {
+        self.base.image()
+    }
+    fn view(&self) -> &ViewParams {
+        self.base.view()
+    }
+    fn stack_info(&self) -> &StackInfo {
+        self.base.stack_info()
+    }
+    fn read_plane_u16_into(&mut self, p: Plane, out: &mut [u16]) -> Result<(), PluginError> {
+        self.base.read_plane_u16_into(p, out)
+    }
+    fn read_plane_f32_into(&mut self, p: Plane, out: &mut [f32]) -> Result<(), PluginError> {
+        self.base.read_plane_f32_into(p, out)
+    }
+    fn selection(&self) -> fasttiff_plugin_api::Selection<'_> {
+        &self.regions
+    }
+    fn progress(&mut self, f: f32) -> bool {
+        self.base.progress(f)
+    }
+    fn log(&mut self, m: &str) {
+        self.base.log(m)
+    }
+}
+
+/// One region of each shape: a rectangle, a polygon reaching off the
+/// image, a polyline three pixels wide, points with one marked twice, a
+/// polygon wholly off the image, an ellipse on the image and one reaching
+/// above and left of it.
+fn drawn() -> Vec<fasttiff_plugin_api::Roi> {
+    use fasttiff_plugin_api::Roi;
+    vec![
+        Roi::rect(0, 0, 1, 2).unwrap(),
+        Roi::polygon(vec![(-1, 0), (2, 0), (2, 3)]).unwrap(),
+        Roi::polyline(vec![(0, 1), (2, 1)], 3).unwrap(),
+        Roi::points(vec![(1, 1), (0, 1), (1, 1)]).unwrap(),
+        Roi::polygon(vec![(5, 5), (8, 5), (8, 8)]).unwrap(),
+        Roi::ellipse(1, 0, 1, 2).unwrap(),
+        Roi::ellipse(-1, -1, 3, 4).unwrap(),
+    ]
+}
+
+/// An allocation of exactly `bytes` bytes, aligned to `align` and filled
+/// with `fill`: an out-parameter as a plugin makes one, so that under Miri a
+/// host writing a byte past it fails.
+struct Block {
+    ptr: *mut u8,
+    layout: std::alloc::Layout,
+}
+
+impl Block {
+    fn new(bytes: usize, align: usize, fill: u8) -> Self {
+        let layout = std::alloc::Layout::from_size_align(bytes.max(1), align).unwrap();
+        // SAFETY: a non-zero size and a power-of-two alignment.
+        let ptr = unsafe { std::alloc::alloc(layout) };
+        assert!(!ptr.is_null());
+        // SAFETY: `ptr` holds `layout.size()` bytes.
+        unsafe { std::ptr::write_bytes(ptr, fill, layout.size()) };
+        Block { ptr, layout }
+    }
+
+    fn bytes(&self) -> &[u8] {
+        // SAFETY: initialised by `new`, and only ever written by the host
+        // within it.
+        unsafe { std::slice::from_raw_parts(self.ptr, self.layout.size()) }
+    }
+
+    fn at<T>(&self) -> *mut T {
+        self.ptr.cast()
+    }
+}
+
+impl Drop for Block {
+    fn drop(&mut self) {
+        // SAFETY: allocated by `new` with this layout.
+        unsafe { std::alloc::dealloc(self.ptr, self.layout) }
+    }
+}
+
+/// The `u32` at `word` of `block`, as the region record lays them out.
+fn word(block: &Block, word: usize) -> u32 {
+    u32::from_ne_bytes(block.bytes()[4 * word..4 * word + 4].try_into().unwrap())
+}
+
+/// Region `index`'s record as a plugin allocating `size` bytes of it gets
+/// it: the status, and the record's words.
+///
+/// # Safety
+/// `table` must be a live host table.
+unsafe fn record_of(table: &abi::FtHost, index: u64, size: usize) -> (abi::FtStatus, Vec<u32>) {
+    let block = Block::new(size, 4, 0xab);
+    block.at::<u32>().write(size as u32);
+    let st = (table.selection_roi)(table.ctx, index, block.at());
+    (st, (0..size / 4).map(|w| word(&block, w)).collect())
+}
+
+/// A plugin built before minor 11 allocates a 24-byte region record and is
+/// filled only that far: a rectangle as itself, an ellipse on the image as
+/// itself, and a polygon, a polyline, points or an ellipse reaching above or
+/// left of the image as the tight box of the pixels it covers, a rectangle —
+/// with no vertices to ask for. Under Miri a record written past its 24
+/// bytes fails.
+#[test]
+fn a_plugin_before_minor_11_sees_a_vertex_region_as_its_box() {
+    for minor in [0, 9, 10] {
+        let mut inner = Drawn {
+            base: FakeHost::default(),
+            regions: drawn(),
+        };
+        let regions = inner.regions.clone();
+        let cell = Gated::new(HostCell::new(&mut inner, "n".into(), String::new(), minor));
+        let table = host_table(&cell);
+        for (i, roi) in regions.iter().enumerate() {
+            // SAFETY: the table's own context, alive for the calls.
+            let (st, words) = unsafe { record_of(&table, i as u64, 24) };
+            assert_eq!(st, abi::FtStatus::Ok);
+            let (shape, (x, y, w, h)) = match roi.shape() {
+                fasttiff_plugin_api::Shape::Rect => (abi::FT_SHAPE_RECT, (0, 0, 1, 2)),
+                fasttiff_plugin_api::Shape::Ellipse if roi.bounds().x0 >= 0 => {
+                    (abi::FT_SHAPE_ELLIPSE, (1, 0, 1, 2))
+                }
+                _ => (
+                    abi::FT_SHAPE_RECT,
+                    roi.spans(2, 2).bounds().unwrap_or((2, 2, 1, 1)),
+                ),
+            };
+            assert_eq!(words, [24, shape, x, y, w, h], "minor {minor}, {i}");
+            // SAFETY: as above; nothing is written for a region with none.
+            let st =
+                unsafe { (table.selection_vertices)(table.ctx, i as u64, std::ptr::null_mut(), 0) };
+            assert_eq!(
+                st,
+                abi::FtStatus::Ok,
+                "minor {minor}, {i}: vertices to ask for"
+            );
+        }
+    }
+}
+
+/// From minor 11 a polygon, a polyline and points cross as themselves: the
+/// shape, its line width, its vertex count, and as its box the tight box of
+/// the pixels it covers (or a 1x1 box past the image's corner for one that
+/// covers none); and `selection_vertices` writes exactly its vertices into
+/// a buffer of exactly that many. A record and a buffer each allocated to
+/// the byte, so under Miri a write past either fails.
+#[test]
+fn a_vertex_region_crosses_as_itself_from_minor_11() {
+    use fasttiff_plugin_api::Shape;
+    let mut inner = Drawn {
+        base: FakeHost::default(),
+        regions: drawn(),
+    };
+    let regions = inner.regions.clone();
+    let cell = Gated::new(HostCell::new(
+        &mut inner,
+        "n".into(),
+        String::new(),
+        abi::ABI_MINOR,
+    ));
+    let table = host_table(&cell);
+    let size = std::mem::size_of::<abi::FtRoi>();
+    for (i, roi) in regions.iter().enumerate() {
+        // SAFETY: the table's own context, alive for the calls.
+        let (st, words) = unsafe { record_of(&table, i as u64, size) };
+        assert_eq!(st, abi::FtStatus::Ok);
+        let n = roi.vertices().len() as u32;
+        let tight = roi.spans(2, 2).bounds().unwrap_or((2, 2, 1, 1));
+        let b = roi.bounds();
+        let (shape, (x, y, w, h), width, count) = match roi.shape() {
+            Shape::Rect => (abi::FT_SHAPE_RECT, (0, 0, 1, 2), 0, 0),
+            Shape::Polygon => (abi::FT_SHAPE_POLYGON, tight, 0, n),
+            Shape::Polyline { width } => (abi::FT_SHAPE_POLYLINE, tight, width, n),
+            Shape::Points => (abi::FT_SHAPE_POINTS, tight, 0, n),
+            Shape::Ellipse if b.x0 >= 0 => (abi::FT_SHAPE_ELLIPSE, (1, 0, 1, 2), 0, 0),
+            // Its corner is above and left of the image, where the record's
+            // cannot go: its corners come as two vertices.
+            Shape::Ellipse => (abi::FT_SHAPE_ELLIPSE, tight, 0, 2),
+        };
+        assert_eq!(words, [size as u32, shape, x, y, w, h, width, count], "{i}");
+
+        let flat: Vec<i32> = if count == 2 && roi.shape() == Shape::Ellipse {
+            vec![b.x0, b.y0, b.x1, b.y1]
+        } else {
+            roi.vertices().iter().flat_map(|&(x, y)| [x, y]).collect()
+        };
+        let block = Block::new(4 * flat.len(), 4, 0xab);
+        // SAFETY: as above; the block holds exactly the vertices.
+        let st = unsafe {
+            (table.selection_vertices)(table.ctx, i as u64, block.at(), flat.len() as u64)
+        };
+        assert_eq!(st, abi::FtStatus::Ok, "{i}");
+        let got: Vec<i32> = (0..flat.len()).map(|w| word(&block, w) as i32).collect();
+        assert_eq!(got, flat, "{i}");
+    }
+    // The polyline's width and a repeated point crossed.
+    assert_eq!(regions[2].shape(), Shape::Polyline { width: 3 });
+    assert_eq!(regions[3].vertices().len(), 3);
+}
+
+/// A vertex buffer that cannot hold a region's vertices — null, a vertex
+/// short, misaligned — is refused with nothing written; a region past the
+/// last is out of range; a rectangle has none, and a null buffer is fine.
+#[test]
+fn a_vertex_buffer_that_cannot_hold_them_is_refused() {
+    let mut inner = Drawn {
+        base: FakeHost::default(),
+        regions: drawn(),
+    };
+    let cell = Gated::new(HostCell::new(
+        &mut inner,
+        "n".into(),
+        String::new(),
+        abi::ABI_MINOR,
+    ));
+    let table = host_table(&cell);
+    // SAFETY (each call): the table's own context; every buffer is the
+    // plugin's for the `cap` it states.
+    unsafe {
+        let st = (table.selection_vertices)(table.ctx, 1, std::ptr::null_mut(), 6);
+        assert_eq!(st, abi::FtStatus::BadArgument, "null");
+        let short = Block::new(4 * 5, 4, 0xab);
+        let st = (table.selection_vertices)(table.ctx, 1, short.at(), 5);
+        assert_eq!(st, abi::FtStatus::BadArgument, "a vertex short");
+        assert!(short.bytes().iter().all(|&b| b == 0xab), "written");
+        let wide = Block::new(4 * 7, 4, 0xab);
+        let st = (table.selection_vertices)(table.ctx, 1, wide.ptr.add(1).cast(), 6);
+        assert_eq!(st, abi::FtStatus::BadArgument, "misaligned");
+        assert!(wide.bytes().iter().all(|&b| b == 0xab), "written");
+        let st = (table.selection_vertices)(table.ctx, 7, wide.at(), 6);
+        assert_eq!(st, abi::FtStatus::OutOfRange);
+        let st = (table.selection_vertices)(table.ctx, u64::MAX, wide.at(), 6);
+        assert_eq!(st, abi::FtStatus::OutOfRange);
+        let st = (table.selection_vertices)(table.ctx, 0, std::ptr::null_mut(), 0);
+        assert_eq!(st, abi::FtStatus::Ok, "a rectangle has no vertices");
+    }
+}
+
+/// A box of a plane crosses into the plugin's buffer, as `f32`, as `f64`
+/// and in the stack's type, each buffer allocated to exactly the box's
+/// bytes; and one that cannot hold it — null, short, misaligned — is
+/// refused before the host reads anything, as a box past the plane, one
+/// with no pixel and a plane outside the stack are out of range.
+#[test]
+fn a_box_of_a_plane_crosses_into_the_plugins_buffer() {
+    let mut inner = FakeHost::default();
+    let cell = Gated::new(HostCell::new(
+        &mut inner,
+        "n".into(),
+        String::new(),
+        abi::ABI_MINOR,
+    ));
+    let t = host_table(&cell);
+    // The right column of [1, 2, 3, 4].
+    let (x, y, w, h) = (1, 0, 1, 2);
+    // SAFETY (each call): the table's own context, and buffers the plugin's
+    // for the capacity each states.
+    unsafe {
+        let b32 = Block::new(8, 4, 0xab);
+        let st = (t.read_region_f32)(t.ctx, 0, 0, 0, x, y, w, h, b32.at(), 2);
+        assert_eq!(st, abi::FtStatus::Ok);
+        assert_eq!(
+            [word(&b32, 0), word(&b32, 1)],
+            [2f32.to_bits(), 4f32.to_bits()]
+        );
+        let b64 = Block::new(16, 8, 0xab);
+        let st = (t.read_region_f64)(t.ctx, 0, 0, 0, x, y, w, h, b64.at(), 2);
+        assert_eq!(st, abi::FtStatus::Ok);
+        assert_eq!(*b64.at::<[f64; 2]>(), [2.0, 4.0]);
+        let native = Block::new(8, 4, 0xab);
+        let st = (t.read_region_native)(t.ctx, 0, 0, 0, x, y, w, h, native.at(), 8);
+        assert_eq!(st, abi::FtStatus::Ok);
+        assert_eq!(
+            [word(&native, 0), word(&native, 1)],
+            [2f32.to_bits(), 4f32.to_bits()]
+        );
+
+        let untouched = |b: &Block| b.bytes().iter().all(|&v| v == 0xab);
+        let st = (t.read_region_f32)(t.ctx, 0, 0, 0, x, y, w, h, std::ptr::null_mut(), 2);
+        assert_eq!(st, abi::FtStatus::BadArgument, "null");
+        let short = Block::new(4, 4, 0xab);
+        let st = (t.read_region_f32)(t.ctx, 0, 0, 0, x, y, w, h, short.at(), 1);
+        assert_eq!(st, abi::FtStatus::BadArgument, "short");
+        assert!(untouched(&short));
+        let st = (t.read_region_native)(t.ctx, 0, 0, 0, x, y, w, h, short.at(), 4);
+        assert_eq!(st, abi::FtStatus::BadArgument, "native short");
+        assert!(untouched(&short));
+        let odd = Block::new(12, 4, 0xab);
+        let st = (t.read_region_f32)(t.ctx, 0, 0, 0, x, y, w, h, odd.ptr.add(1).cast(), 2);
+        assert_eq!(st, abi::FtStatus::BadArgument, "misaligned");
+        assert!(untouched(&odd));
+        for (c, bx, by, bw, bh) in [
+            (0, 2, 0, 1, 1),
+            (0, 1, 1, 1, 2),
+            (0, 0, 0, 0, 1),
+            (1, 0, 0, 1, 1),
+        ] {
+            let b = Block::new(8, 4, 0xab);
+            let st = (t.read_region_f32)(t.ctx, c, 0, 0, bx, by, bw, bh, b.at(), 2);
+            assert_eq!(
+                st,
+                abi::FtStatus::OutOfRange,
+                "({c}, {bx}, {by}, {bw}, {bh})"
+            );
+            assert!(untouched(&b));
+        }
+    }
+}
+
+/// A plugin built before the wide types is told `F32` for a wide stack, and
+/// a native box of it is the box's `f32` values, four bytes a sample, as a
+/// native plane is; from minor 10 it is the stack's own samples.
+#[test]
+fn a_native_box_of_a_wide_stack_is_held_back_as_a_plane_is() {
+    for (minor, bytes) in [(9, 4), (abi::ABI_MINOR, 8)] {
+        let mut inner = Typed::new(PixelType::F64);
+        let cell = Gated::new(HostCell::new(&mut inner, "n".into(), String::new(), minor));
+        let t = host_table(&cell);
+        let b = Block::new(2 * bytes, bytes, 0xab);
+        // SAFETY: the table's own context, and a buffer of exactly the box.
+        let st =
+            unsafe { (t.read_region_native)(t.ctx, 0, 0, 0, 1, 0, 1, 2, b.at(), 2 * bytes as u64) };
+        assert_eq!(st, abi::FtStatus::Ok, "minor {minor}");
+        // [`TYPED`]'s right column.
+        let want: Vec<u8> = if bytes == 4 {
+            [0.4f32, 300.0]
+                .iter()
+                .flat_map(|v| v.to_ne_bytes())
+                .collect()
+        } else {
+            [0.4f32, 300.0]
+                .iter()
+                .flat_map(|&v| f64::from(v).to_ne_bytes())
+                .collect()
+        };
+        assert_eq!(b.bytes(), want, "minor {minor}");
+    }
+}
+
+/// The bytes of a plane in its lane, in this machine's order.
+fn lane_bytes(plane: &PlaneRef<'_>) -> Vec<u8> {
+    match *plane {
+        PlaneRef::U8(s) => s.to_vec(),
+        PlaneRef::U16(s) => bytemuck::cast_slice(s).to_vec(),
+        PlaneRef::F32(s) => bytemuck::cast_slice(s).to_vec(),
+        PlaneRef::U32(s) => bytemuck::cast_slice(s).to_vec(),
+        PlaneRef::F64(s) => bytemuck::cast_slice(s).to_vec(),
+    }
+}
+
+/// A native box of a stack of every type crosses into a buffer of exactly
+/// its bytes, aligned only for the type: the box's samples of the native
+/// plane. A buffer a byte short is refused with nothing written.
+///
+/// Each type has its own arm in the table's native region read, and each
+/// arm turns the plugin's byte count into samples of its lane: under Miri,
+/// an arm that took the bytes for samples would let the host write past the
+/// short buffer, and fail.
+#[test]
+fn a_native_box_of_every_type_crosses_into_exactly_its_bytes() {
+    for ty in EVERY_TYPE {
+        let k = ty.bytes();
+        // Samples 1 and 3, the right column, of the plane read whole.
+        let want = {
+            let mut buf = NativeBuf::new();
+            let mut whole = Typed::new(ty);
+            let plane = whole
+                .read_plane_native_buf(Plane::new(0, 0, 0), &mut buf)
+                .expect("the whole plane");
+            let bytes = lane_bytes(&plane);
+            [&bytes[k..2 * k], &bytes[3 * k..4 * k]].concat()
+        };
+        let mut inner = Typed::new(ty);
+        let (x, y, w, h) = (1, 0, 1, 2);
+        let b = Block::new(2 * k, k, 0xab);
+        let short = Block::new(2 * k - 1, k, 0xab);
+        {
+            let cell = Gated::new(HostCell::new(
+                &mut inner,
+                "n".into(),
+                String::new(),
+                abi::ABI_MINOR,
+            ));
+            let t = host_table(&cell);
+            // SAFETY (both calls): the table's own context, and buffers the
+            // plugin's for the bytes each states.
+            unsafe {
+                let st = (t.read_region_native)(t.ctx, 0, 0, 0, x, y, w, h, b.at(), 2 * k as u64);
+                assert_eq!(st, abi::FtStatus::Ok, "{ty:?}");
+                let st = (t.read_region_native)(
+                    t.ctx,
+                    0,
+                    0,
+                    0,
+                    x,
+                    y,
+                    w,
+                    h,
+                    short.at(),
+                    2 * k as u64 - 1,
+                );
+                assert_eq!(st, abi::FtStatus::BadArgument, "{ty:?}: a byte short");
+            }
+        }
+        assert_eq!(b.bytes(), want, "{ty:?}");
+        assert!(
+            short.bytes().iter().all(|&v| v == 0xab),
+            "{ty:?}: the short buffer was written"
+        );
+        // The good read was the one native read the host was asked for.
+        assert_eq!(inner.at.len(), 1, "{ty:?}");
+    }
+}
+
+/// The shims a dialog and an import run through refuse a box with their own
+/// refusal, as they refuse a plane, without asking the host behind them
+/// about the plane first: the provided region reads would check it and make
+/// a plane's buffer before the plane read beneath them refused, and an
+/// import's zero-sized image would have them say the box is out of range.
+#[test]
+fn a_dialog_or_an_import_reads_no_box() {
+    struct Quiet;
+    impl ImportHost for Quiet {
+        fn progress(&mut self, _f: f32) -> bool {
+            true
+        }
+        fn log(&mut self, _m: &str) {}
+    }
+    /// [`FakeHost`], counting what a provided region read would ask of it.
+    struct Counting {
+        base: FakeHost,
+        asked: std::cell::Cell<usize>,
+    }
+    impl HostContext for Counting {
+        fn image(&self) -> ImageInfo {
+            self.base.image()
+        }
+        fn view(&self) -> &ViewParams {
+            self.base.view()
+        }
+        fn stack_info(&self) -> &StackInfo {
+            self.base.stack_info()
+        }
+        fn check_plane(&self, p: Plane) -> Result<usize, PluginError> {
+            self.asked.set(self.asked.get() + 1);
+            self.base.check_plane(p)
+        }
+        fn read_plane_u16_into(&mut self, p: Plane, o: &mut [u16]) -> Result<(), PluginError> {
+            self.base.read_plane_u16_into(p, o)
+        }
+        fn read_plane_f32_into(&mut self, p: Plane, o: &mut [f32]) -> Result<(), PluginError> {
+            self.base.read_plane_f32_into(p, o)
+        }
+        fn progress(&mut self, f: f32) -> bool {
+            self.base.progress(f)
+        }
+        fn log(&mut self, m: &str) {
+            self.base.log(m)
+        }
+    }
+    let (p, r) = (Plane::new(0, 0, 0), (0, 0, 1, 1));
+    let mut quiet = Quiet;
+    let mut import = ImportOnly(&mut quiet);
+    let none = PluginError::unsupported("no stack is open during an import");
+    assert_eq!(
+        import.read_region_f32_into(p, r, &mut [0.0]),
+        Err(none.clone())
+    );
+    assert_eq!(
+        import.read_region_f64_into(p, r, &mut [0.0]),
+        Err(none.clone())
+    );
+    assert_eq!(
+        import.read_region_native(p, r, NativeMut::U16(&mut [0])),
+        Err(none)
+    );
+    let host = Counting {
+        base: FakeHost::default(),
+        asked: std::cell::Cell::new(0),
+    };
+    let mut dialog = ReadOnly(&host);
+    let dialog_refusal = PluginError::failed("pixels cannot be read while declaring a dialog");
+    assert_eq!(
+        dialog.read_region_f32_into(p, r, &mut [0.0]),
+        Err(dialog_refusal.clone())
+    );
+    assert_eq!(
+        dialog.read_region_f64_into(p, r, &mut [0.0]),
+        Err(dialog_refusal.clone())
+    );
+    assert_eq!(
+        dialog.read_region_native(p, r, NativeMut::F32(&mut [0.0])),
+        Err(dialog_refusal)
+    );
+    assert_eq!(host.asked.get(), 0, "the host was asked about the plane");
+    // What the count would have caught: the provided read asks.
+    let mut provided = Counting {
+        base: FakeHost::default(),
+        asked: std::cell::Cell::new(0),
+    };
+    provided
+        .read_region_f32_into(p, r, &mut [0.0])
+        .expect("the provided read");
+    assert_eq!(provided.asked.get(), 1);
 }

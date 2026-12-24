@@ -641,6 +641,12 @@ pub(crate) fn reported_type(ty: PixelType, minor: u32) -> PixelType {
     }
 }
 
+/// The first plugin ABI minor whose region record has polygons, polylines
+/// and points ([`abi::FT_SHAPE_POLYGON`] and after), with their vertices
+/// behind `selection_vertices`. A plugin built before is sent each such
+/// region as the tight box of the pixels it covers ([`selection_record`]).
+const VERTEX_SELECTIONS_MINOR: u32 = 11;
+
 /// The host state a running plugin can reach, behind the C table.
 ///
 /// No plane buffer of its own: the plane readers decode straight into the
@@ -1070,6 +1076,187 @@ unsafe extern "C" fn cb_read_plane_native(
     })
 }
 
+/// A box of a plane as `f32`, into the plugin's buffer
+/// (`FtHost::read_region_f32`): the run's host's region read, which decodes
+/// only the strips or tiles under the box.
+#[allow(clippy::too_many_arguments)] // the C signature, one argument a field
+unsafe extern "C" fn cb_read_region_f32(
+    ctx: *mut std::ffi::c_void,
+    c: u64,
+    z: u64,
+    t: u64,
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+    out: *mut f32,
+    cap: u64,
+) -> abi::FtStatus {
+    host_guard(|| {
+        let Some(mut cell) = enter::<HostCell>(ctx) else {
+            return abi::FtStatus::BadArgument;
+        };
+        // SAFETY: as in `cb_read_plane_f32`, for the box's samples.
+        read_region_for(
+            &mut cell,
+            (c, z, t),
+            (x, y, w, h),
+            out,
+            cap,
+            |h, p, r, s| h.read_region_f32_into(p, r, s),
+        )
+    })
+}
+
+/// A box of a plane as `f64` (`FtHost::read_region_f64`), likewise.
+#[allow(clippy::too_many_arguments)] // the C signature
+unsafe extern "C" fn cb_read_region_f64(
+    ctx: *mut std::ffi::c_void,
+    c: u64,
+    z: u64,
+    t: u64,
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+    out: *mut f64,
+    cap: u64,
+) -> abi::FtStatus {
+    host_guard(|| {
+        let Some(mut cell) = enter::<HostCell>(ctx) else {
+            return abi::FtStatus::BadArgument;
+        };
+        // SAFETY: as in `cb_read_region_f32`.
+        read_region_for(
+            &mut cell,
+            (c, z, t),
+            (x, y, w, h),
+            out,
+            cap,
+            |h, p, r, s| h.read_region_f64_into(p, r, s),
+        )
+    })
+}
+
+/// A box of a plane in the stack's own sample type
+/// (`FtHost::read_region_native`): [`cb_read_plane_native`] for the box,
+/// checked and held back as that is — a plugin told `F32` for a wide stack
+/// is given the box's `f32` values.
+#[allow(clippy::too_many_arguments)] // the C signature
+unsafe extern "C" fn cb_read_region_native(
+    ctx: *mut std::ffi::c_void,
+    c: u64,
+    z: u64,
+    t: u64,
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+    out: *mut std::ffi::c_void,
+    cap_bytes: u64,
+) -> abi::FtStatus {
+    host_guard(|| {
+        let Some(mut cell) = enter::<HostCell>(ctx) else {
+            return abi::FtStatus::BadArgument;
+        };
+        let (at, region) = ((c, z, t), (x, y, w, h));
+        let held_back = cell.image().pixel_type != cell.inner.image().pixel_type;
+        // SAFETY (each arm): as in `cb_read_plane_native`, for the box.
+        match cell.image().pixel_type {
+            PixelType::U8 => read_region_for(
+                &mut cell,
+                at,
+                region,
+                out.cast::<u8>(),
+                cap_bytes,
+                |h, p, r, s| h.read_region_native(p, r, NativeMut::U8(s)),
+            ),
+            PixelType::U16 | PixelType::I16 => read_region_for(
+                &mut cell,
+                at,
+                region,
+                out.cast::<u16>(),
+                cap_bytes / 2,
+                |h, p, r, s| h.read_region_native(p, r, NativeMut::U16(s)),
+            ),
+            PixelType::F32 if held_back => read_region_for(
+                &mut cell,
+                at,
+                region,
+                out.cast::<f32>(),
+                cap_bytes / 4,
+                |h, p, r, s| h.read_region_f32_into(p, r, s),
+            ),
+            PixelType::F32 => read_region_for(
+                &mut cell,
+                at,
+                region,
+                out.cast::<f32>(),
+                cap_bytes / 4,
+                |h, p, r, s| h.read_region_native(p, r, NativeMut::F32(s)),
+            ),
+            PixelType::U32 | PixelType::I32 => read_region_for(
+                &mut cell,
+                at,
+                region,
+                out.cast::<u32>(),
+                cap_bytes / 4,
+                |h, p, r, s| h.read_region_native(p, r, NativeMut::U32(s)),
+            ),
+            PixelType::F64 => read_region_for(
+                &mut cell,
+                at,
+                region,
+                out.cast::<f64>(),
+                cap_bytes / 8,
+                |h, p, r, s| h.read_region_native(p, r, NativeMut::F64(s)),
+            ),
+        }
+    })
+}
+
+/// One region read for a plugin: [`read_plane_for`] for the box `w * h`
+/// samples long. The buffer is checked first, as a plane read's is; then a
+/// box with no pixel or past the plane's edge is out of range, as a plane
+/// outside the stack is, before the run's host is asked.
+///
+/// # Safety
+/// As [`plugin_plane`], for `out` and `cap`.
+unsafe fn read_region_for<T>(
+    cell: &mut HostCell,
+    (c, z, t): (u64, u64, u64),
+    region: (u32, u32, u32, u32),
+    out: *mut T,
+    cap: u64,
+    read: impl FnOnce(
+        &mut dyn HostContext,
+        Plane,
+        (u32, u32, u32, u32),
+        &mut [T],
+    ) -> Result<(), PluginError>,
+) -> abi::FtStatus {
+    let (_, _, w, h) = region;
+    // In `u64`, where it cannot overflow; a count no `usize` holds is no
+    // buffer's, and `plugin_plane` refuses it as one too large.
+    let need = usize::try_from(u64::from(w) * u64::from(h)).unwrap_or(usize::MAX);
+    // SAFETY: the caller's.
+    let Some(out) = (unsafe { plugin_plane(out, cap, need) }) else {
+        return abi::FtStatus::BadArgument;
+    };
+    let index = |i: u64| usize::try_from(i).ok();
+    let (Some(c), Some(z), Some(t)) = (index(c), index(z), index(t)) else {
+        return abi::FtStatus::OutOfRange;
+    };
+    if cell.inner.image().region_len(region).is_none() {
+        return abi::FtStatus::OutOfRange;
+    }
+    match read(&mut *cell.inner, Plane::new(c, z, t), region, out) {
+        Ok(()) => abi::FtStatus::Ok,
+        Err(PluginError::OutOfRange(_)) => abi::FtStatus::OutOfRange,
+        Err(_) => abi::FtStatus::Error,
+    }
+}
+
 /// One plane read for a plugin: its buffer checked, then the run's host
 /// decoding straight into it.
 ///
@@ -1226,36 +1413,61 @@ unsafe extern "C" fn cb_stack_string(
     s.map(abi::FtStr::from_str).unwrap_or(abi::FtStr::EMPTY)
 }
 
-/// A region as the version-1 region record carries it, for a
-/// `width`x`height` image.
+/// A region as the region record carries it to a plugin registered at ABI
+/// minor `minor`, for a `width`x`height` image.
 ///
 /// A rectangle or an ellipse whose box starts on the image, or past its right
-/// or bottom edge, goes as itself. Anything the record has no words for — a
-/// polygon, a polyline, points, or a box reaching above or left of the image,
-/// where the record's unsigned corner cannot go — goes as the tight box of
-/// the pixels it covers on the image, a rectangle: the only thing a reader
-/// that does not know the shape can honestly use, and for a polyline without
-/// the room its bounds leave around the stroke.
+/// or bottom edge, goes as itself. From [`VERTEX_SELECTIONS_MINOR`] a
+/// polygon, a polyline or points goes as itself too: its shape, its vertex
+/// count and line width, and as its box the tight box of the pixels it
+/// covers on the image — the box a region read of it fetches — with the
+/// vertices behind `selection_vertices`. So does an ellipse reaching above or
+/// left of the image, where the record's unsigned corner cannot go: its two
+/// vertices are its box's corners. Anything the record has no words for —
+/// those four to a plugin built before — goes as that tight box, a
+/// rectangle: the only thing a reader that does not know the shape can
+/// honestly use, and for a polyline without the room its bounds leave around
+/// the stroke. A rectangle reaching above or left of the image goes so to
+/// every plugin, and is no other shape for it: the part of a rectangle on
+/// the image is a rectangle.
 ///
-/// One that covers no pixel of the image goes as a 1x1 box just past its
+/// A box that covers no pixel of the image is a 1x1 box just past its
 /// bottom-right corner, which covers none either. The record's extent cannot
 /// be zero, and leaving the region out would number every region after it
 /// one lower in the plugin than in the host's outlines.
-fn selection_record(roi: &fasttiff_plugin_api::Roi, width: u32, height: u32) -> abi::FtRoi {
+fn selection_record(
+    roi: &fasttiff_plugin_api::Roi,
+    width: u32,
+    height: u32,
+    minor: u32,
+) -> abi::FtRoi {
     use fasttiff_plugin_api::Shape;
     let b = roi.bounds();
-    let (shape, x, y, w, h) = match roi.shape() {
-        Shape::Rect | Shape::Ellipse if b.x0 >= 0 && b.y0 >= 0 => (
-            u32::from(roi.shape() == Shape::Ellipse),
-            b.x0 as u32,
-            b.y0 as u32,
-            b.width(),
-            b.height(),
-        ),
-        _ => match roi.spans(width, height).bounds() {
-            Some((x, y, w, h)) => (0, x, y, w, h),
-            None => (0, width, height, 1, 1),
-        },
+    let tight = || {
+        roi.spans(width, height)
+            .bounds()
+            .unwrap_or((width, height, 1, 1))
+    };
+    let vertices = sent_vertices(roi, minor).and_then(|v| u32::try_from(v.len()).ok());
+    let (shape, (x, y, w, h), line_width, vertex_count) = match (roi.shape(), vertices) {
+        (Shape::Rect | Shape::Ellipse, _) if b.x0 >= 0 && b.y0 >= 0 => {
+            let shape = if roi.shape() == Shape::Ellipse {
+                abi::FT_SHAPE_ELLIPSE
+            } else {
+                abi::FT_SHAPE_RECT
+            };
+            (
+                shape,
+                (b.x0 as u32, b.y0 as u32, b.width(), b.height()),
+                0,
+                0,
+            )
+        }
+        (Shape::Ellipse, Some(n)) => (abi::FT_SHAPE_ELLIPSE, tight(), 0, n),
+        (Shape::Polygon, Some(n)) => (abi::FT_SHAPE_POLYGON, tight(), 0, n),
+        (Shape::Polyline { width }, Some(n)) => (abi::FT_SHAPE_POLYLINE, tight(), width, n),
+        (Shape::Points, Some(n)) => (abi::FT_SHAPE_POINTS, tight(), 0, n),
+        _ => (abi::FT_SHAPE_RECT, tight(), 0, 0),
     };
     abi::FtRoi {
         // Overwritten by `write_prefix` with the plugin's own, which is what
@@ -1266,7 +1478,41 @@ fn selection_record(roi: &fasttiff_plugin_api::Roi, width: u32, height: u32) -> 
         y,
         w,
         h,
+        line_width,
+        vertex_count,
     }
+}
+
+/// The vertices `selection_vertices` gives a plugin registered at minor
+/// `minor` for `roi`, from [`VERTEX_SELECTIONS_MINOR`]: a polygon's, a
+/// polyline's or points' own; and an ellipse's box's top-left corner and the
+/// corner past its bottom-right pixel, for one whose box reaches above or
+/// left of the image, which the record's unsigned corner cannot hold. `None`
+/// for every other region, and for every region before that minor, all of
+/// which go as their box; and for one with more than the record's `u32`
+/// count holds, which no region drawn or read has.
+fn sent_vertices(
+    roi: &fasttiff_plugin_api::Roi,
+    minor: u32,
+) -> Option<std::borrow::Cow<'_, [fasttiff_plugin_api::Vertex]>> {
+    use fasttiff_plugin_api::Shape;
+    if minor < VERTEX_SELECTIONS_MINOR {
+        return None;
+    }
+    let vertices = match roi.shape() {
+        Shape::Polygon | Shape::Polyline { .. } | Shape::Points => {
+            std::borrow::Cow::Borrowed(roi.vertices())
+        }
+        Shape::Ellipse => {
+            let b = roi.bounds();
+            if b.x0 >= 0 && b.y0 >= 0 {
+                return None;
+            }
+            std::borrow::Cow::Owned(vec![(b.x0, b.y0), (b.x1, b.y1)])
+        }
+        Shape::Rect => return None,
+    };
+    u32::try_from(vertices.len()).is_ok().then_some(vertices)
 }
 
 unsafe extern "C" fn cb_selection_count(ctx: *mut std::ffi::c_void) -> u64 {
@@ -1303,12 +1549,58 @@ unsafe extern "C" fn cb_selection_roi(
             return abi::FtStatus::OutOfRange;
         };
         let image = c.inner.image();
-        let filled = selection_record(roi, image.width, image.height);
+        let filled = selection_record(roi, image.width, image.height, c.minor);
         if abi::write_prefix(out, filled) {
             abi::FtStatus::Ok
         } else {
             abi::FtStatus::BadArgument
         }
+    })
+}
+
+/// The vertices of region `index` into the plugin's buffer
+/// (`FtHost::selection_vertices`): as many as its record's `vertex_count`
+/// says, which is 0 for a rectangle or an ellipse and for every region of a
+/// plugin built before [`VERTEX_SELECTIONS_MINOR`].
+///
+/// The index first, unlike `cb_selection_roi`'s null check: whether a null
+/// buffer is a bug depends on the region, as one with no vertices takes
+/// none. The buffer is written through its pointer, sample by sample, never
+/// formed into a slice, so it need not be initialised, as the contract says.
+unsafe extern "C" fn cb_selection_vertices(
+    ctx: *mut std::ffi::c_void,
+    index: u64,
+    out: *mut i32,
+    cap: u64,
+) -> abi::FtStatus {
+    host_guard(|| {
+        let Some(c) = enter::<HostCell>(ctx) else {
+            return abi::FtStatus::BadArgument;
+        };
+        let Some(roi) = usize::try_from(index)
+            .ok()
+            .and_then(|i| c.inner.selection().get(i))
+        else {
+            return abi::FtStatus::OutOfRange;
+        };
+        let Some(vertices) = sent_vertices(roi, c.minor).filter(|v| !v.is_empty()) else {
+            return abi::FtStatus::Ok;
+        };
+        // Two `i32`s a vertex, counted in `u64`, where it cannot overflow.
+        let need = 2 * vertices.len() as u64;
+        if out.is_null() || cap < need || !out.is_aligned() {
+            return abi::FtStatus::BadArgument;
+        }
+        for (i, &(x, y)) in vertices.iter().enumerate() {
+            // SAFETY: `out` is non-null and aligned, checked above, and the
+            // plugin's for `cap` `i32`s under the contract; `2 * i + 1` is
+            // below `need`, which is at most `cap`.
+            unsafe {
+                out.add(2 * i).write(x);
+                out.add(2 * i + 1).write(y);
+            }
+        }
+        abi::FtStatus::Ok
     })
 }
 
@@ -1467,6 +1759,10 @@ fn host_table(cell: &Gated<HostCell>) -> abi::FtHost {
         read_plane_native: cb_read_plane_native,
         read_plane_f64: cb_read_plane_f64,
         check_plane: cb_check_plane,
+        selection_vertices: cb_selection_vertices,
+        read_region_native: cb_read_region_native,
+        read_region_f32: cb_read_region_f32,
+        read_region_f64: cb_read_region_f64,
     }
 }
 
@@ -2799,6 +3095,37 @@ impl HostContext for ImportOnly<'_> {
             "no stack is open during an import",
         ))
     }
+    // And the region reads, whose defaults would make a plane first.
+    fn read_region_f32_into(
+        &mut self,
+        _p: Plane,
+        _r: (u32, u32, u32, u32),
+        _o: &mut [f32],
+    ) -> Result<(), PluginError> {
+        Err(PluginError::unsupported(
+            "no stack is open during an import",
+        ))
+    }
+    fn read_region_f64_into(
+        &mut self,
+        _p: Plane,
+        _r: (u32, u32, u32, u32),
+        _o: &mut [f64],
+    ) -> Result<(), PluginError> {
+        Err(PluginError::unsupported(
+            "no stack is open during an import",
+        ))
+    }
+    fn read_region_native(
+        &mut self,
+        _p: Plane,
+        _r: (u32, u32, u32, u32),
+        _o: NativeMut<'_>,
+    ) -> Result<(), PluginError> {
+        Err(PluginError::unsupported(
+            "no stack is open during an import",
+        ))
+    }
     // No plane is in a stack that is not there. The default would find
     // (0, 0, 0) in the zero-sized `image()` above, every count of which
     // counts as one, and answer that it can be read.
@@ -2887,6 +3214,37 @@ impl HostContext for ReadOnly<'_> {
         ))
     }
     fn read_plane_f64_into(&mut self, _p: Plane, _o: &mut [f64]) -> Result<(), PluginError> {
+        Err(PluginError::failed(
+            "pixels cannot be read while declaring a dialog",
+        ))
+    }
+    // And the region reads, whose defaults would make a plane first.
+    fn read_region_f32_into(
+        &mut self,
+        _p: Plane,
+        _r: (u32, u32, u32, u32),
+        _o: &mut [f32],
+    ) -> Result<(), PluginError> {
+        Err(PluginError::failed(
+            "pixels cannot be read while declaring a dialog",
+        ))
+    }
+    fn read_region_f64_into(
+        &mut self,
+        _p: Plane,
+        _r: (u32, u32, u32, u32),
+        _o: &mut [f64],
+    ) -> Result<(), PluginError> {
+        Err(PluginError::failed(
+            "pixels cannot be read while declaring a dialog",
+        ))
+    }
+    fn read_region_native(
+        &mut self,
+        _p: Plane,
+        _r: (u32, u32, u32, u32),
+        _o: NativeMut<'_>,
+    ) -> Result<(), PluginError> {
         Err(PluginError::failed(
             "pixels cannot be read while declaring a dialog",
         ))

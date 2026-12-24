@@ -467,8 +467,9 @@ fn four_bit(width: u32, height: u32, rows: u32) -> Vec<u8> {
 /// 4-bit stacks of odd widths, in several strips: every row ends inside a
 /// byte, behind a padding nibble, and every strip starts a row of its own.
 /// Read in the stack's own type, into a fresh buffer and into a dirty one,
-/// each plane is its indices one to a byte, and the `f32` read narrowed.
-/// The every-file sweep has one 4-bit file, of an even width and one strip.
+/// each plane is its indices one to a byte, and the `f32` read narrowed;
+/// a box of it, the box of those. The every-file sweep has one 4-bit file,
+/// of an even width and one strip.
 #[test]
 fn an_odd_width_4_bit_stack_in_strips_is_its_indices() {
     for (width, height, rows) in [(1, 3, 1), (5, 5, 2), (7, 4, 3)] {
@@ -493,6 +494,9 @@ fn an_odd_width_4_bit_stack_in_strips_is_its_indices() {
         host.read_plane_native(Plane::new(0, 0, 0), NativeMut::U8(&mut dirty))
             .unwrap();
         assert_eq!(dirty, want, "{name}: into a dirty buffer");
+        // And a box of one is the box of its indices, though its rows end
+        // inside a byte.
+        assert!(regions_agree(&name, &mut host, Plane::new(0, 0, 0)) > 1);
     }
 }
 
@@ -936,4 +940,536 @@ fn the_wide_lanes_of_the_native_read_are_as_stored_or_narrowed_from_f64() {
             "{stored:?} read as {reported:?}"
         );
     }
+}
+
+// ------------------------------------------------------ reads of part of a plane
+
+/// The boxes a region read is tried on in a `w`x`h` plane: the whole of it,
+/// the pixels at two of its corners, a box inside it, its halves, a column,
+/// a row, and a small box across its middle — so that, file by file, a strip
+/// or tile edge falls inside some of them and on the side of others. Only
+/// boxes with a pixel inside the plane, each once.
+fn boxes(w: u32, h: u32) -> Vec<(u32, u32, u32, u32)> {
+    let mut all = vec![
+        (0, 0, w, h),
+        (0, 0, 1, 1),
+        (w.saturating_sub(1), h.saturating_sub(1), 1, 1),
+        (w / 3, h / 3, (w / 3).max(1), (h / 3).max(1)),
+        (w / 2, 0, w - w / 2, h),
+        (0, h / 2, w, h - h / 2),
+        (1, 1, w.saturating_sub(2), h.saturating_sub(2)),
+        (w / 4, 0, 1, h),
+        (0, h / 4, w, 1),
+        (
+            (w / 2).saturating_sub(3),
+            (h / 2).saturating_sub(3),
+            w.min(6),
+            h.min(6),
+        ),
+    ];
+    all.retain(|&(x, y, bw, bh)| bw > 0 && bh > 0 && x + bw <= w && y + bh <= h);
+    all.dedup();
+    all
+}
+
+/// The box `(x, y, w, h)` of `whole`, a row-major plane `width` pixels wide
+/// of `k` elements a pixel: what a region read of it must give.
+fn cut<T: Copy>(whole: &[T], width: u32, k: usize, (x, y, w, h): (u32, u32, u32, u32)) -> Vec<T> {
+    let (x, y, w, width) = (x as usize, y as usize, w as usize, width as usize);
+    (0..h as usize)
+        .flat_map(|r| {
+            let at = ((y + r) * width + x) * k;
+            whole[at..at + w * k].iter().copied()
+        })
+        .collect()
+}
+
+/// A native read of `region` of `p`, in the lane of the stack's type, as the
+/// bytes a plugin pushing it would hand over.
+fn native_region(
+    host: &mut StackHost,
+    p: Plane,
+    region: (u32, u32, u32, u32),
+) -> Result<Vec<u8>, PluginError> {
+    fn lane<T: fasttiff_plugin_api::Lane>(
+        host: &mut StackHost,
+        p: Plane,
+        region: (u32, u32, u32, u32),
+    ) -> Result<Vec<u8>, PluginError> {
+        let mut v: Vec<T> = Vec::new();
+        host.read_region_native_vec(p, region, &mut v)?;
+        Ok(bytes_of(T::plane_ref(&v)))
+    }
+    match host.image().pixel_type {
+        PixelType::U8 => lane::<u8>(host, p, region),
+        PixelType::U16 | PixelType::I16 => lane::<u16>(host, p, region),
+        PixelType::F32 => lane::<f32>(host, p, region),
+        PixelType::U32 | PixelType::I32 => lane::<u32>(host, p, region),
+        PixelType::F64 => lane::<f64>(host, p, region),
+    }
+}
+
+/// The bits of `values`, so that a `NaN` read where it should be is equal.
+fn bits32(values: &[f32]) -> Vec<u32> {
+    values.iter().map(|v| v.to_bits()).collect()
+}
+
+fn bits64(values: &[f64]) -> Vec<u64> {
+    values.iter().map(|v| v.to_bits()).collect()
+}
+
+/// Every region read of `p` of `host` on [`boxes`], each against the box
+/// of the same read of the whole plane, as `f32`, as `f64` and in the
+/// stack's type, read at once and a piece row at a time. A plane whose
+/// whole read fails may still have boxes that read — a damaged strip
+/// outside them is not decoded — but one that reads whole reads every box,
+/// to the bit. Returns how many boxes were compared:
+/// none for a plane whose every whole read fails, whose boxes are then only
+/// read.
+fn regions_agree(name: &str, host: &mut StackHost, p: Plane) -> usize {
+    let image = host.image();
+    let width = image.width;
+    let mut compared = 0;
+    let mut whole32 = Vec::new();
+    let mut whole64 = Vec::new();
+    let f32_read = host.read_plane_f32(p, &mut whole32).is_ok();
+    let f64_read = host.read_plane_f64(p, &mut whole64).is_ok();
+    let native = host
+        .read_plane_native_buf(p, &mut NativeBuf::new())
+        .map(bytes_of)
+        .ok();
+    let checked = f32_read || f64_read || native.is_some();
+    let (mut got32, mut got64) = (Vec::new(), Vec::new());
+    for b in boxes(image.width, image.height) {
+        // As a host reads a box, and a strip or a tile row at a time, as it
+        // reads a box over more than it decodes at once.
+        for at_once in [PIECES_AT_ONCE, 1] {
+            host.pieces_at_once = at_once;
+            let at = format!("{name} {p:?} {b:?}, {at_once} bytes at once");
+            let read32 = host.read_region_f32(p, b, &mut got32);
+            if f32_read {
+                read32.unwrap_or_else(|e| panic!("{at}: f32 region refused: {e}"));
+                assert_eq!(
+                    bits32(&got32),
+                    bits32(&cut(&whole32, width, 1, b)),
+                    "{at} f32"
+                );
+            }
+            let read64 = host.read_region_f64(p, b, &mut got64);
+            if f64_read {
+                read64.unwrap_or_else(|e| panic!("{at}: f64 region refused: {e}"));
+                assert_eq!(
+                    bits64(&got64),
+                    bits64(&cut(&whole64, width, 1, b)),
+                    "{at} f64"
+                );
+            }
+            let region = native_region(host, p, b);
+            if let Some(whole) = &native {
+                let k = whole.len() / image.plane_len();
+                let got = region.unwrap_or_else(|e| panic!("{at}: native region refused: {e}"));
+                assert_eq!(got, cut(whole, width, k, b), "{at} native");
+            }
+        }
+        host.pieces_at_once = PIECES_AT_ONCE;
+        compared += usize::from(checked);
+    }
+    compared
+}
+
+/// On every file the other plugin-read oracles read — the fixtures (strips
+/// and tiles, chunky and planar RGB, LZW, Deflate and PackBits, predictors
+/// 2 and 3, both byte orders, every depth), the fuzz seeds and regressions,
+/// and the synthetic matrix — a box read of a plane is the box of the
+/// plane's own read, as `f32`, as `f64` and in the stack's type, to the
+/// bit: the strips or tiles a box decodes are the plane's, the sample read
+/// out of them is the plane's channel, and the columns copied out of them
+/// are the box's. Every plane of a file is read, up to `PLANES` of them,
+/// so the channels after the first of an RGB file are, and the slices and
+/// timepoints after the first of a stack.
+#[test]
+fn a_region_read_is_the_box_of_the_whole_plane_read_on_every_file() {
+    /// The most planes of one file read, the channels of a timepoint's
+    /// slices before the next timepoint's.
+    const PLANES: usize = 24;
+    let files = every_file();
+    let (mut boxes_read, mut later_channels, mut later_planes) = (0, 0, 0);
+    let mut kinds = std::collections::BTreeMap::<&str, usize>::new();
+    for (name, bytes) in files {
+        let Ok(doc) = Document::from_bytes(bytes, PathBuf::from(&name), false) else {
+            continue;
+        };
+        let info = doc.tiff.frames.first().cloned();
+        let mut host = host_of(&doc);
+        let image = host.image();
+        let mut n = 0;
+        let planes = (0..image.frames).flat_map(|t| {
+            (0..image.slices).flat_map(move |z| (0..image.channels).map(move |c| (c, z, t)))
+        });
+        for (c, z, t) in planes.take(PLANES) {
+            let read = regions_agree(&name, &mut host, Plane::new(c, z, t));
+            n += read;
+            if c > 0 {
+                later_channels += read;
+            }
+            if z > 0 || t > 0 {
+                later_planes += read;
+            }
+        }
+        boxes_read += n;
+        if let Some(info) = info.filter(|_| n > 0) {
+            let mut kind = |k| *kinds.entry(k).or_default() += 1;
+            if info.tile_size.is_some() {
+                kind("tiled");
+            } else if info.strip_offsets.len() > 1 {
+                kind("strips");
+            }
+            if info.compression != fast_tiff_lib::Compression::None {
+                kind("compressed");
+            }
+            match info.predictor {
+                2 => kind("predictor 2"),
+                3 => kind("predictor 3"),
+                _ => {}
+            }
+            if info.samples_per_pixel > 1 {
+                kind("several samples");
+            }
+        }
+    }
+    // Not vacuous: thousands of boxes compared, of every kind of file, and
+    // of the planes after the first, whose sample or strips a read of
+    // plane 0 alone never picks. 16 910 boxes, 8 660 of later channels and
+    // 11 920 of later slices or timepoints when this was written.
+    assert!(boxes_read > 15_000, "only {boxes_read} boxes compared");
+    assert!(
+        later_channels > 7_500,
+        "only {later_channels} boxes of channels after the first compared"
+    );
+    assert!(
+        later_planes > 10_000,
+        "only {later_planes} boxes of slices or timepoints after the first compared"
+    );
+    for (kind, least) in [
+        ("tiled", 5),
+        ("strips", 50),
+        ("compressed", 50),
+        ("predictor 2", 20),
+        ("predictor 3", 3),
+        ("several samples", 50),
+    ] {
+        assert!(
+            kinds.get(kind).is_some_and(|&n| n >= least),
+            "too few {kind} files: {kinds:?}"
+        );
+    }
+}
+
+/// `bytes` with every strip or tile of frame 0 but those `keep` names made
+/// undecodable: its first two bytes `0xff`, which no Deflate stream starts
+/// with.
+fn with_pieces_broken(bytes: &[u8], keep: impl Fn(usize) -> bool) -> Vec<u8> {
+    let doc = Document::from_bytes(bytes.to_vec(), PathBuf::from("pieces"), false).unwrap();
+    let info = &doc.tiff.frames[0];
+    let mut broken = bytes.to_vec();
+    for (i, &at) in info.strip_offsets.iter().enumerate() {
+        if !keep(i) {
+            broken[at as usize..at as usize + 2].fill(0xff);
+        }
+    }
+    broken
+}
+
+/// A region read decodes the strips or tiles covering its box and no
+/// others. The crop it reads through covers exactly those pieces — for a
+/// stripped frame the box's strips, full width; for a tiled one its tiles —
+/// and with every other piece of the file made undecodable the whole plane
+/// no longer reads, while the box reads what it did before, as `f32`, `f64`
+/// and in the stack's type.
+#[test]
+fn a_region_read_decodes_only_the_strips_or_tiles_under_its_box() {
+    use fast_tiff_lib::{Compression, SampleType, TiffWriter, WriterOptions};
+    // Stripped: Deflate with the predictor, four rows a strip, 20x32.
+    let stripped = {
+        let opts = WriterOptions::new(20, 32, SampleType::U16)
+            .compression(Compression::Deflate)
+            .predictor(true)
+            .rows_per_strip(4);
+        let mut w = TiffWriter::new(std::io::Cursor::new(Vec::new()), opts).unwrap();
+        let bytes: Vec<u8> = (0..20 * 32 * 2u32)
+            .map(|i| (i.wrapping_mul(7) ^ (i >> 5)) as u8)
+            .collect();
+        w.write_frame_bytes(&bytes).unwrap();
+        w.finish().unwrap().into_inner()
+    };
+    // Tiled: chunky RGB, Deflate with the predictor, 100x70 in 16x16 tiles.
+    let tiled = std::fs::read(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../fast-tiff-lib/tests/fixtures/tld_u8_spp3_p1_grid-pred2.tif"),
+    )
+    .unwrap();
+    // The box, the strips or tiles under it (by index), and the columns and
+    // rows they hold.
+    type Case = (
+        &'static str,
+        Vec<u8>,
+        (u32, u32, u32, u32),
+        Vec<usize>,
+        (std::ops::Range<u32>, std::ops::Range<u32>),
+    );
+    let cases: [Case; 2] = [
+        // Rows 9..15: strips 2 and 3, rows 8..16.
+        (
+            "stripped",
+            stripped,
+            (5, 9, 7, 6),
+            vec![2, 3],
+            (0..20, 8..16),
+        ),
+        // Columns 30..35 and rows 20..35: tiles 1 and 2 across, 1 and 2
+        // down, in a grid 7 tiles wide.
+        (
+            "tiled",
+            tiled,
+            (30, 20, 5, 15),
+            vec![8, 9, 15, 16],
+            (16..48, 16..48),
+        ),
+    ];
+    for (name, bytes, b @ (x, y, w, h), under, (cols, rows)) in cases {
+        let doc = Document::from_bytes(bytes.clone(), PathBuf::from(name), false).unwrap();
+        let frame = doc.tiff.frame(0).unwrap();
+        let (sub, cov) = frame
+            .crop(Crop::Region {
+                cols: x..x + w,
+                rows: y..y + h,
+            })
+            .unwrap();
+        assert_eq!((cov.cols.clone(), cov.rows.clone()), (cols, rows), "{name}");
+        let pieces: Vec<u64> = under
+            .iter()
+            .map(|&i| frame.info().strip_offsets[i])
+            .collect();
+        assert_eq!(
+            &*sub.info().strip_offsets,
+            &pieces[..],
+            "{name}: other pieces in the crop"
+        );
+
+        let p = Plane::new(0, 0, 0);
+        let mut host = host_of(&doc);
+        let width = host.image().width;
+        let (mut want32, mut want64) = (Vec::new(), Vec::new());
+        host.read_plane_f32(p, &mut want32).unwrap();
+        host.read_plane_f64(p, &mut want64).unwrap();
+        let native = host
+            .read_plane_native_buf(p, &mut NativeBuf::new())
+            .map(bytes_of)
+            .unwrap();
+
+        let broken = with_pieces_broken(&bytes, |i| under.contains(&i));
+        let doc = Document::from_bytes(broken, PathBuf::from(name), false).unwrap();
+        let mut host = host_of(&doc);
+        let mut got32 = Vec::new();
+        assert!(
+            host.read_plane_f32(p, &mut got32).is_err(),
+            "{name}: the broken pieces decoded"
+        );
+        host.read_region_f32(p, b, &mut got32).unwrap();
+        assert_eq!(
+            bits32(&got32),
+            bits32(&cut(&want32, width, 1, b)),
+            "{name} f32"
+        );
+        let mut got64 = Vec::new();
+        host.read_region_f64(p, b, &mut got64).unwrap();
+        assert_eq!(
+            bits64(&got64),
+            bits64(&cut(&want64, width, 1, b)),
+            "{name} f64"
+        );
+        let k = native.len() / host.image().plane_len();
+        assert_eq!(
+            native_region(&mut host, p, b).unwrap(),
+            cut(&native, width, k, b),
+            "{name} native"
+        );
+        // And a box reaching one row past them takes a broken one.
+        let past = (x, y, w, cov.rows.end + 1 - y);
+        assert!(
+            host.read_region_f32(p, past, &mut got32).is_err(),
+            "{name}: a box over a broken piece read"
+        );
+    }
+}
+
+/// A planar frame stored uncompressed a strip a plane — what tifffile and
+/// this library's writer make of a (C, H, W) array — is read for a box as
+/// the box's rows of its own plane: every other byte of the frame's pixels
+/// changed, the box reads what it did, the plane does not, and the host
+/// holds those rows and no more of the plane.
+#[test]
+fn a_region_of_a_planar_frame_reads_just_its_rows_of_its_plane() {
+    use fast_tiff_lib::{Compression, SampleType, TiffWriter, WriterOptions};
+    let (w, h) = (40u32, 32u32);
+    let opts = WriterOptions::new(w, h, SampleType::U16)
+        .samples_per_pixel(3)
+        .planar(true)
+        .compression(Compression::None)
+        .rows_per_strip(h);
+    let mut writer = TiffWriter::new(std::io::Cursor::new(Vec::new()), opts).unwrap();
+    let px: Vec<u8> = (0..w * h * 3 * 2).map(|i| (i * 7 + i / 89) as u8).collect();
+    writer.write_frame_bytes(&px).unwrap();
+    let bytes = writer.finish().unwrap().into_inner();
+    let doc = Document::from_bytes(bytes.clone(), PathBuf::from("planar"), false).unwrap();
+    let info = doc.tiff.frames[0].clone();
+    assert!(info.is_planar() && info.strip_offsets.len() == 3);
+    let (p, b @ (_, y, _, bh)) = (Plane::new(1, 0, 0), (5, 9, 7, 6));
+    let mut host = host_of(&doc);
+    assert_eq!(host.image().channels, 3);
+    let (mut want32, mut want64) = (Vec::new(), Vec::new());
+    host.read_plane_f32(p, &mut want32).unwrap();
+    host.read_plane_f64(p, &mut want64).unwrap();
+    let native = host
+        .read_plane_native_buf(p, &mut NativeBuf::new())
+        .map(bytes_of)
+        .unwrap();
+
+    // Every byte of the three planes but rows 9..15 of plane 1.
+    let row = u64::from(w) * 2;
+    let keep =
+        info.strip_offsets[1] + u64::from(y) * row..info.strip_offsets[1] + u64::from(y + bh) * row;
+    let mut changed = bytes.clone();
+    for &at in info.strip_offsets.iter() {
+        for i in at..at + u64::from(h) * row {
+            if !keep.contains(&i) {
+                changed[i as usize] ^= 0x5a;
+            }
+        }
+    }
+    let doc = Document::from_bytes(changed, PathBuf::from("planar"), false).unwrap();
+    let mut host = host_of(&doc);
+    let mut got32 = Vec::new();
+    host.read_plane_f32(p, &mut got32).unwrap();
+    assert_ne!(bits32(&got32), bits32(&want32), "the plane read the same");
+    host.read_region_f32(p, b, &mut got32).unwrap();
+    assert_eq!(bits32(&got32), bits32(&cut(&want32, w, 1, b)), "f32");
+    // The box's rows of its plane, at full width, as f32: what the host
+    // holds to copy the box out of.
+    assert_eq!(host.pieces.len() * 8, (w * bh * 4) as usize, "held");
+    let mut got64 = Vec::new();
+    host.read_region_f64(p, b, &mut got64).unwrap();
+    assert_eq!(bits64(&got64), bits64(&cut(&want64, w, 1, b)), "f64");
+    let k = native.len() / host.image().plane_len();
+    assert_eq!(
+        native_region(&mut host, p, b).unwrap(),
+        cut(&native, w, k, b),
+        "native"
+    );
+}
+
+/// A box over more of its pieces than the host decodes at once is read a
+/// strip, a tile row or a group of rows at a time: the host holds about its
+/// bound of them — or one piece row, where that is more — and not every
+/// covering row at full width, and the box is the same.
+#[test]
+fn a_tall_region_is_decoded_a_group_of_pieces_at_a_time() {
+    use fast_tiff_lib::{Compression, SampleType, TiffWriter, WriterOptions};
+    let (w, h) = (64u32, 256u32);
+    let file = |compression, rps| {
+        let opts = WriterOptions::new(w, h, SampleType::U16)
+            .compression(compression)
+            .predictor(compression != Compression::None)
+            .rows_per_strip(rps);
+        let mut writer = TiffWriter::new(std::io::Cursor::new(Vec::new()), opts).unwrap();
+        let px: Vec<u8> = (0..w * h * 2).map(|i| (i * 13 + i / 97) as u8).collect();
+        writer.write_frame_bytes(&px).unwrap();
+        writer.finish().unwrap().into_inner()
+    };
+    let tiled = std::fs::read(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../fast-tiff-lib/tests/fixtures/tld_u8_spp3_p1_grid-pred2.tif"),
+    )
+    .unwrap();
+    // The file, its box — the box of a vertical line — and the rows of one
+    // piece row.
+    let cases = [
+        ("one strip", file(Compression::None, h), (30, 0, 3, h), 1),
+        (
+            "strips",
+            file(Compression::Deflate, 4),
+            (30, 1, 3, h - 2),
+            4,
+        ),
+        ("tiles", tiled, (40, 3, 3, 60), 16),
+    ];
+    let at_once = 1024;
+    for (name, bytes, b, piece_rows) in cases {
+        let doc = Document::from_bytes(bytes, PathBuf::from(name), false).unwrap();
+        let p = Plane::new(0, 0, 0);
+        let mut host = host_of(&doc);
+        let width = host.image().width;
+        let mut whole = Vec::new();
+        host.read_plane_f64(p, &mut whole).unwrap();
+        let mut got = Vec::new();
+        host.read_region_f64(p, b, &mut got).unwrap();
+        assert_eq!(bits64(&got), bits64(&cut(&whole, width, 1, b)), "{name}");
+        let all_at_once = host.pieces.len() * 8;
+        let mut host = host_of(&doc);
+        host.pieces_at_once = at_once;
+        host.read_region_f64(p, b, &mut got).unwrap();
+        assert_eq!(
+            bits64(&got),
+            bits64(&cut(&whole, width, 1, b)),
+            "{name}, a group at a time"
+        );
+        let held = host.pieces.len() * 8;
+        // A tile row's columns are its tiles', not the frame's.
+        let row = if name == "tiles" { 16 } else { width as usize } * 8;
+        assert!(
+            held <= at_once.max(piece_rows * row),
+            "{name}: {held} bytes held, at once {all_at_once}"
+        );
+        assert!(
+            held * 4 <= all_at_once,
+            "{name}: {held} of {all_at_once} bytes"
+        );
+    }
+}
+
+/// A box with no pixel, or reaching past the plane, is out of range with
+/// nothing written, as a plane outside the stack is; a buffer that is not
+/// the box's samples long is refused before anything is decoded.
+#[test]
+fn a_region_outside_the_plane_is_out_of_range() {
+    let doc = fixture("tests/fixtures", "tff_u16_spp1_p2_lzw-rps4.tif");
+    let mut host = host_of(&doc);
+    let image = host.image();
+    let (w, h) = (image.width, image.height);
+    let p = Plane::new(0, 0, 0);
+    for b in [
+        (0, 0, 0, 1),
+        (0, 0, 1, 0),
+        (w, 0, 1, 1),
+        (0, h - 1, 1, 2),
+        (u32::MAX, 0, 2, 1),
+    ] {
+        let mut out = vec![7f32; 4];
+        let err = host.read_region_f32_into(p, b, &mut out).unwrap_err();
+        assert!(matches!(err, PluginError::OutOfRange(_)), "{b:?}: {err}");
+        assert_eq!(out, [7.0; 4], "{b:?}: written");
+        let err = host.read_region_f32(p, b, &mut Vec::new()).unwrap_err();
+        assert!(matches!(err, PluginError::OutOfRange(_)), "{b:?}: {err}");
+    }
+    let mut short = vec![7f32; 3];
+    let err = host
+        .read_region_f32_into(p, (0, 0, 2, 2), &mut short)
+        .unwrap_err();
+    assert!(!matches!(err, PluginError::OutOfRange(_)), "{err}");
+    assert_eq!(short, [7.0; 3]);
+    let outside = Plane::new(image.channels, 0, 0);
+    let err = host
+        .read_region_f32(outside, (0, 0, 1, 1), &mut Vec::new())
+        .unwrap_err();
+    assert!(matches!(err, PluginError::OutOfRange(_)), "{err}");
 }

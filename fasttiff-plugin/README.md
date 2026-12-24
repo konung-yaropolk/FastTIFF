@@ -187,6 +187,27 @@ let mut exact: Vec<f64> = Vec::new();
 host.read_plane_f64(Plane::new(c, z, t), &mut exact)?;
 ```
 
+A plugin measuring a region reads just the region's box rather than the
+plane: the tight box of the pixels the region covers, `(x, y, width, height)`,
+row by row.
+
+```rust
+let spans = roi.spans(info.width, info.height);   // the pixels it covers
+if let Some(b) = spans.bounds() {                  // none: off the image
+    host.read_region_f64(Plane::new(c, z, t), b, &mut buf)?;  // just the box
+    let mut stats = RegionStats::<f64>::new();
+    stats.add_box(&buf, b, &spans);
+}
+```
+
+FastTIFF decodes only the strips or tiles under the box, so tracing a small
+region through a thousand large planes costs about the region a thousand
+times, not the planes. A stripped file decodes its strips' full rows, so there
+the cost follows the box's height; a tiled one's follows its area.
+`read_region_f32` and `read_region_native_vec` read the box as `read_plane_f32`
+and `read_plane_native_vec` read a plane, and the values are the same at every
+pixel. A box with no pixel, or reaching past the plane, is `OutOfRange`.
+
 Plane coordinates are **file** coordinates. `info.channels` is what the file
 has, not what the viewer is compositing — the renderer only has six texture
 slots, so a 12-channel stack shows six, and a plugin that could only reach those
@@ -270,7 +291,22 @@ carries its own size and fields are only ever appended, so an older plugin runs
 on a newer host and a newer plugin runs on an older one — each side reads only
 the fields both agree exist.
 
-The current minor is **1.10**, which added 32-bit integer and double samples:
+The current minor is **1.11**, which carries a selection's vertices and reads
+of part of a plane. A region record may be a polygon, a polyline or points,
+with its line width and vertex count appended to `FtRoi` and the vertices
+behind `FtHost::selection_vertices`, so a plugin built on this crate gets the
+shapes the user drew. An ellipse reaching above or left of the image, which
+the record's unsigned corner cannot hold, comes as itself too, its two
+vertices the corners of its box. FastTIFF sends these only to a plugin
+registered at 1.11 or later; one built before is sent each as the tight box
+of the pixels it covers, a rectangle, as it always was. `read_region_native`,
+`read_region_f32` and `read_region_f64`, at the end of `FtHost`, read a box
+of a plane, the host decoding only the strips or tiles under it, behind
+`HostContext::read_region_native`, `read_region_f32_into` and
+`read_region_f64_into`; on an older host this crate reads the whole plane,
+into a buffer it keeps for the run, and copies the box out.
+
+Minor 1.10 added 32-bit integer and double samples:
 `FtPixelType` `U32`, `I32` and `F64` for results and stacks, and two calls at
 the end of `FtHost`. `read_plane_f64` reads a plane in the file's units
 without `f32`'s rounding, behind `HostContext::read_plane_f64_into` and
@@ -319,8 +355,34 @@ names, which an older host simply does not send.
 
 What changed in the code a plugin, or a host written for one, is made of,
 newest first. The minor above says what a host can do; this says what to
-change in yours. The first entry is `fasttiff-plugin-api` 1.8, the second
-1.7, the last two 1.6 (`API_VERSION_MINOR`).
+change in yours. The first entry is `fasttiff-plugin-api` 1.9, the second
+1.8, the third 1.7, the last two 1.6 (`API_VERSION_MINOR`).
+
+* **Vertex selections across the C table, and reads of part of a plane (ABI
+  minor 11).** A plugin built on this crate is now handed a polygon, a
+  polyline or points as itself, every vertex and a polyline's width, where it
+  was handed the tight box of the pixels the region covered: a measurement
+  over `spans` now counts the pixels the user drew around, and a plugin that
+  read every region as a rectangle sees the other shapes (`Roi::bounding_rect`
+  is its box). An ellipse reaching above or left of the image is handed over
+  as that ellipse, where it was the rectangle around the pixels it covers. `HostContext` gains `read_region_f32_into`,
+  `read_region_f64_into` and `read_region_native`, which read a box
+  `(x, y, width, height)` of a plane row by row, and `HostContextExt` their
+  `Vec` forms `read_region_f32`, `read_region_f64` and
+  `read_region_native_vec`, which size the buffer to the box. They are
+  provided from the whole-plane reads, so an implementor of `HostContext`
+  has them already — a plane per call, fine for a test host — and one reading
+  a file overrides them to decode just the box, as FastTIFF's does. A box
+  with no pixel or reaching past the plane is `OutOfRange` with nothing
+  written; `ImageInfo::region_len`, `ImageInfo::fits_region` and
+  `NativeMut::fits_region` check one — a host's override checks with
+  `fits_region` before it writes, as the provided ones do — and
+  `ImageInfo::copy_region` cuts one out of a plane already held whole.
+  Across the C table, `FtRoi` gains `line_width` and `vertex_count` (32
+  bytes, from 24) and the shapes `FT_SHAPE_POLYGON`, `FT_SHAPE_POLYLINE` and
+  `FT_SHAPE_POINTS`, and `FtHost` gains `selection_vertices`,
+  `read_region_native`, `read_region_f32` and `read_region_f64`, each buffer
+  under `read_plane_f32`'s rules with the box's samples for the plane's.
 
 * **Selections with vertices; row spans, region statistics and tables (no
   ABI change).**
@@ -359,9 +421,10 @@ change in yours. The first entry is `fasttiff-plugin-api` 1.8, the second
   same bits. Nothing changed
   across the C table: FastTIFF hands a plugin built against it a polygon, a
   polyline or points as the tight box of the pixels it covers on the image, a
-  rectangle, until the ABI carries vertices. A region with no pixel on the
-  image still crosses, as a 1x1 box just past the image's bottom-right corner,
-  so the plugin's regions keep the host's numbering.
+  rectangle, as it still hands one registered before ABI minor 11, which
+  carries the vertices. A region with no pixel on the image still crosses, as
+  a 1x1 box just past the image's bottom-right corner, so the plugin's regions
+  keep the host's numbering.
 * **32-bit integer and double samples (ABI minor 10).** `PixelType` gains
   `U32`, `I32` and `F64`, and `PlaneData`, `PlaneRef`, `NativeMut` and
   `NativeBuf` gain the `U32` and `F64` lanes they travel in, an `I32`'s

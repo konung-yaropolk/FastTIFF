@@ -133,11 +133,58 @@ fn exact_rows_split_only_a_single_uncompressed_run() {
     for bytes in [
         build(H, Compression::Deflate, false, false, 3),
         build(4, Compression::None, false, false, 3),
-        build(H, Compression::None, false, true, 3),
+        build(H, Compression::Deflate, false, true, 3),
+        build(4, Compression::None, false, true, 3),
     ] {
         let stack = TiffStack::from_bytes(bytes).unwrap();
         assert!(stack.frame(0).unwrap().uncompressed_rows(11..16).is_none());
     }
+}
+
+/// A planar frame stored uncompressed a plane to a run — one strip a plane,
+/// as this crate's writer and tifffile store a (C, H, W) array, or every
+/// plane back to back in one strip — splits too: its band holds those rows
+/// of every plane, and is itself planar, a strip a plane.
+#[test]
+fn exact_rows_split_a_planar_frame_stored_a_plane_to_a_run() {
+    let bytes = build(H, Compression::None, false, true, 3);
+    let stack = TiffStack::from_bytes(bytes.clone()).unwrap();
+    let order = stack.byte_order;
+    let frame = stack.frame(0).unwrap();
+    // The same frame as one strip holding the three planes, which the writer
+    // lays back to back.
+    let one_strip = {
+        let mut info = frame.info().clone();
+        let (offsets, plane) = (info.strip_offsets.to_vec(), u64::from(W * H));
+        assert!(
+            offsets.windows(2).all(|w| w[1] == w[0] + plane),
+            "{offsets:?}"
+        );
+        info.strip_offsets = fast_tiff_lib::Strips::One(offsets[0]);
+        info.strip_byte_counts = fast_tiff_lib::Strips::One(3 * plane);
+        info
+    };
+    let one = Frame::new(&bytes, &one_strip, order);
+    for (label, frame) in [("a strip a plane", &frame), ("one strip", &one)] {
+        let whole = reads::all(frame, Stored(order)).unwrap();
+        let cut = frame.uncompressed_rows(9..H).unwrap();
+        let inner = cut.uncompressed_rows(2..7).unwrap();
+        assert!(inner.info().is_planar(), "{label}");
+        assert_eq!(inner.info().strip_offsets.len(), 3, "{label}");
+        let planes = reads::all(&inner, Stored(order)).unwrap();
+        assert_eq!(planes.len(), 3, "{label}");
+        for (part, full) in planes.iter().zip(whole) {
+            assert_eq!(part, &full[(11 * W) as usize..(16 * W) as usize], "{label}");
+        }
+    }
+    // A strip a plane that falls a byte short of its plane is not one.
+    let mut short = frame.info().clone();
+    let mut counts = short.strip_byte_counts.to_vec();
+    counts[1] -= 1;
+    short.strip_byte_counts = counts.into();
+    assert!(Frame::new(&bytes, &short, order)
+        .uncompressed_rows(11..16)
+        .is_none());
 }
 
 /// Every codec, because the band is cut from the *strip table* and each codec

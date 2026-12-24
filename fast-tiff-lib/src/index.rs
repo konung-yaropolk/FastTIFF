@@ -182,6 +182,26 @@ impl FromIterator<u64> for Strips {
     }
 }
 
+/// The entries of `table` that `runs` name, back to back, `n` of them in
+/// all, as a table of their own: a crop's strip or tile table. One entry is
+/// held as itself, so a crop to a single strip or tile allocates nothing.
+fn gathered(
+    table: &[u64],
+    n: usize,
+    mut runs: impl Iterator<Item = std::ops::Range<usize>>,
+) -> Strips {
+    if n == 1 {
+        if let Some(run) = runs.next() {
+            return Strips::One(table[run.start]);
+        }
+    }
+    let mut v = Vec::with_capacity(n);
+    for run in runs {
+        v.extend_from_slice(&table[run]);
+    }
+    v.into()
+}
+
 /// Everything needed to locate and decode one plane (one IFD) in the file.
 #[derive(Clone, Debug)]
 pub struct FrameInfo {
@@ -434,6 +454,36 @@ impl FrameInfo {
         }
     }
 
+    /// This frame's description for `width` x `height` pixels held in the
+    /// pieces `offsets` and `counts`: what a crop of it is. Built field by
+    /// field rather than cloned and overwritten, so the source's strip
+    /// tables — thousands of entries for a large stripped or tiled frame —
+    /// are not copied on the way to being replaced.
+    pub(crate) fn cut(
+        &self,
+        width: u32,
+        height: u32,
+        offsets: Strips,
+        counts: Strips,
+    ) -> FrameInfo {
+        FrameInfo {
+            width,
+            height,
+            bits_per_sample: self.bits_per_sample,
+            samples_per_pixel: self.samples_per_pixel,
+            sample_format: self.sample_format,
+            compression: self.compression,
+            predictor: self.predictor,
+            photometric: self.photometric,
+            planar_config: self.planar_config,
+            tile_size: self.tile_size,
+            ink_set: self.ink_set,
+            strip_offsets: offsets,
+            strip_byte_counts: counts,
+            rows_per_strip: self.rows_per_strip,
+        }
+    }
+
     /// Every `step`-th piece from the one covering `rows.start`, enough of them
     /// to reach `rows.end`.
     ///
@@ -521,7 +571,6 @@ impl FrameInfo {
         }
         let taken = offsets.len() / planes.max(1);
 
-        let mut frame = self.clone();
         // The pieces sit back to back in the result, so its height is however
         // many rows they hold — the gaps between them in the original are not
         // represented, which is the whole point.
@@ -535,10 +584,8 @@ impl FrameInfo {
             self.height
                 .saturating_sub(last_idx.saturating_mul(per_piece)),
         );
-        frame.height =
-            (taken as u32).saturating_sub(1).saturating_mul(per_piece) + last_rows.max(1);
-        frame.strip_offsets = offsets.into();
-        frame.strip_byte_counts = counts.into();
+        let height = (taken as u32).saturating_sub(1).saturating_mul(per_piece) + last_rows.max(1);
+        let frame = self.cut(self.width, height, offsets.into(), counts.into());
         Ok(SampledBand {
             frame,
             first_row: first as u32 * per_piece,
@@ -604,17 +651,16 @@ impl FrameInfo {
 
         // Take the sub-rectangle of the grid out of each plane's run of tiles.
         let (nx, ny) = ((tx.end - tx.start) as usize, (ty.end - ty.start) as usize);
-        let mut offsets = Vec::with_capacity(planes * nx * ny);
-        let mut counts = Vec::with_capacity(planes * nx * ny);
-        for p in 0..planes {
+        let runs = (0..planes).flat_map(|p| {
             let plane_base = p * across as usize * down as usize;
-            for row in ty.clone() {
-                let row_base = plane_base + row as usize * across as usize;
-                let from = row_base + tx.start as usize;
-                offsets.extend_from_slice(&self.strip_offsets[from..from + nx]);
-                counts.extend_from_slice(&self.strip_byte_counts[from..from + nx]);
-            }
-        }
+            ty.clone().map(move |row| {
+                let from = plane_base + row as usize * across as usize + tx.start as usize;
+                from..from + nx
+            })
+        });
+        let n = planes * nx * ny;
+        let offsets = gathered(&self.strip_offsets, n, runs.clone());
+        let counts = gathered(&self.strip_byte_counts, n, runs);
 
         // Tile index back to pixels, saturating because the grid is sized from
         // the file's own numbers: `across` is `width.div_ceil(tw)`, so
@@ -631,14 +677,15 @@ impl FrameInfo {
         let y0 = ty.start.saturating_mul(th);
         let x1 = tx.end.saturating_mul(tw).min(self.width);
         let y1 = ty.end.saturating_mul(th).min(self.height);
-        let mut frame = self.clone();
         // `span` guarantees `start < end` and that the start tile begins inside
         // the frame, so `x1 > x0`; saturating only so that a future change to
         // `span` yields an empty crop rather than a panic here.
-        frame.width = x1.saturating_sub(x0);
-        frame.height = y1.saturating_sub(y0);
-        frame.strip_offsets = offsets.into();
-        frame.strip_byte_counts = counts.into();
+        let frame = self.cut(
+            x1.saturating_sub(x0),
+            y1.saturating_sub(y0),
+            offsets,
+            counts,
+        );
         Ok(Region {
             frame,
             rows: y0..y1,
@@ -725,13 +772,10 @@ impl FrameInfo {
             );
         }
 
-        let mut offsets = Vec::with_capacity(planes * (last - first));
-        let mut counts = Vec::with_capacity(planes * (last - first));
-        for p in 0..planes {
-            let base = p * per_plane;
-            offsets.extend_from_slice(&self.strip_offsets[base + first..base + last]);
-            counts.extend_from_slice(&self.strip_byte_counts[base + first..base + last]);
-        }
+        let runs = (0..planes).map(|p| p * per_plane + first..p * per_plane + last);
+        let n = planes * (last - first);
+        let offsets = gathered(&self.strip_offsets, n, runs.clone());
+        let counts = gathered(&self.strip_byte_counts, n, runs);
 
         // Strip index back to rows, saturating for exactly the reason the tiled
         // path above does: `per_plane` is `height.div_ceil(rps)`, so
@@ -742,10 +786,7 @@ impl FrameInfo {
         // same arithmetic over different names, so they get the same treatment.
         let y0 = (first as u32).saturating_mul(rps);
         let y1 = (last as u32).saturating_mul(rps).min(self.height);
-        let mut frame = self.clone();
-        frame.height = y1.saturating_sub(y0);
-        frame.strip_offsets = offsets.into();
-        frame.strip_byte_counts = counts.into();
+        let frame = self.cut(self.width, y1.saturating_sub(y0), offsets, counts);
         Ok(RowBand {
             frame,
             rows: y0..y1,

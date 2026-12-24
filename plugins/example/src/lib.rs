@@ -44,7 +44,7 @@ use fasttiff_plugin::api::{
     Confidence, ExportRequest, Exporter, FileType, HostContext, HostContextExt, ImageInfo,
     ImageResult, ImageSpec, ImageStream, ImportHost, ImportRequest, ImportResult, Importer, Lane,
     Outcome, ParamDecl, ParamKind, Params, PixelType, Plane, PlaneData, Plot, Plugin, PluginError,
-    PluginInfo, Roi, SelectionKind, Series, StreamTarget,
+    PluginInfo, RegionStats, Roi, RowSpans, SelectionKind, Series, StreamTarget,
 };
 use std::path::Path;
 
@@ -832,10 +832,19 @@ impl Plugin for Panics {
 /// [`Params`], a new [`HostContext::selection`]. So a plot is a plain function
 /// of what is selected, and this stays an ordinary call that returns.
 ///
+/// # Reading a region
+///
+/// A region is measured from a read of just its box — the tight box of the
+/// pixels it covers, [`RowSpans::bounds`] — with
+/// [`HostContextExt::read_region_f32`], which decodes only the strips or
+/// tiles under the box, and [`RegionStats::add_box`] takes the pixels the
+/// region covers out of it. A cell traced through a long stack of large
+/// planes costs about the cell a plane, not the plane.
+///
 /// # Units
 ///
 /// The file's own sample values, which is what [`HostContextExt::read_plane_f32`]
-/// promises — deliberately not the display's units, because a trace rescaled by
+/// and `read_region_f32` promise — deliberately not the display's units, because a trace rescaled by
 /// the contrast slider would move when the slider did while the specimen sat
 /// still. The x axis is seconds when the file states a frame interval and
 /// frame numbers when it does not, rather than seconds computed from a made-up
@@ -873,32 +882,42 @@ impl Plugin for PlotMean {
             return Err(PluginError::unsupported("the stack has no pixels"));
         }
 
-        // Copied out before the first `read_plane_f32`, which takes `host`
-        // mutably. Empty is not "no answer" — it is the whole frame, which is
-        // the question this was asked before anything was drawn.
+        // Copied out before the first read, which takes `host` mutably.
+        // Empty is not "no answer" — it is the whole frame, which is the
+        // question this was asked before anything was drawn.
         let rois: Vec<Roi> = host.selection().to_vec();
         let interval = host.stack_info().frame_interval_s;
 
-        // Resolved once rather than per frame: the containment test is the same
-        // answer however many planes it is asked about.
-        let masks: Vec<Vec<usize>> = rois
+        // Resolved once rather than per frame: which pixels a region covers
+        // are the same however many planes they are asked about.
+        let regions: Vec<RowSpans> = rois
             .iter()
-            .map(|r| r.indices(info.width, info.height))
+            .map(|r| r.spans(info.width, info.height))
             .collect();
 
-        let mut traces = vec![Vec::with_capacity(info.frames); masks.len().max(1)];
+        let mut traces = vec![Vec::with_capacity(info.frames); regions.len().max(1)];
         let mut buf = Vec::new();
         for t in 0..info.frames {
             if !host.progress(t as f32 / info.frames as f32) {
                 return Ok(Outcome::Cancelled);
             }
-            host.read_plane_f32(Plane::new(0, 0, t), &mut buf)?;
-            if masks.is_empty() {
+            let plane = Plane::new(0, 0, t);
+            if regions.is_empty() {
+                host.read_plane_f32(plane, &mut buf)?;
                 traces[0].push(mean_of(buf.iter().copied()));
-            } else {
-                for (trace, mask) in traces.iter_mut().zip(&masks) {
-                    trace.push(mean_of(mask.iter().map(|&i| buf[i])));
-                }
+                continue;
+            }
+            for (trace, spans) in traces.iter_mut().zip(&regions) {
+                // The box around its pixels; a region with none on the image
+                // has none.
+                let Some(b) = spans.bounds() else {
+                    trace.push(f32::NAN);
+                    continue;
+                };
+                host.read_region_f32(plane, b, &mut buf)?;
+                let mut stats = RegionStats::<f32>::new();
+                stats.add_box(&buf, b, spans);
+                trace.push(stats.raw_mean() as f32);
             }
         }
 
@@ -914,7 +933,7 @@ impl Plugin for PlotMean {
             .scale(0.0, interval.unwrap_or(1.0))
             .wants(SelectionKind::Regions);
         for (i, values) in traces.into_iter().enumerate() {
-            let label = if masks.is_empty() {
+            let label = if regions.is_empty() {
                 "Whole frame".to_string()
             } else {
                 format!("Region {}", i + 1)

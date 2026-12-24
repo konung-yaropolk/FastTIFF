@@ -287,6 +287,59 @@ unsafe extern "C" fn host_check_plane(
 ) -> FtStatus {
     FtStatus::Unsupported
 }
+unsafe extern "C" fn host_vertices(
+    _c: *mut core::ffi::c_void,
+    _i: u64,
+    _o: *mut i32,
+    _n: u64,
+) -> FtStatus {
+    FtStatus::OutOfRange
+}
+#[allow(clippy::too_many_arguments)]
+unsafe extern "C" fn host_region_native(
+    _c: *mut core::ffi::c_void,
+    _a: u64,
+    _b: u64,
+    _d: u64,
+    _x: u32,
+    _y: u32,
+    _w: u32,
+    _h: u32,
+    _o: *mut core::ffi::c_void,
+    _n: u64,
+) -> FtStatus {
+    FtStatus::Unsupported
+}
+#[allow(clippy::too_many_arguments)]
+unsafe extern "C" fn host_region_f32(
+    _c: *mut core::ffi::c_void,
+    _a: u64,
+    _b: u64,
+    _d: u64,
+    _x: u32,
+    _y: u32,
+    _w: u32,
+    _h: u32,
+    _o: *mut f32,
+    _n: u64,
+) -> FtStatus {
+    FtStatus::Unsupported
+}
+#[allow(clippy::too_many_arguments)]
+unsafe extern "C" fn host_region_f64(
+    _c: *mut core::ffi::c_void,
+    _a: u64,
+    _b: u64,
+    _d: u64,
+    _x: u32,
+    _y: u32,
+    _w: u32,
+    _h: u32,
+    _o: *mut f64,
+    _n: u64,
+) -> FtStatus {
+    FtStatus::Unsupported
+}
 unsafe extern "C" fn host_count(_c: *mut core::ffi::c_void) -> u64 {
     0
 }
@@ -327,6 +380,10 @@ fn host_table(size: usize) -> FtHost {
         read_plane_native: host_read_native,
         read_plane_f64: host_read_f64,
         check_plane: host_check_plane,
+        selection_vertices: host_vertices,
+        read_region_native: host_region_native,
+        read_region_f32: host_region_f32,
+        read_region_f64: host_region_f64,
     }
 }
 
@@ -1854,6 +1911,13 @@ struct Native {
     f64_at: core::cell::Cell<usize>,
     f64_cap: core::cell::Cell<u64>,
     check_calls: core::cell::Cell<usize>,
+    /// What the three region reads return; answering `Ok`, each writes the
+    /// box of what the plane read of its kind writes.
+    region_answer: FtStatus,
+    region_calls: core::cell::Cell<usize>,
+    region_at: core::cell::Cell<usize>,
+    region_box: core::cell::Cell<(u32, u32, u32, u32)>,
+    region_cap: core::cell::Cell<u64>,
 }
 
 impl Native {
@@ -1873,8 +1937,121 @@ impl Native {
             f64_at: Default::default(),
             f64_cap: Default::default(),
             check_calls: Default::default(),
+            region_answer: FtStatus::Ok,
+            region_calls: Default::default(),
+            region_at: Default::default(),
+            region_box: Default::default(),
+            region_cap: Default::default(),
         }
     }
+
+    /// Note a region read, and say whether to write it.
+    fn region(&self, at: usize, b: (u32, u32, u32, u32), cap: u64) -> bool {
+        self.region_calls.set(self.region_calls.get() + 1);
+        self.region_at.set(at);
+        self.region_box.set(b);
+        self.region_cap.set(cap);
+        self.region_answer == FtStatus::Ok
+    }
+}
+
+/// The box `(x, y, w, h)` of a 2x2 plane, in reading order.
+fn box_of<T: Copy>(plane: &[T], (x, y, w, h): (u32, u32, u32, u32)) -> Vec<T> {
+    (y..y + h)
+        .flat_map(|r| (x..x + w).map(move |c| plane[(r * 2 + c) as usize]))
+        .collect()
+}
+
+/// Writes the box of [`NATIVE_F32`] when `Native::region_answer` is `Ok`,
+/// through the pointer, sample by sample, as a host decoding a box does.
+#[allow(clippy::too_many_arguments)]
+unsafe extern "C" fn native_region_f32(
+    ctx: *mut core::ffi::c_void,
+    _c: u64,
+    _z: u64,
+    _t: u64,
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+    out: *mut f32,
+    cap: u64,
+) -> FtStatus {
+    // SAFETY: as above.
+    let seen = unsafe { native_of(ctx) };
+    if !seen.region(out as usize, (x, y, w, h), cap) {
+        return seen.region_answer;
+    }
+    let values = box_of(&NATIVE_F32, (x, y, w, h));
+    if out.is_null() || cap < values.len() as u64 || !out.is_aligned() {
+        return FtStatus::BadArgument;
+    }
+    for (i, v) in values.into_iter().enumerate() {
+        // SAFETY: the plugin's buffer, checked non-null, aligned and holding
+        // the box; writing through it is the point.
+        unsafe { out.add(i).write(v) };
+    }
+    FtStatus::Ok
+}
+
+/// As [`native_region_f32`], for [`NATIVE_F64`].
+#[allow(clippy::too_many_arguments)]
+unsafe extern "C" fn native_region_f64(
+    ctx: *mut core::ffi::c_void,
+    _c: u64,
+    _z: u64,
+    _t: u64,
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+    out: *mut f64,
+    cap: u64,
+) -> FtStatus {
+    // SAFETY: as above.
+    let seen = unsafe { native_of(ctx) };
+    if !seen.region(out as usize, (x, y, w, h), cap) {
+        return seen.region_answer;
+    }
+    let values = box_of(&NATIVE_F64, (x, y, w, h));
+    if out.is_null() || cap < values.len() as u64 || !out.is_aligned() {
+        return FtStatus::BadArgument;
+    }
+    for (i, v) in values.into_iter().enumerate() {
+        // SAFETY: as above.
+        unsafe { out.add(i).write(v) };
+    }
+    FtStatus::Ok
+}
+
+/// Writes [`native_byte`] over every one of its `cap_bytes` bytes when
+/// `Native::region_answer` is `Ok`.
+#[allow(clippy::too_many_arguments)]
+unsafe extern "C" fn native_region(
+    ctx: *mut core::ffi::c_void,
+    _c: u64,
+    _z: u64,
+    _t: u64,
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+    out: *mut core::ffi::c_void,
+    cap_bytes: u64,
+) -> FtStatus {
+    // SAFETY: as above.
+    let seen = unsafe { native_of(ctx) };
+    if !seen.region(out as usize, (x, y, w, h), cap_bytes) {
+        return seen.region_answer;
+    }
+    if out.is_null() {
+        return FtStatus::BadArgument;
+    }
+    for i in 0..cap_bytes as usize {
+        // SAFETY: the plugin's buffer, `cap_bytes` long under the contract.
+        unsafe { out.cast::<u8>().add(i).write(native_byte(i)) };
+    }
+    FtStatus::Ok
 }
 
 /// Every type this build knows, as the host states it.
@@ -2051,6 +2228,9 @@ fn native_host(seen: &Native, size: usize) -> FtHost {
     t.read_plane_native = native_read;
     t.read_plane_f64 = native_f64;
     t.check_plane = native_check;
+    t.read_region_native = native_region;
+    t.read_region_f32 = native_region_f32;
+    t.read_region_f64 = native_region_f64;
     t
 }
 
@@ -2177,21 +2357,27 @@ fn a_minor_8_host_is_not_read_past_its_end_and_its_planes_are_narrowed() {
 }
 
 /// A table that ends inside one of the fields appended last —
-/// `read_plane_native`, `read_plane_f64`, `check_plane` — a size no honest
-/// host declares, has a field that is neither there nor wholly absent. It is
-/// stubbed, from the copy of what bytes there are, and read as a host without
-/// it. For `check_plane`, the table's last field, this is also the test that
+/// `read_plane_native`, `read_plane_f64`, `check_plane`, `selection_vertices`
+/// and the three region reads — a size no honest host declares, has a field
+/// that is neither there nor wholly absent. It is stubbed, from the copy of
+/// what bytes there are, and read as a host without it. For
+/// `read_region_f64`, the table's last field, this is also the test that
 /// `host_of` writes every field: without its line, `assume_init` reads the
 /// half-copied pointer, which Miri reports.
 #[test]
 fn a_host_ending_inside_its_last_field_is_stubbed() {
     use crate::api::{HostContext, HostContextExt, NativeBuf, PixelType, Plane};
     let half = core::mem::size_of::<*const ()>() / 2;
-    for field in [
+    let fields = [
         core::mem::offset_of!(FtHost, read_plane_native),
         core::mem::offset_of!(FtHost, read_plane_f64),
         core::mem::offset_of!(FtHost, check_plane),
-    ] {
+        core::mem::offset_of!(FtHost, selection_vertices),
+        core::mem::offset_of!(FtHost, read_region_native),
+        core::mem::offset_of!(FtHost, read_region_f32),
+        core::mem::offset_of!(FtHost, read_region_f64),
+    ];
+    for field in fields {
         let seen = Native::new(FtPixelType::U8, FtStatus::Ok);
         let declared = field + half;
         let short = Exactly::holding(&native_host(&seen, declared), declared);
@@ -2201,21 +2387,21 @@ fn a_host_ending_inside_its_last_field_is_stubbed() {
         let copied = unsafe { crate::host::host_of(short.as_ptr()) }.expect("copied");
         // SAFETY: each stub reads none of its arguments, and every field at
         // or past the half-declared one is a stub.
+        let null = core::ptr::null_mut();
         let stubbed = unsafe {
             [
-                (copied.read_plane_native)(copied.ctx, 0, 0, 0, core::ptr::null_mut(), 0),
-                (copied.read_plane_f64)(copied.ctx, 0, 0, 0, core::ptr::null_mut(), 0),
+                (copied.read_plane_native)(copied.ctx, 0, 0, 0, null, 0),
+                (copied.read_plane_f64)(copied.ctx, 0, 0, 0, null.cast(), 0),
                 (copied.check_plane)(copied.ctx, 0, 0, 0),
+                (copied.selection_vertices)(copied.ctx, 0, null.cast(), 0),
+                (copied.read_region_native)(copied.ctx, 0, 0, 0, 0, 0, 1, 1, null, 0),
+                (copied.read_region_f32)(copied.ctx, 0, 0, 0, 0, 0, 1, 1, null.cast(), 0),
+                (copied.read_region_f64)(copied.ctx, 0, 0, 0, 0, 0, 1, 1, null.cast(), 0),
             ]
         };
-        let from = [
-            core::mem::offset_of!(FtHost, read_plane_native),
-            core::mem::offset_of!(FtHost, read_plane_f64),
-            core::mem::offset_of!(FtHost, check_plane),
-        ]
-        .iter()
-        .position(|&f| f == field)
-        .unwrap();
+        let from = fields.iter().position(|&f| f == field).unwrap();
+        // The calls above reached the host's own for the fields it has.
+        let regions_before = seen.region_calls.get();
         assert!(
             stubbed[from..]
                 .iter()
@@ -2241,6 +2427,28 @@ fn a_host_ending_inside_its_last_field_is_stubbed() {
             assert_eq!(seen.native_calls.get(), 0);
         }
         assert_eq!(h.asks_for_f64(), from > 1, "{field}");
+        assert!(
+            !h.asks_for_regions(),
+            "{field}: a half-declared call is asked for"
+        );
+        // A region read is the plane read, and the box copied out of it: a
+        // `NaN` as any `NaN`, where the plane was the `f32` read widened, as
+        // in `is_native_f32_widened`.
+        let mut part = vec![0f64; 2];
+        h.read_region_f64_into(Plane::new(0, 0, 0), (1, 0, 1, 2), &mut part)
+            .unwrap();
+        let want = box_of(&wide, (1, 0, 1, 2));
+        assert!(
+            part.iter()
+                .zip(&want)
+                .all(|(g, w)| g.to_bits() == w.to_bits() || g.is_nan() && w.is_nan()),
+            "{field}: {part:?} where the plane read gives {want:?}"
+        );
+        assert_eq!(
+            seen.region_calls.get(),
+            regions_before,
+            "{field}: a region read was asked"
+        );
         if from <= 1 {
             assert!(
                 is_native_f32_widened(&wide),
@@ -2248,7 +2456,10 @@ fn a_host_ending_inside_its_last_field_is_stubbed() {
             );
             assert_eq!(seen.f64_calls.get(), 0, "{field}");
         }
-        assert_eq!(seen.check_calls.get(), 0, "{field}: check_plane was asked");
+        // Asked only of a table that has it whole.
+        if from <= 2 {
+            assert_eq!(seen.check_calls.get(), 0, "{field}: check_plane was asked");
+        }
     }
 }
 
@@ -2686,4 +2897,370 @@ fn a_type_this_plugin_does_not_know_is_not_asked_for_natively() {
     );
     assert_eq!(got, narrowed_native(PixelType::U16));
     assert_eq!((seen.native_calls.get(), seen.f32_calls.get()), (0, 1));
+}
+
+// ------------------------------------------------- reads of part of a plane
+
+/// A region read goes to the host with the plugin's own buffer and the box,
+/// and the host's samples are what the plugin gets: the whole plane is not
+/// read. A host answering `Unsupported` is read for the whole plane, into
+/// the buffer kept for the run, and the box copied out of it.
+#[test]
+fn a_region_read_hands_the_host_the_plugins_buffer_and_the_box() {
+    use crate::api::{HostContext, NativeMut, Plane};
+    let p = Plane::new(0, 0, 0);
+    let b = (1, 0, 1, 2);
+    for answer in [FtStatus::Ok, FtStatus::Unsupported] {
+        let mut seen = Native::new(FtPixelType::F32, FtStatus::Ok);
+        seen.writes = true;
+        seen.region_answer = answer;
+        let table = native_host(&seen, core::mem::size_of::<FtHost>());
+        let full = Exactly::holding(&table, core::mem::size_of::<FtHost>());
+        // SAFETY: a complete table, whose `ctx` outlives every use below.
+        let mut h = unsafe { crate::host::CHost::new(full.as_ptr()) }.expect("a host");
+        assert!(h.asks_for_regions());
+        let asked = answer == FtStatus::Ok;
+
+        let mut out = [0f32; 2];
+        h.read_region_f32_into(p, b, &mut out).unwrap();
+        let want: Vec<u32> = box_of(&NATIVE_F32, b).iter().map(|v| v.to_bits()).collect();
+        assert_eq!(out.map(f32::to_bits).to_vec(), want, "{answer:?}");
+        assert_eq!(seen.region_calls.get(), 1);
+        assert_eq!(seen.region_at.get(), out.as_ptr() as usize);
+        assert_eq!((seen.region_box.get(), seen.region_cap.get()), (b, 2));
+        assert_eq!(seen.f32_calls.get(), usize::from(!asked), "{answer:?}");
+
+        let mut wide = [0f64; 2];
+        h.read_region_f64_into(p, b, &mut wide).unwrap();
+        assert_eq!(bits64(&wide), bits64(&box_of(&NATIVE_F64, b)), "{answer:?}");
+        assert_eq!(seen.region_at.get(), wide.as_ptr() as usize);
+        assert_eq!(seen.f64_calls.get(), usize::from(!asked), "{answer:?}");
+
+        let mut native = [0f32; 2];
+        h.read_region_native(p, b, NativeMut::F32(&mut native))
+            .unwrap();
+        let bytes: Vec<u8> = native.iter().flat_map(|v| v.to_ne_bytes()).collect();
+        let want: Vec<u8> = if asked {
+            (0..8).map(native_byte).collect()
+        } else {
+            // Bytes 4..8 and 12..16 of the plane the native read wrote.
+            [4, 5, 6, 7, 12, 13, 14, 15].map(native_byte).to_vec()
+        };
+        assert_eq!(bytes, want, "{answer:?}");
+        assert_eq!((seen.region_box.get(), seen.region_cap.get()), (b, 8));
+        assert_eq!(seen.native_calls.get(), usize::from(!asked), "{answer:?}");
+        assert_eq!(seen.region_calls.get(), 3);
+
+        // Refused before the host is asked: a box past the plane, one with
+        // no pixel, and a buffer that is not the box.
+        for bad in [(2, 0, 1, 1), (0, 1, 1, 2), (0, 0, 0, 1)] {
+            let r = h.read_region_f32_into(p, bad, &mut [0f32; 1]);
+            assert!(
+                matches!(r, Err(crate::api::PluginError::OutOfRange(_))),
+                "{bad:?}: {r:?}"
+            );
+        }
+        let r = h.read_region_f32_into(p, b, &mut [0f32; 3]);
+        assert!(r.is_err());
+        let r = h.read_region_native(p, b, NativeMut::U16(&mut [0u16; 2]));
+        assert!(r.is_err(), "a buffer in another lane");
+        assert_eq!(
+            seen.region_calls.get(),
+            3,
+            "the host was asked for a refused box"
+        );
+    }
+}
+
+/// A minor-10 host — one shipped before the region reads — in an allocation
+/// that ends where its table does: not read past its end, not asked for a
+/// box, and every region read is the plane read with the box copied out,
+/// through one buffer kept for the run.
+#[test]
+fn a_minor_10_host_is_read_for_the_whole_plane_and_the_box_copied_out() {
+    use crate::api::{HostContext, NativeMut, Plane};
+    let mut seen = Native::new(FtPixelType::U16, FtStatus::Ok);
+    seen.writes = true;
+    let declared = core::mem::offset_of!(FtHost, selection_vertices);
+    let short = Exactly::holding(&native_host(&seen, declared), declared);
+    // SAFETY: a well-formed prefix of an `FtHost`, sized by its own
+    // `struct_size`, whose `ctx` outlives every use below.
+    let mut h = unsafe { crate::host::CHost::new(short.as_ptr()) }.expect("a minor-10 host");
+    assert!(!h.asks_for_regions());
+    let p = Plane::new(0, 0, 0);
+    let mut out = [0u16; 2];
+    h.read_region_native(p, (0, 1, 2, 1), NativeMut::U16(&mut out))
+        .unwrap();
+    // The plane's second row: bytes 4..8 of what the native read wrote.
+    let want: Vec<u8> = (4..8).map(native_byte).collect();
+    assert_eq!(
+        out.iter().flat_map(|v| v.to_ne_bytes()).collect::<Vec<_>>(),
+        want
+    );
+    let mut f = [0f32; 1];
+    h.read_region_f32_into(p, (1, 1, 1, 1), &mut f).unwrap();
+    assert_eq!(f[0].to_bits(), NATIVE_F32[3].to_bits());
+    let first = seen.f32_at.get();
+    h.read_region_f32_into(p, (0, 0, 1, 1), &mut f).unwrap();
+    assert_eq!(f[0].to_bits(), NATIVE_F32[0].to_bits());
+    assert_eq!(seen.f32_at.get(), first, "the plane is kept for the run");
+    assert_eq!(seen.region_calls.get(), 0, "past the end of its table");
+    assert_eq!((seen.native_calls.get(), seen.f32_calls.get()), (1, 2));
+}
+
+// ------------------------------------------------- regions with vertices
+
+/// A host of a 2x2 plane whose user drew `regions`: each one's record, and
+/// the vertices `selection_vertices` gives for it.
+struct Drawn {
+    regions: Vec<(FtRoi, Vec<i32>)>,
+    /// What `selection_vertices` returns; it writes the vertices when `Ok`.
+    answer: FtStatus,
+    vertex_calls: core::cell::Cell<usize>,
+    logged: core::cell::RefCell<Vec<String>>,
+}
+
+impl Drawn {
+    fn new(regions: Vec<(FtRoi, Vec<i32>)>) -> Self {
+        Drawn {
+            regions,
+            answer: FtStatus::Ok,
+            vertex_calls: Default::default(),
+            logged: Default::default(),
+        }
+    }
+}
+
+/// # Safety
+/// `ctx` must be a live `Drawn`, as `drawn_host` sets it.
+unsafe fn drawn_of<'a>(ctx: *mut core::ffi::c_void) -> &'a Drawn {
+    // SAFETY: the caller's.
+    unsafe { &*(ctx as *const Drawn) }
+}
+
+unsafe extern "C" fn drawn_count(ctx: *mut core::ffi::c_void) -> u64 {
+    // SAFETY: `drawn_host` points `ctx` at a live `Drawn`.
+    unsafe { drawn_of(ctx) }.regions.len() as u64
+}
+
+unsafe extern "C" fn drawn_roi(ctx: *mut core::ffi::c_void, i: u64, out: *mut FtRoi) -> FtStatus {
+    // SAFETY: as above.
+    let Some((record, _)) = unsafe { drawn_of(ctx) }.regions.get(i as usize) else {
+        return FtStatus::OutOfRange;
+    };
+    if crate::abi::write_prefix(out, *record) {
+        FtStatus::Ok
+    } else {
+        FtStatus::BadArgument
+    }
+}
+
+unsafe extern "C" fn drawn_vertices(
+    ctx: *mut core::ffi::c_void,
+    i: u64,
+    out: *mut i32,
+    cap: u64,
+) -> FtStatus {
+    // SAFETY: as above.
+    let seen = unsafe { drawn_of(ctx) };
+    seen.vertex_calls.set(seen.vertex_calls.get() + 1);
+    let Some((_, vertices)) = seen.regions.get(i as usize) else {
+        return FtStatus::OutOfRange;
+    };
+    if seen.answer != FtStatus::Ok {
+        return seen.answer;
+    }
+    if out.is_null() || cap < vertices.len() as u64 || !out.is_aligned() {
+        return FtStatus::BadArgument;
+    }
+    // SAFETY: the plugin's buffer, checked non-null, aligned and holding
+    // them; writing through it is the point, and under Miri a buffer the
+    // plugin's side allocated short of them fails here.
+    unsafe { core::ptr::copy_nonoverlapping(vertices.as_ptr(), out, vertices.len()) };
+    FtStatus::Ok
+}
+
+unsafe extern "C" fn drawn_log(ctx: *mut core::ffi::c_void, m: FtStr) {
+    // SAFETY: as above.
+    let seen = unsafe { drawn_of(ctx) };
+    seen.logged
+        .borrow_mut()
+        .push(m.as_str().unwrap_or("").to_string());
+}
+
+/// A host of `seen`'s regions, declaring `size` bytes.
+fn drawn_host(seen: &Drawn, size: usize) -> FtHost {
+    let mut t = answering_host(size);
+    t.ctx = seen as *const Drawn as *mut core::ffi::c_void;
+    t.selection_count = drawn_count;
+    t.selection_roi = drawn_roi;
+    t.selection_vertices = drawn_vertices;
+    t.log = drawn_log;
+    t
+}
+
+/// The record a host sends for a region of `shape`, with box `(x, y, w, h)`.
+fn record(shape: u32, (x, y, w, h): (u32, u32, u32, u32), line_width: u32, n: u32) -> FtRoi {
+    FtRoi {
+        struct_size: 0,
+        shape,
+        x,
+        y,
+        w,
+        h,
+        line_width,
+        vertex_count: n,
+    }
+}
+
+/// The regions [`Drawn`] hands over by default: a polygon reaching off the
+/// image, a polyline three pixels wide, points with one marked twice, a
+/// rectangle, an ellipse reaching above and left of the image, sent as its
+/// box's corners, and one on the image, sent as its box — each record with
+/// the box a host sends for it.
+fn drawn_regions() -> Vec<(FtRoi, Vec<i32>)> {
+    vec![
+        (
+            record(FT_SHAPE_POLYGON, (0, 0, 2, 2), 0, 3),
+            vec![-1, 0, 2, 0, 2, 3],
+        ),
+        (
+            record(FT_SHAPE_POLYLINE, (0, 0, 2, 2), 3, 2),
+            vec![0, 1, 2, 1],
+        ),
+        (
+            record(FT_SHAPE_POINTS, (0, 1, 2, 1), 0, 3),
+            vec![1, 1, 0, 1, 1, 1],
+        ),
+        (record(FT_SHAPE_RECT, (1, 0, 1, 2), 0, 0), Vec::new()),
+        (
+            record(FT_SHAPE_ELLIPSE, (0, 0, 2, 3), 0, 2),
+            vec![-1, -1, 2, 3],
+        ),
+        (record(FT_SHAPE_ELLIPSE, (1, 0, 1, 2), 0, 0), Vec::new()),
+    ]
+}
+
+/// What a plugin reads [`drawn_regions`] as when it cannot have their
+/// vertices: each its record's box, a rectangle, but an ellipse whose record
+/// holds its box, which is that ellipse.
+fn drawn_boxes() -> Vec<crate::api::Roi> {
+    use crate::api::Roi;
+    drawn_regions()
+        .iter()
+        .map(|(r, _)| match (r.shape, r.vertex_count) {
+            (FT_SHAPE_ELLIPSE, 0) => Roi::ellipse(r.x as i32, r.y as i32, r.w, r.h).unwrap(),
+            _ => Roi::rect(r.x as i32, r.y as i32, r.w, r.h).unwrap(),
+        })
+        .collect()
+}
+
+/// A polygon, a polyline and points cross the table as themselves: the
+/// shape, the line width and every vertex, a repeated point kept — so a
+/// plugin measures the pixels the user drew around, not their box. So does
+/// an ellipse reaching above and left of the image, from its corners.
+#[test]
+fn vertices_cross_into_the_plugins_selection() {
+    use crate::api::{HostContext, Roi};
+    let seen = Drawn::new(drawn_regions());
+    let table = drawn_host(&seen, core::mem::size_of::<FtHost>());
+    let full = Exactly::holding(&table, core::mem::size_of::<FtHost>());
+    // SAFETY: a complete table, whose `ctx` outlives every use below.
+    let h = unsafe { crate::host::CHost::new(full.as_ptr()) }.expect("a host");
+    let want = [
+        Roi::polygon(vec![(-1, 0), (2, 0), (2, 3)]).unwrap(),
+        Roi::polyline(vec![(0, 1), (2, 1)], 3).unwrap(),
+        Roi::points(vec![(1, 1), (0, 1), (1, 1)]).unwrap(),
+        Roi::rect(1, 0, 1, 2).unwrap(),
+        Roi::ellipse(-1, -1, 3, 4).unwrap(),
+        Roi::ellipse(1, 0, 1, 2).unwrap(),
+    ];
+    assert_eq!(h.selection(), want);
+    assert_eq!(
+        seen.vertex_calls.get(),
+        4,
+        "asked for the vertices of a region with none"
+    );
+    assert!(
+        seen.logged.borrow().is_empty(),
+        "{:?}",
+        seen.logged.borrow()
+    );
+}
+
+/// A region whose vertices cannot be had is read as its box, as a shape
+/// the plugin does not know is, and the host's log says which and why: a
+/// host refusing them, a count past what the plugin takes, and a count of
+/// none. A host without the call — minor 10 — is never asked, and a shape
+/// with vertices it sends anyway is its box too, an ellipse with corners
+/// among them. An ellipse's corners that are not a box's, or are not two,
+/// are its box as well.
+#[test]
+fn a_region_whose_vertices_cannot_be_had_is_its_box() {
+    use crate::api::{HostContext, Roi};
+    let boxes = drawn_boxes;
+
+    let mut refusing = Drawn::new(drawn_regions());
+    refusing.answer = FtStatus::Error;
+    let table = drawn_host(&refusing, core::mem::size_of::<FtHost>());
+    let full = Exactly::holding(&table, core::mem::size_of::<FtHost>());
+    // SAFETY: as above.
+    let h = unsafe { crate::host::CHost::new(full.as_ptr()) }.expect("a host");
+    assert_eq!(h.selection(), boxes());
+    assert_eq!(
+        refusing.logged.borrow().len(),
+        4,
+        "{:?}",
+        refusing.logged.borrow()
+    );
+    assert!(refusing.logged.borrow()[0].starts_with("region 0 "));
+
+    let mut odd = drawn_regions();
+    odd[0].0.vertex_count = u32::MAX;
+    odd[1].0.vertex_count = 0;
+    let seen = Drawn::new(odd);
+    let table = drawn_host(&seen, core::mem::size_of::<FtHost>());
+    let full = Exactly::holding(&table, core::mem::size_of::<FtHost>());
+    // SAFETY: as above.
+    let h = unsafe { crate::host::CHost::new(full.as_ptr()) }.expect("a host");
+    assert_eq!(&h.selection()[..2], &boxes()[..2]);
+    assert_eq!(
+        h.selection()[2],
+        Roi::points(vec![(1, 1), (0, 1), (1, 1)]).unwrap()
+    );
+    assert_eq!(
+        seen.vertex_calls.get(),
+        2,
+        "asked for vertices it would not take"
+    );
+    assert_eq!(seen.logged.borrow().len(), 2);
+
+    // Corners past each other, and three of them.
+    let mut odd = drawn_regions();
+    odd[4].1 = vec![2, 3, -1, -1];
+    odd[5] = (
+        record(FT_SHAPE_ELLIPSE, (1, 0, 1, 2), 0, 3),
+        vec![1, 0, 2, 2, 3, 3],
+    );
+    let seen = Drawn::new(odd);
+    let table = drawn_host(&seen, core::mem::size_of::<FtHost>());
+    let full = Exactly::holding(&table, core::mem::size_of::<FtHost>());
+    // SAFETY: as above.
+    let h = unsafe { crate::host::CHost::new(full.as_ptr()) }.expect("a host");
+    assert_eq!(h.selection()[4], boxes()[4]);
+    assert_eq!(h.selection()[5], Roi::rect(1, 0, 1, 2).unwrap());
+    let logged = seen.logged.borrow();
+    assert_eq!(logged.len(), 2, "{logged:?}");
+    assert!(logged[0].starts_with("region 4 "), "{logged:?}");
+    assert!(logged[1].starts_with("region 5 "), "{logged:?}");
+    drop(logged);
+
+    let seen = Drawn::new(drawn_regions());
+    let declared = core::mem::offset_of!(FtHost, selection_vertices);
+    let short = Exactly::holding(&drawn_host(&seen, declared), declared);
+    // SAFETY: a well-formed prefix of an `FtHost`, sized by its own
+    // `struct_size`.
+    let h = unsafe { crate::host::CHost::new(short.as_ptr()) }.expect("a minor-10 host");
+    assert_eq!(h.selection(), boxes());
+    assert_eq!(seen.vertex_calls.get(), 0, "past the end of its table");
 }

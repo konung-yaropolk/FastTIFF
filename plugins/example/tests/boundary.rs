@@ -1300,14 +1300,16 @@ fn an_ellipse_crosses_as_an_ellipse() {
     );
 }
 
-/// A region the version-1 record has no words for crosses as the tight box of
-/// the pixels it covers on the image, a rectangle: a polygon, a polyline (not
-/// the room its bounds leave around the stroke), and an ellipse reaching above
-/// and left of the image, where the record's unsigned corner cannot go. One
-/// with no pixel on the image still crosses, as a box that covers none, so it
-/// is a gap and every region keeps the number the host gives it.
+/// A polygon and a polyline cross the table as themselves, vertices and all,
+/// so the example measures the pixels inside the triangle rather than its box.
+/// So does an ellipse reaching above and left of the image, where the
+/// record's unsigned corner cannot go: its corners cross as its vertices, and
+/// it is measured over the pixels of it on the image, not the box around
+/// them. One with no pixel on the image still crosses, as a box that covers
+/// none, so it is a gap and every region keeps the number the host gives it.
+/// Each is measured from a read of just its box.
 #[test]
-fn a_region_the_record_cannot_carry_crosses_as_its_bounding_box() {
+fn a_region_crosses_as_itself_or_as_the_box_of_its_pixels() {
     let frames = 2;
     let s = stack(1, frames);
     // The fixture is 5x4.
@@ -1322,7 +1324,26 @@ fn a_region_the_record_cannot_carry_crosses_as_its_bounding_box() {
         Some((0, 0, 5, 4)),
         "the loose box"
     );
-    let plot = run_plot(&s, vec![triangle, gone, corner, line]);
+    let inside = triangle.indices(5, 4);
+    let boxed = Roi::rect(1, 0, 3, 3).expect("a rectangle").indices(5, 4);
+    let curved = corner.indices(5, 4);
+    let clipped = Roi::rect(0, 0, 2, 2).expect("a rectangle").indices(5, 4);
+    // The premise, asserted rather than assumed: were the triangle its box,
+    // this would not tell a vertex region from the rectangle it used to be.
+    assert!(
+        inside.len() < boxed.len(),
+        "the triangle must be the smaller set"
+    );
+    assert!(
+        expected_mean(0, &inside) != expected_mean(0, &boxed),
+        "the fixture must tell the triangle from its box"
+    );
+    assert_eq!(corner.spans(5, 4).bounds(), Some((0, 0, 2, 2)));
+    assert!(
+        expected_mean(0, &curved) != expected_mean(0, &clipped),
+        "the fixture must tell the ellipse from the box of its pixels"
+    );
+    let plot = run_plot(&s, vec![triangle, gone, corner, line.clone()]);
 
     let labels: Vec<&str> = plot.series.iter().map(|s| s.label.as_str()).collect();
     assert_eq!(
@@ -1335,10 +1356,7 @@ fn a_region_the_record_cannot_carry_crosses_as_its_bounding_box() {
         "the region off the image is a gap: {:?}",
         plot.series[1].values
     );
-    let boxed = Roi::rect(1, 0, 3, 3).expect("a rectangle").indices(5, 4);
-    let clipped = Roi::rect(0, 0, 2, 2).expect("a rectangle").indices(5, 4);
-    let row = Roi::rect(1, 2, 4, 1).expect("a rectangle").indices(5, 4);
-    for (i, idx) in [(0, boxed), (2, clipped), (3, row)] {
+    for (i, idx) in [(0, inside), (2, curved), (3, line.indices(5, 4))] {
         let want: Vec<f32> = (0..frames).map(|t| expected_mean(t, &idx)).collect();
         assert_eq!(plot.series[i].values, want, "{}", plot.series[i].label);
     }
