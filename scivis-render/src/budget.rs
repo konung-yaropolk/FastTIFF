@@ -312,9 +312,11 @@ impl GpuLedger {
     /// The most `class` could hold in all once `other` has given back what
     /// it holds: [`grantable`](Self::grantable), with what `other` holds
     /// not counted. For a class shown in another's place: FastTIFF's viewer
-    /// gives the 2D frame's textures back when it shows the 3D view, so the
-    /// volume is sized in their place, and keeps the volume for a quick
-    /// return when it shows the 2D view, which is sized in the volume's.
+    /// gives the 2D frame's textures back when it shows the 3D view where the
+    /// VRAM limit would reduce the volume beside them, so the volume is sized
+    /// in their place, and keeps the volume for a quick return when it shows
+    /// the 2D view, which is sized in the volume's, until the GPU refuses
+    /// the 2D textures beside it.
     ///
     /// Like every grant here, by class: what `class` and `other` hold is
     /// taken for the caller's, which a ledger with one renderer makes so

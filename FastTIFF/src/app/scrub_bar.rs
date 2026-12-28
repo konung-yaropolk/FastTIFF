@@ -514,11 +514,15 @@ impl ViewerApp {
                     }
                     vram_selector(ui, &mut vram_share, view, vram_limit, || {
                         let resources = self.render.as_ref()?.lock().ok()?;
-                        let class = match view {
-                            ViewMode::Movie => Class::Frame2d,
-                            ViewMode::Volume => Class::Volume,
+                        let ledger = resources.gpu_ledger();
+                        let (own, other) = match view {
+                            ViewMode::Movie => (Class::Frame2d, Class::Volume),
+                            ViewMode::Volume => (Class::Volume, Class::Frame2d),
                         };
-                        Some(resources.gpu_ledger().used(class))
+                        Some(VramUsage {
+                            used: ledger.used(own),
+                            kept: ledger.used(other),
+                        })
                     });
 
                     // The two pop-up toggles. They flow with the rest of the
@@ -579,12 +583,24 @@ impl ViewerApp {
     }
 }
 
+/// What the textures of the view on screen hold of the GPU's memory, for
+/// the VRAM limit's tooltip.
+#[derive(Clone, Copy, Debug)]
+struct VramUsage {
+    /// The view's own textures: the 2D image's, or the 3D volume's.
+    used: u64,
+    /// The other view's, kept for a quick way back to it: in 2D the volume,
+    /// in 3D the 2D image's textures, which the volume's limit leaves room
+    /// for.
+    kept: u64,
+}
+
 fn vram_selector(
     ui: &mut egui::Ui,
     share: &mut VramShare,
     view: ViewMode,
     limit: Option<usize>,
-    usage: impl Fn() -> Option<u64>,
+    usage: impl Fn() -> Option<VramUsage>,
 ) {
     const NOTE: &str = "This caps the share of available VRAM for 2D images and 3D volumes. FastTIFF uses only what it needs.\n\n\
                         Lower the limit if other apps or FastTIFF windows run low on VRAM.";
@@ -597,15 +613,39 @@ fn vram_selector(
             ViewMode::Volume => "3D volume textures",
         });
         if let Some(limit) = limit {
-            let used = usage().map(mib).unwrap_or_else(|| "Unavailable".into());
+            let usage = usage();
+            let used = usage
+                .map(|u| mib(u.used))
+                .unwrap_or_else(|| "Unavailable".into());
+            let kept = usage.map_or(0, |u| u.kept);
+            let (kept_label, kept_note) = match view {
+                ViewMode::Movie => (
+                    "3D volume kept",
+                    "The 3D volume stays on the GPU for a quick switch back to 3D, \
+                     unless the image needs its memory.",
+                ),
+                ViewMode::Volume => (
+                    "2D image kept",
+                    "The 2D image stays on the GPU for an instant switch back to 2D; \
+                     the volume's limit leaves room for it.",
+                ),
+            };
             egui::Grid::new("vram_usage").num_columns(2).show(ui, |ui| {
                 ui.label("Used");
                 ui.monospace(used);
                 ui.end_row();
+                if kept > 0 {
+                    ui.label(kept_label);
+                    ui.monospace(mib(kept));
+                    ui.end_row();
+                }
                 ui.label("Limit");
                 ui.monospace(mib(limit as u64));
                 ui.end_row();
             });
+            if kept > 0 {
+                ui.label(RichText::new(kept_note).small().weak());
+            }
         } else {
             ui.label("Calculating VRAM limit…");
         }

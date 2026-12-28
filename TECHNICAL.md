@@ -480,15 +480,35 @@ beside a file. Details are in [`oir-reader/README.md`](oir-reader/README.md).
   render of each file or new channel layout, it gives back the textures
   of the one before and then asks the driver how much dedicated GPU
   memory FastTIFF could have: what is free, plus what its own textures
-  still hold. Entering 3D asks again for each new volume, the 2D
-  textures given back first. The **VRAM limit** in the expanded bottom
-  panel sets a ceiling of 95% (default), 75%, 50%, or 25% of that
-  amount. The 2D image's textures and a 3D volume are each held to it,
-  less what both views share (the colour tables, the 3D view's reduced
-  render while it moves), which comes off both; each is sized in the
-  place of the other view's. So in 2D, the volume kept for a quick return
-  to 3D and the image's textures can together hold up to about twice the
-  limit. FastTIFF allocates only the textures the image needs. Lower the
+  still hold. Entering 3D asks again for each new volume. The
+  **VRAM limit** in the expanded bottom panel sets a ceiling of 95%
+  (default), 75%, 50%, or 25% of that amount. The 2D image's textures
+  and a 3D volume are each held to it, less what both views share (the
+  colour tables, the 3D view's reduced render while it moves), which
+  comes off both. The 2D textures are sized in the place of the volume,
+  which the 2D view keeps for a quick return to 3D, so in 2D the two can
+  together hold up to about twice the limit. A driver that pages (DX12,
+  GL) moves the volume, which 2D does not draw, out of the way; where one
+  refuses the frame beside it (Vulkan), the volume is given back, the
+  frame made at full size, and the volume built again on the way back to
+  3D. A volume that keeps the detail the screen calls for beside the 2D
+  textures is sized beside them: they stay, and going back to 2D is
+  instant, also with textures made after it was planned (a file opened
+  in 3D, a channel layout changed there). Where the limit would make it
+  smaller there, they are given back first, the driver is asked once
+  more, and the volume is sized in their place; going back to 2D then
+  uploads the frame again. A volume the GPU refuses beside them has them
+  given back and is sized again in their place before it is halved. On a
+  2 GB Quadro P620, a 16384 x 4096 two-channel 16-bit stack of 40 slices
+  (256 MiB of 2D textures) gets a 3277 x 2048 x 40 volume in their place
+  on a 1920-pixel screen, against 3277 x 2048 x 20 beside them. There
+  the driver refuses the frame beside the 1170 MiB volume: going back to
+  2D gives the volume back and uploads the frame (about 100 ms), and
+  going back to 3D shows a coarse preview after about 170 ms and the
+  full volume after 1.5 s. On a 960-pixel screen its 2048 x 2048 x 40
+  volume fits beside them, and going back to 2D takes 7 ms, one ordinary
+  2D frame, rather than the 60 ms of uploading the frame again.
+  FastTIFF allocates only the textures the image needs. Lower the
   limit if other apps or FastTIFF windows run low on VRAM. Changes apply
   to the current image, 3D volumes and subsequent files in the same
   window. A change does not ask the driver again: both views go by what
@@ -504,13 +524,17 @@ beside a file. Details are in [`oir-reader/README.md`](oir-reader/README.md).
   in the current image or crop. The 3D figure includes all packed textures
   and their mip levels, the small texture that marks the volume's empty
   bricks, and, while a new volume is written beside the one shown, both.
-  Both exclude temporary uploads, driver overhead, and memory used by
-  other views or applications.
+  A line of its own shows what the other view keeps for a quick way back
+  to it: in 2D the volume, in 3D the 2D image's textures, which the
+  volume's ceiling leaves room for. The figures exclude temporary
+  uploads, driver overhead, and memory used by other applications.
 
   Without a usable estimate, the default ceiling is 512 MiB and lower
   settings reduce it proportionally. Panning and zooming keep the budget
   stable. If the GPU refuses a texture
-  allocation, FastTIFF retries with half the bytes of the failed request.
+  allocation, FastTIFF first gives back what the other view keeps for a
+  quick return (in 2D the volume, in 3D the 2D textures) and asks again,
+  and otherwise retries with half the bytes of the failed request.
 
   A frame exceeding either limit is shown through a *window*. The part
   you are looking at is kept on the GPU and updated as you pan. Zoomed

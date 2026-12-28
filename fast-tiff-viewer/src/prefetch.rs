@@ -93,6 +93,15 @@ impl Decoded {
         }
     }
 
+    /// Bytes its allocation holds, filled or not: what keeping it costs.
+    pub(crate) fn held_bytes(&self) -> usize {
+        match self {
+            Decoded::U8(v) => v.capacity(),
+            Decoded::U16(v) => v.capacity() * 2,
+            Decoded::F32(v) => v.capacity() * 4,
+        }
+    }
+
     /// The samples, borrowed.
     pub(crate) fn view(&self) -> Samples<'_> {
         match self {
@@ -208,6 +217,11 @@ impl ChannelBufs {
     pub(crate) fn put(&mut self, channel: usize, buffer: Decoded) {
         *self.slot(channel) = buffer;
     }
+
+    /// Bytes the buffers hold, filled or not.
+    pub(crate) fn held_bytes(&self) -> usize {
+        self.0.iter().map(Decoded::held_bytes).sum()
+    }
 }
 
 /// What [`decode_jobs`] needs besides the channels' own buffers, kept by the
@@ -227,6 +241,11 @@ impl ReadScratch {
     pub(crate) fn release(&mut self) {
         self.decode.release();
         self.unwanted = Vec::new();
+    }
+
+    /// Bytes it holds, filled or not.
+    pub(crate) fn held_bytes(&self) -> usize {
+        self.decode.held_bytes() + self.unwanted.iter().map(Decoded::held_bytes).sum::<usize>()
     }
 }
 

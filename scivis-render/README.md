@@ -171,9 +171,11 @@ place, so the two are never on the GPU together. wgpu destroys them, and
 frees a texture only once the work that drew it is done: it waits on the GPU
 for that only where one of those follows, so giving them back with nothing
 to follow (entering the 3D view with its volume kept) costs no wait. For a
-host whose textures hold nothing of further use — another file or channel
-layout, or the 3D view — before it asks the driver how much memory there is,
-and before it makes their successors.
+host whose textures hold nothing of further use, or whose room is worth more
+than they are — another file or channel layout, or a view that does not draw
+them and wants the memory, as FastTIFF's 3D view does for a volume the VRAM
+limit would reduce beside them — before it asks the driver how much memory
+there is, and before it makes their successors.
 
 ```rust,ignore
 fn upload_channel_u8 (&mut self, channel: usize, width: u32, height: u32, samples: &[u8])
@@ -472,15 +474,16 @@ count it twice.
 What sizes itself to the GPU asks what its class may hold: `grantable(class)`,
 the total less what every other class holds, or `grantable_in_place_of(class,
 other)`, with what `other` holds not counted either, for a view shown in
-another's place (FastTIFF sizes its volume in the 2D textures' place, as the
-3D view gives them back). Grants are by class, so what a class holds is
-taken for the caller's: a ledger is one renderer's (`claim_for_renderer`,
-which each backend takes), and the device's other users lease from it under
-`Atlas` or `Compute`. `try_lease` takes only what is free, and says what
-stood in the way when it is not: for an atlas or a registration's batch that
-would rather be refused than crowd the views out. Nothing here is a wgpu
-memory budget threshold: the driver still says whether there was room
-(`OutOfMemory`), and the ledger is what a host plans by before asking.
+another's place (FastTIFF sizes its volume in the 2D textures' place where
+the VRAM limit would reduce it beside them, and its 3D view gives them back).
+Grants are by class, so what a class holds is taken for the caller's: a
+ledger is one renderer's (`claim_for_renderer`, which each backend takes),
+and the device's other users lease from it under `Atlas` or `Compute`.
+`try_lease` takes only what is free, and says what stood in the way when it
+is not: for an atlas or a registration's batch that would rather be refused
+than crowd the views out. Nothing here is a wgpu memory budget threshold: the
+driver still says whether there was room (`OutOfMemory`), and the ledger is
+what a host plans by before asking.
 
 ## Backend-specific extras
 

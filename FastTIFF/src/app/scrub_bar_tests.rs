@@ -26,17 +26,17 @@ fn hovering_the_selector_shows_live_usage_and_the_active_limit() {
                 .collect(),
             ..Default::default()
         };
-        let (view, used, limit) = if frame < 60 {
-            (ViewMode::Movie, 3 << 19, Some(512 << 20))
+        let (view, used, kept, limit) = if frame < 60 {
+            (ViewMode::Movie, 3 << 19, 0, Some(512 << 20))
         } else {
-            (ViewMode::Volume, 201 << 20, Some(768 << 20))
+            (ViewMode::Volume, 201 << 20, 256 << 20, Some(768 << 20))
         };
         let queried = std::cell::Cell::new(false);
         h.output = h.ctx.run_ui(input, |ui| {
             ui.horizontal(|ui| {
                 vram_selector(ui, &mut share, view, limit, || {
                     queried.set(true);
-                    Some(used)
+                    Some(VramUsage { used, kept })
                 });
             });
         });
@@ -48,10 +48,14 @@ fn hovering_the_selector_shows_live_usage_and_the_active_limit() {
         if frame == 59 {
             assert!(h.drew("2D image textures"), "{:?}", h.texts());
             assert!(h.drew("1.50 MiB") && h.drew("512.00 MiB"));
+            assert!(!h.drew("3D volume kept"), "no volume kept");
         }
     }
     assert!(h.drew("3D volume textures"), "{:?}", h.texts());
     assert!(h.drew("201.00 MiB") && h.drew("768.00 MiB"));
+    // The 2D textures the 3D view keeps, which its limit leaves room for.
+    assert!(h.drew("2D image kept") && h.drew("256.00 MiB"));
+    assert!(h.shows("instant switch back to 2D"));
     assert!(!h.drew("1.50 MiB"));
     assert!(h.shows("other apps or FastTIFF windows"));
 }

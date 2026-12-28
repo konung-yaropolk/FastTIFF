@@ -17,11 +17,14 @@
 //! view keeps, and the worker into the buffers of the frames handed back to
 //! it after they were shown. The volume build copied every plane out of the
 //! file before packing it, even one it could have read where it lay.
+//!
+//! And what the 3D view holds of the 2D view's: the buffers the frame was
+//! decoded into go with the 2D textures when it gives them back.
 
 use fast_tiff_viewer::fast_tiff_lib::{
     Compression, MetadataFormat, SampleType, StackMetaWrite, TiffWriter, WriterOptions,
 };
-use fast_tiff_viewer::scivis_render::budget::GpuLedger;
+use fast_tiff_viewer::scivis_render::budget::{Class, GpuLedger, Lease};
 use fast_tiff_viewer::scivis_render::pack::PackedVolume;
 use fast_tiff_viewer::scivis_render::{
     ChannelUniform, VolumeCaps, VolumeImage, VolumeInterp, VolumeParams, VolumeUploadError,
@@ -81,15 +84,34 @@ const PLANE_BYTES: usize = SIDE as usize * SIDE as usize * 2;
 /// backend's queue does: an upload is a copy into it.
 struct Staging {
     planes: Vec<Vec<u8>>,
-    /// Nothing is leased from it.
+    /// What its 2D textures are leased from, as a backend's are; nothing
+    /// else is.
     ledger: Arc<GpuLedger>,
+    /// The 2D textures' lease: the size `ensure_size` last gave them.
+    frame: Lease,
+    /// What the driver says this process could have of the GPU's memory:
+    /// the headroom it reports is this less what is leased. `None` for a
+    /// driver that cannot say.
+    memory: Option<u64>,
 }
 
 impl Staging {
     fn new() -> Self {
+        let ledger = Arc::new(GpuLedger::default());
         Staging {
             planes: vec![vec![0; PLANE_BYTES]; CHANNELS],
-            ledger: Arc::default(),
+            frame: ledger.lease(Class::Frame2d, 0),
+            ledger,
+            memory: None,
+        }
+    }
+
+    /// A renderer on a device whose driver says this process could have
+    /// `memory` bytes in all.
+    fn with_memory(memory: u64) -> Self {
+        Staging {
+            memory: Some(memory),
+            ..Staging::new()
         }
     }
 
@@ -105,7 +127,11 @@ impl ImageRenderer for Staging {
     fn max_2d_texture_size(&self) -> u32 {
         16384
     }
-    fn ensure_size(&mut self, _: u32, _: u32, _: &[ChannelKind]) {}
+    fn ensure_size(&mut self, width: u32, height: u32, kinds: &[ChannelKind]) {
+        let per_texel: usize = kinds.iter().map(|k| k.bytes_per_sample()).sum();
+        let bytes = width as u64 * height as u64 * per_texel as u64;
+        self.frame.resize(if kinds.is_empty() { 0 } else { bytes });
+    }
     fn upload_channel_u8(&mut self, channel: usize, _: u32, _: u32, samples: &[u8]) {
         self.upload(channel, samples);
     }
@@ -119,6 +145,9 @@ impl ImageRenderer for Staging {
     fn set_params(&mut self, _: &[ChannelUniform], _: u32, _: [f32; 2], _: [f32; 2]) {}
     fn gpu_ledger(&self) -> &Arc<GpuLedger> {
         &self.ledger
+    }
+    fn gpu_headroom(&self) -> Option<u64> {
+        Some(self.memory?.saturating_sub(self.ledger.held()))
     }
 }
 
@@ -384,5 +413,77 @@ fn saving_allocates_nothing_frame_sized_after_the_first_batch() {
             n, 0,
             "{compression:?}: frame-sized allocations after the first batch"
         );
+    }
+}
+
+// ---------------------------------------------------------- the 3D view
+
+/// The 3D view gives back the buffers the frame on show was decoded into on
+/// the interface thread with the 2D textures, where it gives those back: for
+/// a volume the VRAM limit would reduce beside them, whole in their place.
+/// Here the movie's volume (12 frames deep, 55 MiB with its mip chain) and
+/// its frame's two 2 MiB planes, on a device with 60 MiB for the process,
+/// 57 at the default limit. Nor are they held again once a frame moved on
+/// in the 3D view is decoded for its histograms. Where the volume fits
+/// beside them, as on a device with a GiB, the textures stay, with the frame
+/// in them, and so do the buffers, for scrubbing on in the 2D view without
+/// faulting their pages in again.
+#[test]
+fn the_3d_view_gives_back_the_decode_buffers_with_the_2d_textures() {
+    use fast_tiff_viewer::scivis_render::pack::{TexelFormat, VolumeLayout};
+    use fast_tiff_viewer::testing::inline_decode_bytes;
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let dims = (SIDE, SIDE, TIMEPOINTS as u32);
+    let volume = VolumeLayout::new(dims, CHANNELS, TexelFormat::Unorm16).total_bytes() as u64;
+    let (total, frame) = ((60u64 << 20) * 95 / 100, (CHANNELS * PLANE_BYTES) as u64);
+    assert!(total - frame < volume && volume <= total, "{volume} bytes");
+    for (memory, given_back) in [(60u64 << 20, true), (1 << 30, false)] {
+        let mut viewer = opened();
+        let mut renderer = Staging::with_memory(memory);
+        show(&mut viewer, &mut renderer, 0);
+        assert_eq!(renderer.ledger.used(Class::Frame2d), frame);
+        let held = inline_decode_bytes(&viewer);
+        assert!(held >= CHANNELS * PLANE_BYTES, "{held} bytes decoded into");
+
+        viewer.view_mode = fast_tiff_viewer::ViewMode::Volume;
+        viewer.sync(&mut renderer, &FrameInputs::default());
+        let what = format!("{} MiB for the process", memory >> 20);
+        if given_back {
+            assert_eq!(renderer.ledger.used(Class::Frame2d), 0, "{what}");
+            assert_eq!(inline_decode_bytes(&viewer), 0, "{what}");
+        } else {
+            assert_eq!(renderer.ledger.used(Class::Frame2d), frame, "{what}");
+            assert_eq!(inline_decode_bytes(&viewer), held, "{what}");
+        }
+
+        // Another frame, its histograms wanted: decoded for them in the 3D
+        // view, which draws no 2D frame to bin.
+        viewer.document_mut().expect("open").set_frame(1);
+        let histograms = FrameInputs {
+            histograms: true,
+            ..FrameInputs::default()
+        };
+        viewer.sync(&mut renderer, &histograms);
+        let doc = viewer.document().expect("open");
+        let binned = doc.histograms().shown(doc).len();
+        assert_eq!(binned, CHANNELS, "{what}: the frame's histograms");
+        let after = inline_decode_bytes(&viewer);
+        if given_back {
+            assert_eq!(after, 0, "{what}: after a frame moved on in 3D");
+        } else {
+            assert_eq!(after, held, "{what}: after a frame moved on in 3D");
+        }
+
+        // The volume asked for is built before the next test counts what
+        // is allocated: the thread it is built on is not joined.
+        let start = std::time::Instant::now();
+        while viewer.volume_building() || !viewer.volume_built() {
+            assert!(
+                start.elapsed() < std::time::Duration::from_secs(60),
+                "{what}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            viewer.sync(&mut renderer, &FrameInputs::default());
+        }
     }
 }

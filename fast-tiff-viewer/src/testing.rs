@@ -35,6 +35,15 @@ pub fn read_ahead_ready(viewer: &crate::Viewer) -> bool {
         .is_some_and(crate::prefetch::Prefetcher::ready)
 }
 
+/// Bytes the buffers `viewer`'s view decodes the frame on show into on the
+/// interface thread hold ([`InlineDecode`](crate::residency::InlineDecode)),
+/// filled or not. The counting-allocator suite (`tests/alloc`) holds them to
+/// nothing once the 3D view has given the 2D textures back, and to what they
+/// held where it kept them.
+pub fn inline_decode_bytes(viewer: &crate::Viewer) -> usize {
+    viewer.residency.decode.held_bytes()
+}
+
 /// Give the channels of `doc` these LUTs, in order, as a reinterpretation of
 /// its channels does. A frontend picks a LUT from the presets; the PNG
 /// exporter's tests need one of their own — pure green, say — to show that

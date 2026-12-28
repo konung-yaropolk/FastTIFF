@@ -33,6 +33,15 @@ const W: u32 = 32;
 const H: u32 = 16;
 const MB: usize = 1 << 20;
 
+thread_local! {
+    /// What the sync reads as the RAM free to build a volume in, on this
+    /// test's thread: `Some` of the answer where a test sets one, the
+    /// system's otherwise (see `available_ram`).
+    pub(super) static RAM: std::cell::Cell<Option<Option<u64>>> = const {
+        std::cell::Cell::new(None)
+    };
+}
+
 /// The first sample of the file's plane `p` of a 16-bit stack, and every
 /// other one of it.
 fn sample(p: u32) -> f64 {
@@ -1545,6 +1554,7 @@ fn an_upload_out_of_memory_is_retried_at_half_or_given_up() {
             u32::MAX,
         ),
         preview: None,
+        beside_2d: 0,
     });
     let generation = res.generation;
     let mut notices = Notices::default();
@@ -2184,10 +2194,11 @@ fn without_the_drivers_word_what_else_is_leased_shrinks_the_volume() {
 /// anything else on the device may have shrinks by them, and what else is
 /// leased (a registration's batch on the shared device) comes off both
 /// views' budgets the next time they are worked out, a change of the VRAM
-/// limit included. Neither view's own textures count against the other's
-/// budget: the 3D view gives back the 2D textures before it asks for a
-/// volume, and a volume kept in the 2D view goes with the layout it was
-/// built for.
+/// limit included. No view's own textures count against its own budget,
+/// nor the volume kept in the 2D view against the 2D view's, which goes
+/// with the layout it was built for. A volume that fits beside the 2D
+/// textures is planned beside them, and they count against it: the 3D view
+/// keeps them, for the way back to the 2D view.
 #[test]
 fn budgets_shrink_as_the_ledger_fills() {
     const MEMORY: u64 = 1 << 20;
@@ -2221,17 +2232,18 @@ fn budgets_shrink_as_the_ledger_fills() {
         "the 2D view's, less the batch, not less its own textures"
     );
 
-    // The 3D view: the 2D textures given back before the driver is asked.
+    // The 3D view: a volume this small fits beside the 2D textures, which
+    // stay.
     viewer.view_mode = ViewMode::Volume;
     sync_until(&mut viewer, &mut r, &inputs, uploaded_a_volume);
-    assert_eq!(ledger.used(Class::Frame2d), 0);
+    assert_eq!(ledger.used(Class::Frame2d), frame);
     let volume = ledger.used(Class::Volume);
     assert!(volume > 0);
     assert_eq!(r.driver_asks.get(), 2);
     assert_eq!(
         viewer.volume_texture_budget(),
-        Some((total - (100 << 10)) as usize),
-        "the volume's, less the batch"
+        Some((total - (100 << 10) - frame) as usize),
+        "the volume's, less the batch and the 2D textures beside it"
     );
     // Its own textures do not count against it at another limit.
     viewer.vram_share = VramShare::Percent50;
@@ -2239,10 +2251,11 @@ fn budgets_shrink_as_the_ledger_fills() {
     let total = MEMORY / 2;
     assert_eq!(
         viewer.volume_texture_budget(),
-        Some((total - (100 << 10)) as usize)
+        Some((total - (100 << 10) - frame) as usize)
     );
+    assert_eq!(ledger.used(Class::Frame2d), frame);
     drop(batch);
-    assert_eq!(ledger.grantable(Class::Compute), total - volume);
+    assert_eq!(ledger.grantable(Class::Compute), total - volume - frame);
     assert_eq!(r.driver_asks.get(), 2, "a change of the limit asks nothing");
 }
 
@@ -2290,7 +2303,8 @@ fn a_new_layout_gives_the_old_textures_back_before_the_driver_is_asked() {
 
 /// A change of the VRAM limit after a visit to the 3D view works the 2D
 /// budget out of what the driver said when the volume was planned, after
-/// the 2D textures were given back on entering 3D and freed: so it counts
+/// the 2D textures were given back on entering 3D and freed (beside them the
+/// volume would have had 870 bytes, a fraction of its 6.8 KB): so it counts
 /// them free, and the limit put back where it was gives the 2D view what it
 /// had. (Had the driver been asked before wgpu freed them, it would have
 /// counted them used while the ledger did not, and the 2D view would have
@@ -2328,82 +2342,678 @@ fn a_change_of_the_limit_after_a_visit_to_3d_keeps_the_2d_budget() {
         assert!(!viewer.over_texture_limit(), "{share:?}");
     }
     assert_eq!(viewer.image_texture_budget(), Some(at_open));
+    assert_eq!(
+        r.driver_asks.get(),
+        3,
+        "once for the 2D textures, and for the volume beside them, then in their place"
+    );
+}
+
+/// The memory the tests that enter the 3D view from the 2D view give the
+/// recorder: room at the default limit, 95%, for [`opened`]'s volume whole
+/// in the place of its 2D textures, and not beside them.
+const NO_ROOM_BESIDE: u64 = 8000;
+
+/// [`opened`]'s volume, whole, as the recorder stores it.
+fn whole_volume() -> u64 {
+    VolumeLayout::new((W, H, 3), 2, TexelFormat::Unorm16).total_bytes() as u64
+}
+
+/// [`opened`]'s 2D textures: two 16-bit channels.
+const FRAME: u64 = W as u64 * H as u64 * 4;
+
+/// A viewer showing [`opened`]'s first frame in the 2D view on a recorder
+/// with `memory` of it, and the recorder, its calls taken.
+fn shown_in_2d(memory: u64) -> (Viewer, Recorder) {
+    let mut viewer = opened();
+    let mut r = Recorder {
+        memory: Some(memory),
+        ..Default::default()
+    };
+    viewer.sync(&mut r, &FrameInputs::default());
+    assert_eq!(r.ledger.used(Class::Frame2d), FRAME);
+    assert_eq!(viewer.resident_window(), Some(Roi::full(W, H)));
+    r.take();
+    (viewer, r)
+}
+
+/// Sync until the volume is built and no build is under way, and every call
+/// made on the way.
+fn sync_until_built(viewer: &mut Viewer, r: &mut Recorder, inputs: &FrameInputs) -> Vec<Call> {
+    sync_until(viewer, r, inputs, |v, _| {
+        v.volume_built() && !v.volume_building()
+    })
+}
+
+/// Entering the 3D view with a volume the 2D textures would reduce, beside
+/// which the VRAM limit leaves too little, gives them back before the
+/// generation is planned: the first plan, which every build of it is built
+/// to, already counts their bytes free, the driver asked again once they
+/// are given back, so the volume is built and uploaded once, whole. Never
+/// both on the GPU together.
+#[test]
+fn a_volume_the_2d_textures_would_reduce_has_them_given_back_before_it_is_planned() {
+    let (mut viewer, mut r) = shown_in_2d(NO_ROOM_BESIDE);
+    let total = NO_ROOM_BESIDE * 95 / 100;
+    let whole = whole_volume();
+    assert!(
+        total - FRAME < whole && whole <= total,
+        "{whole} of {total}"
+    );
+    let inputs = FrameInputs::default();
+    viewer.view_mode = ViewMode::Volume;
+    viewer.sync(&mut r, &inputs);
+    let generation = viewer.residency.volume.generation;
+    let mut calls = r.take();
+    assert!(
+        matches!(calls.first(), Some(Call::ReleaseImage)),
+        "{:?}",
+        kinds(&calls)
+    );
+    assert_eq!(r.ledger.used(Class::Frame2d), 0);
+    assert_eq!(r.frame_at_ask.get(), Some(0), "asked again once given back");
+    assert_eq!(
+        r.driver_asks.get(),
+        3,
+        "once for the 2D textures, and for the volume beside them, then in their place"
+    );
+    assert_eq!(viewer.volume_texture_budget(), Some(total as usize));
+    assert_eq!(viewer.resident_window(), None);
+    calls.extend(sync_until_built(&mut viewer, &mut r, &inputs));
+    assert_eq!(
+        viewer.residency.volume.generation, generation,
+        "planned once"
+    );
+    assert_eq!(
+        volume_uploads(&calls),
+        [(whole as usize, TexelFormat::Unorm16)]
+    );
+    assert_eq!(viewer.volume_reduction().map(|v| v.dims), Some((W, H, 3)));
+    assert_eq!(r.peak.get(), FRAME.max(whole), "never both on the GPU");
+    assert_eq!(r.driver_asks.get(), 3);
+}
+
+/// Entering the 3D view with a volume that fits beside the 2D textures
+/// leaves them as they are, planned beside them, so the 2D view comes back
+/// at once: the frame still in them, nothing sized or uploaded again, and
+/// the driver asked once for the volume. On the ledger, both are held.
+#[test]
+fn a_volume_that_fits_beside_the_2d_textures_leaves_them() {
+    let memory = 1 << 20;
+    let (mut viewer, mut r) = shown_in_2d(memory);
+    let inputs = FrameInputs::default();
+    viewer.view_mode = ViewMode::Volume;
+    let calls = sync_until_built(&mut viewer, &mut r, &inputs);
+    assert!(
+        !calls.iter().any(|c| matches!(c, Call::ReleaseImage)),
+        "{:?}",
+        kinds(&calls)
+    );
+    assert_eq!(r.ledger.used(Class::Frame2d), FRAME);
+    assert_eq!(r.ledger.used(Class::Volume), whole_volume());
+    assert_eq!(r.frame_at_ask.get(), Some(FRAME), "asked with them there");
+    assert_eq!(r.driver_asks.get(), 2);
+    let total = memory * 95 / 100;
+    assert_eq!(
+        viewer.volume_texture_budget(),
+        Some((total - FRAME) as usize)
+    );
+    assert_eq!(viewer.volume_reduction().map(|v| v.dims), Some((W, H, 3)));
+
+    viewer.view_mode = ViewMode::Movie;
+    viewer.sync(&mut r, &inputs);
+    assert_eq!(kinds(&r.take()), ["size", "params"], "nothing to upload");
+    assert_eq!(viewer.resident_window(), Some(Roi::full(W, H)));
+    assert_eq!(r.driver_asks.get(), 2);
+}
+
+/// Back in the 2D view after the 3D view gave its textures back: they are
+/// sized once, and each channel's plane of the frame on show uploaded once,
+/// with nothing asked of the driver; the sync after uploads nothing.
+#[test]
+fn back_in_2d_after_a_give_back_the_frame_is_sized_and_uploaded_once() {
+    let (mut viewer, mut r) = shown_in_2d(NO_ROOM_BESIDE);
+    let inputs = FrameInputs::default();
+    viewer.view_mode = ViewMode::Volume;
+    sync_until_built(&mut viewer, &mut r, &inputs);
+    assert_eq!(r.ledger.used(Class::Frame2d), 0, "given back");
+    let asks = r.driver_asks.get();
+
+    viewer.view_mode = ViewMode::Movie;
+    viewer.sync(&mut r, &inputs);
+    let calls = r.take();
+    assert_eq!(kinds(&calls), ["size", "upload", "upload", "params"]);
+    let Call::EnsureSize {
+        width,
+        height,
+        kinds: sized,
+    } = &calls[0]
+    else {
+        unreachable!()
+    };
+    assert_eq!(
+        (*width, *height, sized.as_slice()),
+        (W, H, [ChannelKind::Int16, ChannelKind::Int16].as_slice())
+    );
+    assert_eq!(uploads(&calls), [(0, sample(0)), (1, sample(1))]);
+    assert_eq!(r.ledger.used(Class::Frame2d), FRAME);
+    assert_eq!(viewer.resident_window(), Some(Roi::full(W, H)));
+    viewer.sync(&mut r, &inputs);
+    assert_eq!(kinds(&r.take()), ["size", "params"]);
+    assert_eq!(r.driver_asks.get(), asks, "nothing asked of the driver");
+}
+
+/// A volume the VRAM limit does not reduce is no larger without the 2D
+/// textures: here one the cap an out-of-memory retry left holds smaller
+/// than the limit beside them would. They stay, and the volume is planned
+/// beside them.
+#[test]
+fn a_volume_reduced_for_another_reason_leaves_the_2d_textures() {
+    let (mut viewer, mut r) = shown_in_2d(NO_ROOM_BESIDE);
+    viewer.residency.volume.budget_cap = Some(1000);
+    let inputs = FrameInputs::default();
+    viewer.view_mode = ViewMode::Volume;
+    let calls = sync_until_built(&mut viewer, &mut r, &inputs);
+    assert!(
+        !calls.iter().any(|c| matches!(c, Call::ReleaseImage)),
+        "{:?}",
+        kinds(&calls)
+    );
+    assert_eq!(r.ledger.used(Class::Frame2d), FRAME);
+    assert_eq!(viewer.volume_texture_budget(), Some(1000));
+    assert_eq!(
+        viewer.volume_reduction().map(|v| v.cause),
+        Some(ReductionCause::OutOfMemory)
+    );
     assert_eq!(r.driver_asks.get(), 2);
 }
 
 /// 2D textures the device is still to say there was room for (WebGPU's, for
-/// a frame or two after they are made) are given back on entering the 3D
-/// view as textures shown in are: the volume is sized in their place, so
-/// they must not stay beside it. Nothing was shown in them, so nothing else
-/// says they are there.
+/// a frame or two after they are made) count as textures shown in do,
+/// though nothing was shown in them and nothing else says they are there:
+/// a volume that fits beside them is planned beside them, and one they
+/// would reduce has them given back before it is planned.
 #[test]
-fn textures_still_waiting_on_the_device_are_given_back_on_entering_3d() {
-    let mut viewer = opened();
-    let mut r = Recorder {
-        memory: Some(1 << 20),
-        ..Default::default()
-    };
-    r.image_results.push_back(Poll::Pending);
-    let inputs = FrameInputs::default();
-    assert!(viewer.sync(&mut r, &inputs).needs_repaint);
-    assert!(viewer.resident_window().is_none());
-    let frame = W as u64 * H as u64 * 4;
-    assert_eq!(r.ledger.used(Class::Frame2d), frame, "held meanwhile");
-    r.take();
+fn textures_still_waiting_on_the_device_count_as_the_2d_textures() {
+    for memory in [1 << 20, NO_ROOM_BESIDE] {
+        let mut viewer = opened();
+        let mut r = Recorder {
+            memory: Some(memory),
+            ..Default::default()
+        };
+        r.image_results.push_back(Poll::Pending);
+        let inputs = FrameInputs::default();
+        assert!(viewer.sync(&mut r, &inputs).needs_repaint);
+        assert!(viewer.resident_window().is_none());
+        assert_eq!(r.ledger.used(Class::Frame2d), FRAME, "held meanwhile");
+        r.take();
 
-    viewer.view_mode = ViewMode::Volume;
-    let calls = sync_until(&mut viewer, &mut r, &inputs, uploaded_a_volume);
-    assert!(
-        matches!(calls.first(), Some(Call::ReleaseImage)),
-        "{:?}",
-        kinds(&calls)
-    );
-    assert_eq!(r.frame_at_ask.get(), Some(0), "given back before the ask");
-    assert_eq!(r.ledger.used(Class::Frame2d), 0);
-    let volume = r.ledger.used(Class::Volume);
-    assert!(volume > 0);
-    assert_eq!(r.peak.get(), frame.max(volume), "never both on the GPU");
+        viewer.view_mode = ViewMode::Volume;
+        let calls = sync_until(&mut viewer, &mut r, &inputs, uploaded_a_volume);
+        let total = memory * 95 / 100;
+        let volume = r.ledger.used(Class::Volume);
+        assert!(volume > 0);
+        if memory == NO_ROOM_BESIDE {
+            // After the LUTs, which the textures' first sync, waiting on
+            // the device, did not get to.
+            let at = |kind| kinds(&calls).iter().position(|&c| c == kind);
+            let given_back = at("release image");
+            assert!(
+                given_back.is_some() && given_back < at("upload volume"),
+                "{:?}",
+                kinds(&calls)
+            );
+            assert_eq!(r.frame_at_ask.get(), Some(0), "given back before the ask");
+            assert_eq!(r.ledger.used(Class::Frame2d), 0);
+            assert_eq!(viewer.volume_texture_budget(), Some(total as usize));
+            assert_eq!(r.peak.get(), FRAME.max(volume), "never both on the GPU");
+        } else {
+            assert!(!calls.iter().any(|c| matches!(c, Call::ReleaseImage)));
+            assert_eq!(r.ledger.used(Class::Frame2d), FRAME);
+            assert_eq!(
+                viewer.volume_texture_budget(),
+                Some((total - FRAME) as usize)
+            );
+        }
+    }
 }
 
-/// Back in the 3D view with the volume kept from the last visit, the 2D
-/// textures are given back without a wait on the GPU: nothing is asked of
-/// the driver and nothing made in their place, and a wait would hold the UI
-/// thread up for whatever else is in flight on the device, a registration's
-/// batch included. wgpu frees them at a later frame's submit.
+/// Back in the 3D view with the volume kept from the last visit, planned in
+/// the 2D textures' place, the 2D textures are given back again, without a
+/// wait on the GPU: nothing is asked of the driver and nothing made in
+/// their place, and a wait would hold the UI thread up for whatever else is
+/// in flight on the device, a registration's batch included. wgpu frees
+/// them at a later frame's submit. Planned beside them, they stay, and the
+/// renderer is sent nothing but the ray-march's settings.
 #[test]
 fn returning_to_3d_with_its_volume_kept_waits_on_nothing() {
-    let mut viewer = opened();
+    for memory in [NO_ROOM_BESIDE, 1 << 20] {
+        let (mut viewer, mut r) = shown_in_2d(memory);
+        let inputs = FrameInputs::default();
+        viewer.view_mode = ViewMode::Volume;
+        sync_until_built(&mut viewer, &mut r, &inputs);
+        viewer.view_mode = ViewMode::Movie;
+        viewer.sync(&mut r, &inputs);
+        assert_eq!(
+            r.ledger.used(Class::Frame2d),
+            FRAME,
+            "the frame shown again"
+        );
+        r.take();
+        let (asks, waits) = (r.driver_asks.get(), r.waits.get());
+
+        viewer.view_mode = ViewMode::Volume;
+        viewer.sync(&mut r, &inputs);
+        let calls = r.take();
+        assert!(volume_uploads(&calls).is_empty(), "the volume kept");
+        if memory == NO_ROOM_BESIDE {
+            assert!(
+                matches!(calls.first(), Some(Call::ReleaseImage)),
+                "{:?}",
+                kinds(&calls)
+            );
+            assert_eq!(r.ledger.used(Class::Frame2d), 0);
+        } else {
+            assert_eq!(
+                kinds(&calls),
+                ["volume interp", "volume target", "volume params"]
+            );
+            assert_eq!(r.ledger.used(Class::Frame2d), FRAME);
+        }
+        assert_eq!(
+            (r.driver_asks.get(), r.waits.get()),
+            (asks, waits),
+            "nothing asked of the driver, nor waited on"
+        );
+    }
+}
+
+/// A lower VRAM limit in the 3D view that leaves a volume planned beside
+/// the 2D textures smaller there than in their place gives them back, and
+/// plans it in their place, of what the driver said last: a change of the
+/// limit asks nothing. They go with the volume that no longer fits, before
+/// the new one is uploaded.
+#[test]
+fn a_lower_limit_in_3d_gives_the_2d_textures_back_once_they_cost_detail() {
+    const MEMORY: u64 = 20_000;
+    let (mut viewer, mut r) = shown_in_2d(MEMORY);
+    let inputs = FrameInputs::default();
+    viewer.view_mode = ViewMode::Volume;
+    sync_until_built(&mut viewer, &mut r, &inputs);
+    assert_eq!(
+        r.ledger.used(Class::Frame2d),
+        FRAME,
+        "fits beside them at 95%"
+    );
+    let asks = r.driver_asks.get();
+    r.take();
+
+    viewer.vram_share = VramShare::Percent25;
+    viewer.sync(&mut r, &inputs);
+    let calls = r.take();
+    assert_eq!(
+        kinds(&calls)[..2],
+        ["release volume", "release image"],
+        "{:?}",
+        kinds(&calls)
+    );
+    assert_eq!(r.ledger.used(Class::Frame2d), 0);
+    let total = (MEMORY / 4) as usize;
+    assert_eq!(viewer.volume_texture_budget(), Some(total));
+    let doc = viewer.document().unwrap();
+    let caps = r.volume_caps();
+    let beside = plan_reduction(
+        doc,
+        caps,
+        total - FRAME as usize,
+        &viewer.volume,
+        &inputs.volume,
+    );
+    let in_place = viewer.volume_reduction().unwrap();
+    assert_eq!(in_place.cause, ReductionCause::Budget);
+    let voxels = |(w, h, d): (u32, u32, u32)| w * h * d;
+    assert!(
+        voxels(in_place.dims) > voxels(beside.dims),
+        "{in_place:?}, {beside:?}"
+    );
+    assert_eq!(
+        r.driver_asks.get(),
+        asks,
+        "a change of the limit asks nothing"
+    );
+    sync_until_built(&mut viewer, &mut r, &inputs);
+    assert_eq!(viewer.volume_reduction(), Some(in_place));
+}
+
+/// The 2D textures cost the volume planned detail where the VRAM limit
+/// would leave it fewer voxels beside them than it was planned with, and
+/// only there: not with none held, not for a volume planned no larger than
+/// it would be beside them, and not where the cap an out-of-memory retry
+/// left, rather than they, would leave it less. So textures that grew since
+/// the plan are given back only where the volume no longer keeps its detail
+/// beside them, whatever they held when it was planned.
+#[test]
+fn the_2d_textures_cost_the_volume_detail_only_where_the_limit_leaves_it_less_beside_them() {
+    const TOTAL: usize = 7600;
+    let viewer = opened();
+    let doc = viewer.document().unwrap();
+    let caps = Recorder::default().volume_caps();
+    let inputs = FrameInputs::default();
+    let (view, wanted) = (&viewer.volume, &inputs.volume);
+    let ledger = Arc::new(GpuLedger::new(TOTAL as u64));
+    let whole = plan_generation(doc, caps, TOTAL, None, view, wanted);
+    assert_eq!(whole.reduction.dims, (W, H, 3));
+    let costs =
+        |planned: &Planned, cap| costs_detail(doc, caps, &ledger, cap, view, wanted, planned);
+    assert!(!costs(&whole, None), "none held");
+    let frame = ledger.lease(Class::Frame2d, FRAME);
+    assert!(whole_volume() > TOTAL as u64 - FRAME);
+    assert!(costs(&whole, None), "whole only in their place");
+    let smaller = plan_generation(doc, caps, 3000, None, view, wanted);
+    assert!(smaller.reduction.dims < whole.reduction.dims);
+    assert!(!costs(&smaller, None), "planned no larger than beside them");
+    assert!(!costs(&whole, Some(1000)), "the cap leaves it less");
+    drop(frame);
+    let _frame = ledger.lease(Class::Frame2d, 500);
+    assert!(!costs(&whole, None), "whole beside them");
+}
+
+/// A volume planned with no 2D textures held (here the document opened in
+/// the 3D view) keeps those the 2D view makes later where it keeps its
+/// detail beside them: from the first visit back, the way between the views
+/// is instant, nothing given back, sized or uploaded again, and nothing
+/// asked of the driver. Where it would not keep its detail beside them,
+/// they are given back each time the 3D view comes back.
+#[test]
+fn a_volume_planned_with_no_2d_textures_keeps_those_made_later_where_it_fits_beside_them() {
+    for (memory, kept) in [(1 << 20, true), (NO_ROOM_BESIDE, false)] {
+        let mut viewer = opened();
+        let mut r = Recorder {
+            memory: Some(memory),
+            ..Default::default()
+        };
+        let inputs = FrameInputs::default();
+        viewer.view_mode = ViewMode::Volume;
+        sync_until_built(&mut viewer, &mut r, &inputs);
+        assert_eq!(r.ledger.used(Class::Frame2d), 0);
+        let beside = |v: &Viewer| v.residency.volume.planned.map(|p| p.beside_2d);
+        assert_eq!(beside(&viewer), Some(0), "planned with none held");
+        r.take();
+        let asks = r.driver_asks.get();
+        let (mut given_back, mut planes) = (0, 0);
+        for _ in 0..3 {
+            viewer.view_mode = ViewMode::Movie;
+            viewer.sync(&mut r, &inputs);
+            planes += uploads(&r.take()).len();
+            viewer.view_mode = ViewMode::Volume;
+            viewer.sync(&mut r, &inputs);
+            let calls = r.take();
+            assert!(volume_uploads(&calls).is_empty(), "the volume kept");
+            given_back += calls
+                .iter()
+                .filter(|c| matches!(c, Call::ReleaseImage))
+                .count();
+        }
+        let what = format!("{memory} bytes");
+        if kept {
+            assert_eq!((given_back, planes), (0, 2), "{what}: shown once");
+            assert_eq!(r.ledger.used(Class::Frame2d), FRAME, "{what}");
+            assert_eq!(beside(&viewer), Some(FRAME), "{what}");
+        } else {
+            assert_eq!((given_back, planes), (3, 6), "{what}: each time");
+            assert_eq!(r.ledger.used(Class::Frame2d), 0, "{what}");
+        }
+        assert_eq!(r.driver_asks.get(), asks, "{what}: nothing asked");
+    }
+}
+
+/// A channel layout changed in the 3D view gives the 2D textures back, as
+/// any new layout does, and plans its volume with none held. Where it fits
+/// beside those the 2D view then makes for the new layout, they stay, and
+/// the way between the views is instant again.
+#[test]
+fn a_layout_changed_in_3d_keeps_the_way_between_the_views_instant() {
+    let (mut viewer, mut r) = shown_in_2d(1 << 20);
+    let inputs = FrameInputs::default();
+    viewer.view_mode = ViewMode::Volume;
+    sync_until_built(&mut viewer, &mut r, &inputs);
+    assert_eq!(r.ledger.used(Class::Frame2d), FRAME, "kept");
+    viewer.set_dimension_order(2, 3, 1);
+    sync_until_built(&mut viewer, &mut r, &inputs);
+    assert_eq!(
+        r.ledger.used(Class::Frame2d),
+        0,
+        "the old layout's given back"
+    );
+    r.take();
+    let mut given_back = 0;
+    for toggle in 0..3 {
+        viewer.view_mode = ViewMode::Movie;
+        viewer.sync(&mut r, &inputs);
+        let shown = uploads(&r.take()).len();
+        assert_eq!(shown, if toggle == 0 { 2 } else { 0 }, "toggle {toggle}");
+        viewer.view_mode = ViewMode::Volume;
+        viewer.sync(&mut r, &inputs);
+        given_back += r
+            .take()
+            .iter()
+            .filter(|c| matches!(c, Call::ReleaseImage))
+            .count();
+    }
+    assert_eq!(given_back, 0);
+    assert_eq!(r.ledger.used(Class::Frame2d), FRAME);
+}
+
+/// A volume the VRAM limit reduces beside the 2D textures, but that would
+/// be no larger in their place (the reductions come in steps), leaves them:
+/// giving them back would cost the way back to the 2D view and buy nothing.
+/// The driver is asked once for the volume, not again after a give-back.
+#[test]
+fn a_volume_no_larger_in_the_2d_textures_place_leaves_them_though_the_limit_reduces_it() {
+    const MEMORY: u64 = 6400;
+    let (mut viewer, mut r) = shown_in_2d(MEMORY);
+    let total = (MEMORY * 95 / 100) as usize;
+    let inputs = FrameInputs::default();
+    let doc = viewer.document().unwrap();
+    let caps = r.volume_caps();
+    let at = |budget| plan_reduction(doc, caps, budget, &viewer.volume, &inputs.volume);
+    let (beside, in_place) = (at(total - FRAME as usize), at(total));
+    assert_eq!(beside.cause, ReductionCause::Budget);
+    assert_eq!((beside.dims, in_place.dims), ((16, 16, 3), (16, 16, 3)));
+
+    viewer.view_mode = ViewMode::Volume;
+    let calls = sync_until_built(&mut viewer, &mut r, &inputs);
+    assert!(
+        !calls.iter().any(|c| matches!(c, Call::ReleaseImage)),
+        "{:?}",
+        kinds(&calls)
+    );
+    assert_eq!(r.ledger.used(Class::Frame2d), FRAME);
+    assert_eq!(viewer.volume_reduction(), Some(beside));
+    assert_eq!(
+        r.driver_asks.get(),
+        2,
+        "once for the 2D textures, once for it"
+    );
+
+    viewer.view_mode = ViewMode::Movie;
+    viewer.sync(&mut r, &inputs);
+    assert_eq!(kinds(&r.take()), ["size", "params"], "nothing to upload");
+}
+
+/// A volume the GPU refuses beside the 2D textures the 3D view kept has them
+/// given back, and is planned again in their place, the driver asked once
+/// they are gone, with no cap: not halved for the rest of the document for
+/// what they held. Here one a browser's GPU refuses after its upload
+/// returned, as WebGPU does, big enough that half of it would be a budget,
+/// and the opened stack's small one, refused as it is uploaded, half of
+/// which would be none. Refused again with no textures held, the small one
+/// has no room, and is not tried again.
+#[test]
+fn a_volume_refused_beside_the_2d_textures_has_them_given_back_not_halved() {
+    let given_back_between = |calls: &[Call]| {
+        let at = |i: usize, c: &Call| matches!(c, Call::UploadVolume { .. }).then_some(i);
+        let ups: Vec<usize> = calls
+            .iter()
+            .enumerate()
+            .filter_map(|(i, c)| at(i, c))
+            .collect();
+        let released = calls.iter().position(|c| matches!(c, Call::ReleaseImage));
+        ups.len() == 2 && released.is_some_and(|at| ups[0] < at && at < ups[1])
+    };
+    let whole = (whole_volume() as usize, TexelFormat::Unorm16);
+
+    // Refused late, as a browser's GPU does.
+    let (mut viewer, mut r) = shown_in_2d(1 << 20);
+    let inputs = FrameInputs::default();
+    viewer.view_mode = ViewMode::Volume;
+    let mut calls = sync_until_built(&mut viewer, &mut r, &inputs);
+    assert_eq!(r.ledger.used(Class::Frame2d), FRAME, "planned beside them");
+    let claimed = 4 * crate::volume::MIN_VOLUME_BUDGET;
+    r.late = Some((no_room(), claimed));
+    let generation = viewer.residency.volume.generation;
+    viewer.sync(&mut r, &inputs);
+    assert_ne!(viewer.residency.volume.generation, generation, "rebuilt");
+    calls.extend(sync_until_built(&mut viewer, &mut r, &inputs));
+    assert!(given_back_between(&calls), "{:?}", kinds(&calls));
+    assert_eq!(volume_uploads(&calls), [whole, whole]);
+    assert_eq!(viewer.residency.volume.budget_cap, None, "not halved");
+    assert_eq!(r.ledger.used(Class::Frame2d), 0);
+    assert_eq!(
+        r.frame_at_ask.get(),
+        Some(0),
+        "asked once they were given back"
+    );
+    assert_eq!(viewer.volume_reduction().map(|v| v.dims), Some((W, H, 3)));
+
+    // Refused as it is uploaded: once, then again with none held.
+    for refusals in [1, 2] {
+        let (mut viewer, mut r) = shown_in_2d(1 << 20);
+        for _ in 0..refusals {
+            r.upload_results.push_back(Err(no_room()));
+        }
+        viewer.view_mode = ViewMode::Volume;
+        let calls = sync_until_built(&mut viewer, &mut r, &inputs);
+        assert!(given_back_between(&calls), "{:?}", kinds(&calls));
+        assert_eq!(volume_uploads(&calls), [whole, whole], "{refusals}");
+        assert_eq!(viewer.residency.volume.budget_cap, None, "{refusals}");
+        let no_room = matches!(volume_notes(&viewer).as_slice(), [VolumeNote::NoRoom(_)]);
+        assert_eq!(no_room, refusals == 2, "{:?}", volume_notes(&viewer));
+        let held = r.ledger.used(Class::Volume);
+        assert_eq!(held > 0, refusals == 1, "{refusals}: {held} bytes");
+    }
+}
+
+/// Back in the 2D view after the 3D view gave its textures back, a driver
+/// that refuses the frame beside the volume kept for the way back (Vulkan's
+/// on a 2 GB card did) gets the volume back, and is asked for the same
+/// textures again: the 2D view keeps its budget and the whole frame, rather
+/// than half of them for the rest of the layout. The 3D view builds the
+/// volume again, to the same plan, when it comes back, and the 2D view after
+/// that has its frame sized and uploaded once.
+#[test]
+fn a_frame_refused_beside_the_volume_kept_gets_the_volume_back_not_half_its_budget() {
+    let (mut viewer, mut r) = shown_in_2d(NO_ROOM_BESIDE);
+    let inputs = FrameInputs::default();
+    viewer.view_mode = ViewMode::Volume;
+    sync_until_built(&mut viewer, &mut r, &inputs);
+    assert_eq!(r.ledger.used(Class::Frame2d), 0, "given back");
+    let budget = viewer.image_texture_budget();
+    let volume = &viewer.residency.volume;
+    let (generation, planned) = (volume.generation, volume.planned);
+    r.take();
+
+    r.image_results
+        .push_back(Poll::Ready(Err("out of memory".into())));
+    viewer.view_mode = ViewMode::Movie;
+    viewer.sync(&mut r, &inputs);
+    let calls = r.take();
+    assert_eq!(
+        kinds(&calls),
+        ["release volume", "size", "upload", "upload", "params"]
+    );
+    assert!(matches!(
+        calls[1],
+        Call::EnsureSize {
+            width: W,
+            height: H,
+            ..
+        }
+    ));
+    assert_eq!(viewer.image_texture_budget(), budget, "not halved");
+    assert_eq!(viewer.resident_window(), Some(Roi::full(W, H)));
+    assert_eq!(r.ledger.used(Class::Volume), 0);
+    assert!(!viewer.volume_built());
+
+    viewer.view_mode = ViewMode::Volume;
+    let calls = sync_until_built(&mut viewer, &mut r, &inputs);
+    assert!(matches!(calls.first(), Some(Call::ReleaseImage)));
+    let whole = (whole_volume() as usize, TexelFormat::Unorm16);
+    assert_eq!(volume_uploads(&calls), [whole], "built again");
+    let volume = &viewer.residency.volume;
+    assert_eq!((volume.generation, volume.planned), (generation, planned));
+
+    viewer.view_mode = ViewMode::Movie;
+    viewer.sync(&mut r, &inputs);
+    assert_eq!(kinds(&r.take()), ["size", "upload", "upload", "params"]);
+    assert_eq!(viewer.image_texture_budget(), budget);
+}
+
+/// A two-channel 16-bit stack of [`opened`]'s shape, LZW-compressed: its
+/// frames are decoded into the 2D view's buffers, not read where they lie.
+fn opened_lzw() -> Viewer {
+    let opts = WriterOptions::new(W, H, SampleType::U16)
+        .metadata(StackMetaWrite::new(2, 1))
+        .compression(fast_tiff_lib::Compression::Lzw);
+    let mut w = TiffWriter::new(std::io::Cursor::new(Vec::new()), opts).unwrap();
+    for p in 0..6u32 {
+        let plane: Vec<u16> = (0..W * H).map(|i| (i * 7 + p * 100) as u16).collect();
+        w.write_frame_u16(&plane).unwrap();
+    }
+    let mut viewer = Viewer::new();
+    viewer
+        .load_bytes(w.finish().unwrap().into_inner(), "lzw.tif".into())
+        .unwrap();
+    viewer
+}
+
+/// A volume the RAM it is built in reduces leaves the 2D textures, and the
+/// frame in them, where it keeps its detail beside them, but not what the
+/// 2D view holds on this side: the buffers the frame was decoded into, and
+/// the read-ahead's, go before it is planned again, so the RAM they held
+/// counts free. The way back to the 2D view uploads nothing.
+#[test]
+fn a_volume_reduced_for_ram_has_the_2d_views_buffers_given_back_not_its_textures() {
+    let mut viewer = opened_lzw();
     let mut r = Recorder {
         memory: Some(1 << 20),
         ..Default::default()
     };
     let inputs = FrameInputs::default();
     viewer.sync(&mut r, &inputs);
-    viewer.view_mode = ViewMode::Volume;
-    sync_until(&mut viewer, &mut r, &inputs, |v, _| {
-        v.volume_built() && !v.volume_building()
-    });
-    viewer.view_mode = ViewMode::Movie;
-    viewer.sync(&mut r, &inputs);
-    assert!(r.ledger.used(Class::Frame2d) > 0, "the frame shown again");
+    assert_eq!(r.ledger.used(Class::Frame2d), FRAME);
+    assert!(viewer.residency.decode.held_bytes() >= FRAME as usize);
+    // Half of what is free is what a volume may be built in.
+    RAM.set(Some(Some(2 * 3000)));
     r.take();
-    let (asks, waits) = (r.driver_asks.get(), r.waits.get());
 
     viewer.view_mode = ViewMode::Volume;
-    viewer.sync(&mut r, &inputs);
-    let calls = r.take();
+    let calls = sync_until_built(&mut viewer, &mut r, &inputs);
     assert!(
-        matches!(calls.first(), Some(Call::ReleaseImage)),
+        !calls.iter().any(|c| matches!(c, Call::ReleaseImage)),
         "{:?}",
         kinds(&calls)
     );
-    assert!(volume_uploads(&calls).is_empty(), "the volume kept");
-    assert_eq!(r.ledger.used(Class::Frame2d), 0);
-    assert_eq!(
-        (r.driver_asks.get(), r.waits.get()),
-        (asks, waits),
-        "nothing asked of the driver, nor waited on"
-    );
+    let reduction = viewer.volume_reduction().unwrap();
+    assert_eq!(reduction.cause, ReductionCause::HostMemory);
+    assert_eq!(viewer.residency.decode.held_bytes(), 0);
+    assert!(viewer.document().unwrap().services.prefetch.is_none());
+    assert_eq!(r.ledger.used(Class::Frame2d), FRAME);
+
+    viewer.view_mode = ViewMode::Movie;
+    viewer.sync(&mut r, &inputs);
+    assert_eq!(kinds(&r.take()), ["size", "params"], "nothing to upload");
+    RAM.set(None);
 }
 
 /// The plan takes from the renderer only how it stores a volume and its 3D
@@ -3083,6 +3693,7 @@ fn planned_at(budget: usize) -> Planned {
             u32::MAX,
         ),
         preview: Some((1, 1, crate::volume::PREVIEW_DEPTH_STEP)),
+        beside_2d: 0,
     }
 }
 

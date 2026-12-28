@@ -90,9 +90,12 @@ pub trait ImageRenderer {
     /// entering a view that draws none) never waits on the GPU. The default
     /// is `ensure_size(1, 1, &[])`.
     ///
-    /// For a host whose 2D textures hold nothing of further use: another
-    /// document or channel layout, whose planes they cannot show, or the 3D
-    /// view, which does not draw them.
+    /// For a host whose 2D textures hold nothing of further use, or whose
+    /// room is worth more than they are: another document or channel
+    /// layout, whose planes they cannot show, or a view that does not draw
+    /// them and wants the memory, as FastTIFF's 3D view does for a volume
+    /// the VRAM limit would reduce beside them. One that keeps them keeps
+    /// the frame in them, for an instant way back.
     fn release_image(&mut self) {
         self.ensure_size(1, 1, &[]);
     }

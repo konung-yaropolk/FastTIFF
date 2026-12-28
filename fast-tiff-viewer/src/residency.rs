@@ -140,6 +140,13 @@ pub(crate) struct InlineDecode {
     pub(crate) scratch: crate::prefetch::ReadScratch,
 }
 
+impl InlineDecode {
+    /// Bytes its buffers hold, filled or not: what keeping them costs.
+    pub(crate) fn held_bytes(&self) -> usize {
+        self.bufs.held_bytes() + self.scratch.held_bytes()
+    }
+}
+
 impl Default for Residency {
     fn default() -> Self {
         Residency {
@@ -360,6 +367,13 @@ pub(crate) struct VolumeResidency {
     /// residency when the document changes: what did not fit may have been
     /// the last document's problem.
     pub(crate) budget_cap: Option<usize>,
+    /// Whether an upload of this volume ran out of GPU memory beside the 2D
+    /// textures the 3D view kept: the next plan gives them back first, and
+    /// is made in their place, with no [cap](Self::budget_cap) set for it
+    /// (see `sync::out_of_memory`). The volume is halved only when it is
+    /// refused with none held. Cleared with the generation it is for
+    /// ([`rebuild`](Self::rebuild)).
+    pub(crate) give_back_2d: bool,
     /// The renderer may hold a volume nothing here describes, whose memory
     /// should go back on the next sync, the first call that has the renderer.
     ///
@@ -428,6 +442,16 @@ pub(crate) struct Planned {
     /// [`VolumeInputs::preview_from`](crate::VolumeInputs::preview_from)),
     /// a preview would be no smaller, or one could not be built or shown.
     pub(crate) preview: Option<(u32, u32, u32)>,
+    /// The bytes of 2D textures the volume is known to keep its detail
+    /// beside, which the 3D view keeps for an instant way back to the 2D
+    /// view: what they held when it was planned beside them, or since found
+    /// to leave it its detail. None where it was planned in their place,
+    /// the VRAM limit reducing it beside them (see `sync::plan_with_2d`), or
+    /// with none held. The 3D view looks again at 2D textures that hold more
+    /// (see `sync::settle_2d_textures`): kept where the limit leaves the
+    /// volume its detail beside them, and this raised to what they hold;
+    /// given back where it does not.
+    pub(crate) beside_2d: u64,
 }
 
 impl Default for VolumeResidency {
@@ -447,6 +471,7 @@ impl Default for VolumeResidency {
             uploaded_dims: None,
             uploaded_bytes: 0,
             budget_cap: None,
+            give_back_2d: false,
             release: true,
         }
     }
@@ -493,6 +518,20 @@ impl VolumeResidency {
         self.give_up_upload();
         self.failed = None;
         self.planned = None;
+        self.give_back_2d = false;
+    }
+
+    /// The renderer has given the volume back, the one being handed over
+    /// too, while the plan stands: the 2D view needed its memory (see
+    /// `sync::size_image`). Nothing of it is up; the 3D view builds it
+    /// again, to the same plan, when it comes back.
+    pub(crate) fn volume_given_back(&mut self) {
+        self.give_up_upload();
+        self.uploaded_generation = None;
+        self.uploaded_dims = None;
+        self.uploaded_bytes = 0;
+        self.built_frame = None;
+        self.preview_up = false;
     }
 
     /// Give up the upload under way, if one is: kept in

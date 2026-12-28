@@ -18,7 +18,8 @@
 //! are worked out from numbers, not from a GPU: the 2D limit on every sync and
 //! the [`VolumeCaps`] on every volume plan (both fields a backend set when it
 //! was made, so a read costs nothing). Free memory is queried once per
-//! image layout and once per volume generation.
+//! image layout and once per volume generation, and once more where the 2D
+//! textures are given back for the volume.
 
 use crate::camera::{build_volume_params, VolumeChannel};
 use crate::display::{ChannelMasks, Display, Revision};
@@ -143,39 +144,25 @@ impl Viewer {
         let max_2d = renderer.max_2d_texture_size();
         // Whether the 2D textures were given back in this sync.
         let mut released = false;
-        if self.view_mode == ViewMode::Volume
-            && (pending.new_volume
-                || residency.roi.is_some()
-                || renderer.gpu_ledger().used(Class::Frame2d) > 0)
-        {
-            // The volume contains every slice. Give the inactive 2D textures
-            // back before measuring headroom for the 3D build: freed by then,
-            // so the driver counts them free, as the ledger does, and the
-            // volume is sized in their place. Any textures held at all, those
-            // nothing was shown in yet included: still waiting on WebGPU's
-            // word, or sized for a frame whose decode failed.
-            renderer.release_image();
-            released = true;
-            residency.roi = None;
-            residency.frame = None;
-            discard_image_work(loaded, residency);
-        }
         if self.vram_share != residency.vram_share && residency.volume.planned.is_some() {
-            let volume = &mut residency.volume;
             let caps = renderer.volume_caps();
             // Of what the driver said when the generation was planned, or
             // since: not asked again. The ledger adds what is held to it, so
             // the volume up does not count against itself.
             let ledger = renderer.gpu_ledger();
             set_gpu_total(ledger, self.vram_share);
-            let mut planned = plan_generation(
+            // A lower limit can leave the volume beside the 2D textures
+            // smaller than in their place: planned there, and in the 3D
+            // view they go below.
+            let mut planned = plan_with_2d(
                 loaded,
                 caps,
-                volume_grant(ledger),
-                volume.budget_cap,
+                ledger,
+                residency.volume.budget_cap,
                 &self.volume,
                 &inputs.volume,
             );
+            let volume = &mut residency.volume;
             let fits = fits_a_voxel(loaded, caps, planned.budget);
             if volume_still_fits(volume, &planned, fits) {
                 // The same generation: previews given up in it stay given up.
@@ -205,6 +192,19 @@ impl Viewer {
                 self.notices.volume_planned(planned.reduction);
             }
             volume.planned = Some(planned);
+        }
+        // The volume contains every slice, and the 2D textures are not
+        // drawn in the 3D view. They are kept, for an instant way back to
+        // the 2D view, where the volume keeps its detail beside them, and
+        // given back where it would not (see `settle_2d_textures`):
+        // textures nothing was shown in yet included, still waiting on
+        // WebGPU's word or sized for a frame whose decode failed. Nothing is
+        // asked of the driver here, nor waited on: nothing is sized in their
+        // place. A generation still to be planned decides it as it is
+        // planned (see `plan_volume_generation`).
+        if self.view_mode == ViewMode::Volume {
+            released |=
+                settle_2d_textures(renderer, loaded, residency, &self.volume, &inputs.volume);
         }
         if residency.image_budget.is_none() || self.vram_share != residency.vram_share {
             if residency.image_budget.is_none() {
@@ -296,7 +296,7 @@ impl Viewer {
                 &inputs.volume,
                 self.vram_share,
                 playing,
-                &mut residency.volume,
+                residency,
                 renderer,
                 &mut self.notices,
             );
@@ -306,6 +306,15 @@ impl Viewer {
             // starts them.
             if current.histograms.inline {
                 histogram::complete(loaded, residency, true);
+                // Into the buffers the 2D view decodes into, which it keeps
+                // with its textures: with none held here (given back for the
+                // volume, or never made), they go again once binned, so a
+                // frame moved on in this view, a timepoint of a movie played
+                // in it included, keeps no plane of each channel in the RAM
+                // the volume is built in.
+                if renderer.gpu_ledger().used(Class::Frame2d) == 0 {
+                    residency.decode = Default::default();
+                }
             }
             outcome.needs_repaint |= note_histograms(loaded, histograms_before, current, clock);
             return outcome;
@@ -463,7 +472,21 @@ fn discard_image_work(loaded: &mut Document, residency: &mut Residency) {
     loaded.services.prefetch = None;
 }
 
-fn size_image<R: ImageRenderer>(
+/// Size the 2D textures for `roi` of the frame, in channels of `kinds`: ready,
+/// still waiting on the device's word, or to be planned again and retried,
+/// where the GPU refused them.
+///
+/// The textures are sized in the place of the volume the 2D view keeps for
+/// a quick return to the 3D view ([`image_grant`]), and the two can hold up
+/// to about twice the VRAM limit together: a driver that pages (DX12's, GL's)
+/// moves the volume it does not draw out of the way. One that refuses the
+/// textures instead (Vulkan's) gets the volume back first, and is asked for
+/// the same textures again: the 2D view, which is on screen, keeps its
+/// detail, and the 3D view builds the volume again, to the plan it has,
+/// when it comes back. Refused with no volume held, they are asked for at
+/// half the size, and the 2D view's budget lowered to that for the rest of
+/// the layout.
+fn size_image<R: VolumeRenderer>(
     renderer: &mut R,
     loaded: &mut Document,
     residency: &mut Residency,
@@ -477,10 +500,22 @@ fn size_image<R: ImageRenderer>(
         Poll::Pending => return Ok(ImageSize::Pending),
         Poll::Ready(Err(why)) => why,
     };
-    // Neither the retained overview nor an in-flight decode is guaranteed
-    // to fit the smaller budget. Discard them before planning another view.
+    // What the textures held is not known to be there any more.
     residency.roi = None;
     residency.frame = None;
+    // The budget stands where the volume goes, and with it the work under
+    // way and the overview, which fit it.
+    if residency.volume.holds_volume() {
+        log::warn!(
+            "GPU refused {w}x{h} textures beside the 3D volume kept for the way back to the 3D \
+             view ({why}); giving the volume back"
+        );
+        renderer.release_volume();
+        residency.volume.volume_given_back();
+        return Ok(ImageSize::Retry);
+    }
+    // Neither the retained overview nor an in-flight decode is guaranteed
+    // to fit the smaller budget. Discard them before planning another view.
     residency.overview = None;
     discard_image_work(loaded, residency);
     if w == 1 && h == 1 {
@@ -636,7 +671,7 @@ impl Seen {
 /// worker when its result matches, else inline), then queue the read-ahead for
 /// the next frame when `read_ahead` is set.
 #[allow(clippy::too_many_arguments)]
-fn sync_movie<R: ImageRenderer>(
+fn sync_movie<R: VolumeRenderer>(
     loaded: &mut Document,
     residency: &mut Residency,
     renderer: &mut R,
@@ -1242,7 +1277,7 @@ fn sync_volume<R: VolumeRenderer>(
     inputs: &VolumeInputs,
     share: roi::VramShare,
     playing: bool,
-    res: &mut VolumeResidency,
+    residency: &mut Residency,
     renderer: &mut R,
     notices: &mut Notices,
 ) -> bool {
@@ -1250,6 +1285,7 @@ fn sync_volume<R: VolumeRenderer>(
     // Whether a volume built widened a track or a measured range.
     let mut widened = false;
     let time = volume_time(loaded);
+    let res = &mut residency.volume;
 
     let generation = res.generation;
     // In a browser the GPU can refuse a volume after its upload returned (see
@@ -1269,7 +1305,8 @@ fn sync_volume<R: VolumeRenderer>(
                 Some(up) if up.key.2 == Level::Preview => no_room_for_preview(res, &error),
                 None if res.preview_up => no_room_for_preview(res, &error),
                 _ => {
-                    out_of_memory(res, notices, &error, bytes);
+                    let beside_2d = renderer.gpu_ledger().used(Class::Frame2d) > 0;
+                    out_of_memory(res, notices, &error, bytes, beside_2d);
                     if let Some(up) = &up {
                         if res.generation == generation {
                             res.built_frame = Some(up.key.1);
@@ -1345,19 +1382,10 @@ fn sync_volume<R: VolumeRenderer>(
         let planned = match res.planned {
             Some(planned) => planned,
             None => {
-                let ledger = renderer.gpu_ledger();
-                ledger.observe_driver(renderer.gpu_headroom());
-                set_gpu_total(ledger, share);
-                let vram = volume_grant(ledger);
-                log::debug!(
-                    "3D volume ceiling {vram} bytes; GPU memory {}",
-                    ledger.report()
-                );
-                let planned = plan_generation(loaded, caps, vram, res.budget_cap, view, inputs);
-                notices.volume_planned(planned.reduction);
-                *res.planned.insert(planned)
+                plan_volume_generation(renderer, loaded, residency, share, view, inputs, notices)
             }
         };
+        let res = &mut residency.volume;
         if !fits_a_voxel(loaded, caps, planned.budget) {
             notices.set(Notice::Volume(VolumeNote::NoRoom(
                 "no memory available for a volume".into(),
@@ -1476,7 +1504,7 @@ fn sync_volume<R: VolumeRenderer>(
     renderer.set_volume_params(ray_march_params(loaded, view, inputs));
     // A rebuild started this frame (the GPU ran out of memory): its loading
     // and its result need frames of their own, wherever the view is.
-    needs_repaint || res.generation != generation
+    needs_repaint || residency.volume.generation != generation
 }
 
 /// The timepoint `loaded`'s volume is of: the one on screen of a 4D stack,
@@ -1899,12 +1927,224 @@ fn log_build(volume: &crate::volume::BuiltVolume, (_, time, level): BuildKey) {
     );
 }
 
+/// Plan the generation of `residency`'s volume ([`VolumeResidency::planned`])
+/// on its first sync in the 3D view, and say what it will show: of what the
+/// driver says is free now, with the 2D textures still there, and beside
+/// them where that keeps the volume the detail it would have in their place
+/// ([`plan_with_2d`]). A volume that fits beside them leaves them, so the 2D
+/// view comes back at once, with nothing to upload.
+///
+/// Where the VRAM limit would reduce it beside them and their room buys it
+/// detail, they are given back first ([`give_back_image`]), and the driver
+/// asked again: what is about to be replaced is given back before the
+/// driver is asked, and freed by then, so it counts it free, as the ledger
+/// does (a small frame wgpu carved out of memory it held already would
+/// otherwise count twice). So the generation's first plan, the one every
+/// build of it is built to, is made in their place, and no build is asked
+/// for at a size the next plan replaces. The 2D view then sizes the
+/// textures and uploads the frame again when it comes back.
+///
+/// Where the GPU refused the last generation's volume beside the 2D textures
+/// ([`VolumeResidency::give_back_2d`]), they are given back before the
+/// driver is asked, and the volume planned in their place. Where the RAM it
+/// is built in reduces it, what the 2D view holds on this side goes first
+/// (the buffers this thread decodes into, the read-ahead's, the window's
+/// work), and it is planned again of what is free then; the textures, and
+/// the frame in them, stay.
+///
+/// The driver is asked once a generation, and once more where the 2D
+/// textures are given back for it; it can cost a system call or two, and on
+/// wgpu a wait on the GPU.
+fn plan_volume_generation<R: VolumeRenderer>(
+    renderer: &mut R,
+    loaded: &mut Document,
+    residency: &mut Residency,
+    share: roi::VramShare,
+    view: &VolumeSettings,
+    inputs: &VolumeInputs,
+    notices: &mut Notices,
+) -> Planned {
+    let caps = renderer.volume_caps();
+    let cap = residency.volume.budget_cap;
+    if std::mem::take(&mut residency.volume.give_back_2d)
+        && renderer.gpu_ledger().used(Class::Frame2d) > 0
+    {
+        give_back_image(renderer, loaded, residency);
+    }
+    ask_the_driver(renderer, share);
+    let mut planned = plan_with_2d(loaded, caps, renderer.gpu_ledger(), cap, view, inputs);
+    if planned.reduction.cause == ReductionCause::HostMemory {
+        discard_image_work(loaded, residency);
+        planned = plan_with_2d(loaded, caps, renderer.gpu_ledger(), cap, view, inputs);
+    }
+    if wants_2d_room(renderer.gpu_ledger(), &planned) {
+        give_back_image(renderer, loaded, residency);
+        ask_the_driver(renderer, share);
+        planned = plan_with_2d(loaded, caps, renderer.gpu_ledger(), cap, view, inputs);
+    }
+    log::debug!(
+        "3D volume ceiling {} bytes, {:?} voxels; GPU memory {}",
+        planned.budget,
+        planned.reduction.dims,
+        renderer.gpu_ledger().report()
+    );
+    notices.volume_planned(planned.reduction);
+    *residency.volume.planned.insert(planned)
+}
+
+/// Note what the driver says is free now in `renderer`'s GPU memory ledger,
+/// and hold it to the VRAM limit `share` of what that makes
+/// ([`set_gpu_total`]).
+fn ask_the_driver<R: ImageRenderer>(renderer: &R, share: roi::VramShare) {
+    let ledger = renderer.gpu_ledger();
+    ledger.observe_driver(renderer.gpu_headroom());
+    set_gpu_total(ledger, share);
+}
+
+/// What a volume generation of `loaded` is built to on a renderer with
+/// `caps`, whose GPU memory `ledger` holds the 2D textures it holds: beside
+/// them ([`GpuLedger::grantable`]), unless the VRAM limit reduces it there
+/// ([`ReductionCause::Budget`]) and it keeps more voxels in their place
+/// ([`volume_grant`]), which [`Planned::beside_2d`] then says, as none.
+/// Neither a volume that fits beside them nor one reduced for another
+/// reason (the RAM it is built in, the cap an upload that ran out of memory
+/// left, the screen, the texture limit) is any larger without them: they
+/// stay, and the 2D view comes back at once.
+///
+/// Planned in their place, the volume takes them as the 2D view's textures
+/// take the volume's in the 2D view ([`image_grant`]): what both views
+/// share is held to the limit with either.
+fn plan_with_2d(
+    loaded: &Document,
+    caps: VolumeCaps,
+    ledger: &GpuLedger,
+    cap: Option<usize>,
+    view: &VolumeSettings,
+    inputs: &VolumeInputs,
+) -> Planned {
+    let frame = ledger.used(Class::Frame2d);
+    let beside = Planned {
+        beside_2d: frame,
+        ..plan_generation(loaded, caps, beside_grant(ledger), cap, view, inputs)
+    };
+    if frame == 0 || beside.reduction.cause != ReductionCause::Budget {
+        return beside;
+    }
+    let in_place = plan_generation(loaded, caps, volume_grant(ledger), cap, view, inputs);
+    if in_place.reduction.dims == beside.reduction.dims {
+        return beside;
+    }
+    log::debug!(
+        "3D volume of {:?} voxels in the place of the 2D textures ({frame} bytes), {:?} beside \
+         them",
+        in_place.reduction.dims,
+        beside.reduction.dims
+    );
+    in_place
+}
+
+/// What a volume may take of `ledger` beside the 2D textures it holds, under
+/// the VRAM limit whose total it is held to ([`set_gpu_total`]): what is
+/// free, and what the volume textures hold, which a new volume takes the
+/// place of ([`GpuLedger::grantable`]).
+fn beside_grant(ledger: &GpuLedger) -> usize {
+    usize::try_from(ledger.grantable(Class::Volume)).unwrap_or(usize::MAX)
+}
+
+/// Whether the 2D textures `ledger` holds are more than the volume `planned`
+/// is known to keep its detail beside ([`Planned::beside_2d`]). For a plan
+/// just made ([`plan_with_2d`]), whether it was made in their place: they
+/// are given back ([`give_back_image`]). For one made before, whether they
+/// are to be looked at again ([`settle_2d_textures`]): it was planned in
+/// their place, or with none held, or they have grown since (the window of
+/// a frame past the texture limit, cut larger in the 2D view).
+fn wants_2d_room(ledger: &GpuLedger, planned: &Planned) -> bool {
+    ledger.used(Class::Frame2d) > planned.beside_2d
+}
+
+/// In the 3D view, keep the 2D textures where the volume planned
+/// ([`VolumeResidency::planned`]) keeps its detail beside them, and give them
+/// back where it would not ([`costs_detail`]). Looked at only where they
+/// hold more than it is known to keep its detail beside ([`wants_2d_room`]):
+/// kept, that figure is raised to what they hold, so the next entry to the
+/// 3D view with them as they are looks at nothing. The volume is not planned
+/// again: what it would be beside them is worked out of the ledger, of what
+/// the driver said last, so nothing is asked of the driver, nor waited on.
+///
+/// So a volume planned with no 2D textures held (the document opened in the
+/// 3D view, a layout changed in it, the textures given back for an upload
+/// the GPU refused) keeps those the 2D view makes later wherever it fits
+/// beside them, and the way between the views stays instant. Returns
+/// whether they were given back.
+fn settle_2d_textures<R: VolumeRenderer>(
+    renderer: &mut R,
+    loaded: &mut Document,
+    residency: &mut Residency,
+    view: &VolumeSettings,
+    inputs: &VolumeInputs,
+) -> bool {
+    let Some(planned) = residency.volume.planned else {
+        return false;
+    };
+    let ledger = renderer.gpu_ledger();
+    if !wants_2d_room(ledger, &planned) {
+        return false;
+    }
+    let caps = renderer.volume_caps();
+    let cap = residency.volume.budget_cap;
+    if costs_detail(loaded, caps, ledger, cap, view, inputs, &planned) {
+        give_back_image(renderer, loaded, residency);
+        return true;
+    }
+    let frame = ledger.used(Class::Frame2d);
+    if let Some(planned) = residency.volume.planned.as_mut() {
+        planned.beside_2d = frame;
+    }
+    false
+}
+
+/// Whether the 2D textures `ledger` holds cost the volume `planned` detail:
+/// beside them ([`beside_grant`]) the VRAM limit would leave a volume of
+/// `loaded` fewer voxels than it was planned with. Not where something else
+/// would (the RAM it is built in, the `cap` an upload that ran out of
+/// memory left): they would be given back for nothing.
+fn costs_detail(
+    loaded: &Document,
+    caps: VolumeCaps,
+    ledger: &GpuLedger,
+    cap: Option<usize>,
+    view: &VolumeSettings,
+    inputs: &VolumeInputs,
+    planned: &Planned,
+) -> bool {
+    let voxels = |(w, h, d): (u32, u32, u32)| u64::from(w) * u64::from(h) * u64::from(d);
+    let beside = plan_generation(loaded, caps, beside_grant(ledger), cap, view, inputs).reduction;
+    beside.cause == ReductionCause::Budget && voxels(beside.dims) < voxels(planned.reduction.dims)
+}
+
+/// Give the 2D textures back ([`ImageRenderer::release_image`]), and with
+/// them what was kept to fill them: the record of the frame and the window
+/// they held, so the 2D view sizes them and uploads the frame again when it
+/// comes back, and the work under way for them, with the buffers this
+/// thread decodes into ([`InlineDecode`](crate::residency::InlineDecode))
+/// and the read-ahead's.
+fn give_back_image<R: ImageRenderer>(
+    renderer: &mut R,
+    loaded: &mut Document,
+    residency: &mut Residency,
+) {
+    renderer.release_image();
+    residency.roi = None;
+    residency.frame = None;
+    discard_image_work(loaded, residency);
+}
+
 /// What a volume generation of `loaded` is built to on a renderer with
 /// `caps`: the budget ([`volume_budget`]) of `vram`, what the GPU memory
-/// ledger grants a volume under the VRAM limit ([`volume_grant`]), and the
+/// ledger grants a volume under the VRAM limit ([`plan_with_2d`]), and the
 /// reductions of its full volumes and of their previews that fit it
 /// together ([`plan_levels`]). A reduction the budget forced says which of
-/// its limits did ([`budget_cause`]).
+/// its limits did ([`budget_cause`]). Planned beside no 2D textures.
 fn plan_generation(
     loaded: &Document,
     caps: VolumeCaps,
@@ -1913,7 +2153,7 @@ fn plan_generation(
     view: &VolumeSettings,
     inputs: &VolumeInputs,
 ) -> Planned {
-    let ram = crate::available_memory();
+    let ram = available_ram();
     let budget = volume_budget(vram, ram, cap);
     let (mut reduction, preview) = plan_levels(loaded, caps, budget, view, inputs);
     if reduction.cause == ReductionCause::Budget {
@@ -1923,7 +2163,18 @@ fn plan_generation(
         budget,
         reduction,
         preview,
+        beside_2d: 0,
     }
+}
+
+/// The RAM free to build a volume in ([`crate::available_memory`]); in this
+/// module's tests, what the test on this thread says, where it says.
+fn available_ram() -> Option<u64> {
+    #[cfg(test)]
+    if let Some(ram) = tests::RAM.with(std::cell::Cell::get) {
+        return ram;
+    }
+    crate::available_memory()
 }
 
 /// Which of [`volume_budget`]'s limits a volume over it was reduced to fit,
@@ -1958,13 +2209,16 @@ fn volume_budget(vram: usize, ram: Option<u64>, cap: Option<usize>) -> usize {
 /// `share` of what the driver last said this process could have of the
 /// GPU's memory ([`GpuLedger::capacity`]): the limit is the ledger's total.
 /// Each view's textures are sized to it less what else is leased (the LUTs,
-/// a reduced render, anything else on the device), in the place of the
-/// other view's ([`image_grant`], [`volume_grant`]): so what both views
-/// share is held to it with either, but a volume kept for the way back to
-/// the 3D view and the 2D textures beside it may hold up to about twice it
-/// together. Where the driver cannot say (in a browser, on Metal, on most
-/// GL drivers), of [`DEFAULT_VOLUME_BUDGET`] at the default limit, as much
-/// less at a lower one.
+/// a reduced render, anything else on the device): the 2D view's in the
+/// place of the volume ([`image_grant`]), and a volume beside the 2D
+/// textures, or in their place where the limit would reduce it beside them
+/// ([`plan_with_2d`]). So what both views share is held to it with either,
+/// and the volume with the 2D textures the 3D view keeps, but a volume kept
+/// for the way back to the 3D view and the 2D textures beside it may hold
+/// up to about twice it together, where the GPU does not refuse the
+/// textures beside it ([`size_image`]). Where the driver cannot say (in a
+/// browser, on Metal, on most GL drivers), of [`DEFAULT_VOLUME_BUDGET`] at
+/// the default limit, as much less at a lower one.
 ///
 /// [`DEFAULT_VOLUME_BUDGET`]: crate::volume::DEFAULT_VOLUME_BUDGET
 pub(crate) fn set_gpu_total(ledger: &GpuLedger, share: roi::VramShare) {
@@ -1979,8 +2233,9 @@ pub(crate) fn set_gpu_total(ledger: &GpuLedger, share: roi::VramShare) {
 /// before the driver was asked; at a change of the limit they are made
 /// again at another size. The volume is not drawn while the 2D view is; it
 /// is kept, for a way back to the 3D view, and given back with the layout it
-/// was built for. Where the driver cannot say how much memory there is, no
-/// more than [`DEFAULT_IMAGE_BUDGET`](roi::DEFAULT_IMAGE_BUDGET) at the
+/// was built for, or where the GPU refuses the textures beside it
+/// ([`size_image`]). Where the driver cannot say how much memory there is,
+/// no more than [`DEFAULT_IMAGE_BUDGET`](roi::DEFAULT_IMAGE_BUDGET) at the
 /// default limit.
 fn image_grant(ledger: &GpuLedger, share: roi::VramShare) -> usize {
     let grant = ledger.grantable_in_place_of(Class::Frame2d, Class::Volume);
@@ -1992,12 +2247,14 @@ fn image_grant(ledger: &GpuLedger, share: roi::VramShare) -> usize {
 }
 
 /// What a volume may take of `ledger` under the VRAM limit whose total it is
-/// held to ([`set_gpu_total`]): what is free, and what the volume textures
-/// and the 2D textures hold, which a new volume takes the place of. The 2D
-/// textures are given back on entering the 3D view, before the driver is
-/// asked ([`ImageRenderer::release_image`]); the volume textures, those of
-/// one written beside the volume drawn included, are made again or
-/// refilled.
+/// held to ([`set_gpu_total`]) in the place of the 2D textures: what is
+/// free, and what the volume textures and the 2D textures hold, which a new
+/// volume takes the place of. Planned so, the 2D textures are given back in
+/// the 3D view, and before the driver is asked for the plan
+/// ([`plan_volume_generation`]); the volume textures, those of one written
+/// beside the volume drawn included, are made again or refilled. With no
+/// 2D textures held, what a volume may take beside them too
+/// ([`plan_with_2d`]).
 fn volume_grant(ledger: &GpuLedger) -> usize {
     let grant = ledger.grantable_in_place_of(Class::Volume, Class::Frame2d);
     usize::try_from(grant).unwrap_or(usize::MAX)
@@ -2120,7 +2377,8 @@ fn continue_upload<R: VolumeRenderer>(
             false
         }
         Err(e @ scivis_render::VolumeUploadError::OutOfMemory(_)) => {
-            out_of_memory(res, notices, &e, layout.total_bytes());
+            let beside_2d = renderer.gpu_ledger().used(Class::Frame2d) > 0;
+            out_of_memory(res, notices, &e, layout.total_bytes(), beside_2d);
             true
         }
         Err(e) => {
@@ -2174,12 +2432,30 @@ fn let_go(volume: std::sync::Arc<scivis_render::pack::PackedVolume>) {
 /// Half of what failed, not half the budget: a volume smaller than its budget
 /// (the stack is that small) or than the ceiling would otherwise come back
 /// the same size and fail the same way.
+///
+/// Not halved where it was refused `beside_2d`, the 2D textures the 3D view
+/// keeps for the way back to the 2D view held, which it does not draw: they
+/// go first, and the volume is planned again in their place, the driver
+/// asked once they are given back, with no cap set
+/// ([`VolumeResidency::give_back_2d`]). What crowded it out may have been
+/// them, and a cap would stay for the rest of the document. Halved only
+/// where that is refused too.
 fn out_of_memory(
     res: &mut VolumeResidency,
     notices: &mut Notices,
     why: &scivis_render::VolumeUploadError,
     bytes: usize,
+    beside_2d: bool,
 ) {
+    if beside_2d {
+        log::warn!(
+            "3D volume upload ran out of GPU memory ({why}) beside the 2D textures; giving them \
+             back and planning it in their place"
+        );
+        res.rebuild();
+        res.give_back_2d = true;
+        return;
+    }
     let cap = bytes / 2;
     if cap < crate::volume::MIN_VOLUME_BUDGET {
         notices.set(Notice::Volume(VolumeNote::NoRoom(why.to_string())));

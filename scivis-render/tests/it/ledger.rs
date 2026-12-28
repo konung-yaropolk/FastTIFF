@@ -205,7 +205,8 @@ fn a_frame_and_some_volumes<R: VolumeRenderer>(
     let float = volume(r, VolumeKind::F32);
     holds(&ledger, "a float volume", frame_2d, float, 0);
 
-    // The 2D textures given back, as a host does on entering 3D.
+    // The 2D textures given back, as a host does on entering 3D for a
+    // volume the VRAM limit would reduce beside them.
     r.release_image();
     holds(&ledger, "the 2D textures given back", 0, float, 0);
     r.release_image();
