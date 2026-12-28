@@ -410,6 +410,199 @@ fn a_rectangle_a_plugin_asks_for_takes_the_drag_until_escape() {
     assert_eq!(pan(&h), before + vec2(30.0, 20.0), "it pans again");
 }
 
+// ------------------------------------------------------------------ tables
+
+/// A thousand rows of each kind of column, with a unit, an empty cell and one
+/// that needs quoting in CSV.
+fn measurements() -> fasttiff_plugin_api::Table {
+    use fasttiff_plugin_api::{Column, Table};
+    Table::new("Areas")
+        .column(Column::str(
+            "Label",
+            (0..1000)
+                .map(|i| match i {
+                    1 => String::new(),
+                    2 => "a, \"quoted\" one".into(),
+                    i => format!("cell {i}"),
+                })
+                .collect(),
+        ))
+        .column(Column::i64("Count", (0..1000).map(|i| i * 7 - 3).collect()))
+        .column(Column::f64("Area", (0..1000).map(|i| i as f64 / 3.0).collect()).unit("micron^2"))
+}
+
+/// Returns [`measurements`], from a menu of its own.
+#[derive(Default)]
+struct Tabulates;
+
+impl fasttiff_plugin_api::Plugin for Tabulates {
+    fn info(&self) -> fasttiff_plugin_api::PluginInfo {
+        fasttiff_plugin_api::PluginInfo::new("dev.test.tabulates", "Tabulate").menu_path("Tables")
+    }
+    fn run(
+        &mut self,
+        _host: &mut dyn fasttiff_plugin_api::HostContext,
+        _params: &fasttiff_plugin_api::Params,
+    ) -> Result<fasttiff_plugin_api::Outcome, fasttiff_plugin_api::PluginError> {
+        Ok(fasttiff_plugin_api::Outcome::Table(measurements()))
+    }
+}
+
+/// A table a plugin returns — through the C boundary, as every plugin's
+/// result comes — opens in a window of its own, laying out only the rows in
+/// view, and Save CSV writes exactly the table's CSV, on a worker, with the
+/// extension added to a name typed without one. Running the plugin again
+/// refreshes that window rather than opening another, and opening another
+/// file leaves it up.
+#[test]
+fn a_table_a_plugin_returns_is_shown_and_saved_as_its_csv() {
+    // Maximized, so the window keeps its 800 x 600 rather than shrinking to
+    // the small picture, and the table's window has room for every column.
+    let mut h = Headless::with_plugins(Target::Desktop, |reg| {
+        fasttiff_builtin_plugins::register(reg);
+        reg.add::<Tabulates>(fast_tiff_viewer::plugins::Origin::BuiltIn);
+    })
+    .maximized(true);
+    h.open_bytes(stack(64, 48, 1), "cells.tif");
+    h.settle();
+    choose(&mut h, &["☰", "Tables", "Tabulate"]);
+    h.run_until("the table to arrive", |app| !app.tables.is_empty());
+    h.frames(2);
+    for text in [
+        "Areas",
+        "Label",
+        "Count",
+        "Area (micron^2)",
+        "1,000 rows × 3 columns",
+    ] {
+        assert!(h.drew(text), "no {text:?} in {:?}", h.texts());
+    }
+    assert!(
+        h.drew("cell 0"),
+        "the first row is in view: {:?}",
+        h.texts()
+    );
+    // Row 2's area, 1/3: shown to six digits, the file keeps every one.
+    assert!(
+        h.drew("0.333333"),
+        "a number to six digits: {:?}",
+        h.texts()
+    );
+    // What was laid out, not what was painted: a row laid out below the
+    // window is clipped and paints nothing, so only a count tells.
+    let laid_out = h.app.tables[0].laid_out;
+    assert!(
+        (10..60).contains(&laid_out.rows),
+        "the rows in view, of 1,000: {laid_out:?}"
+    );
+    assert_eq!(laid_out.cells, 3 * laid_out.rows, "{laid_out:?}");
+
+    let dir = std::env::temp_dir().join(format!("fasttiff-table-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    h.answer_file_dialog(dir.join("areas"));
+    h.click_text("Save CSV…");
+    h.run_until("the CSV to be written", |app| app.job.is_none());
+    let saved = std::fs::read_to_string(dir.join("areas.csv")).expect("saved, as .csv");
+    assert_eq!(saved, measurements().to_csv().unwrap());
+    h.frame();
+    assert!(h.shows("Saved areas.csv"), "{:?}", h.app.status);
+
+    // No answer is a cancel: nothing written, nothing said, no job.
+    h.app.status = None;
+    h.click_text("Save CSV…");
+    h.frame();
+    assert_eq!(h.app.status, None);
+    assert!(h.app.job.is_none());
+
+    choose(&mut h, &["☰", "Tables", "Tabulate"]);
+    h.run_until("the second run to finish", |app| app.job.is_none());
+    h.frames(2);
+    assert_eq!(h.app.tables.len(), 1, "the same table took its window");
+
+    // A result, not a tool on the picture: the next file leaves it up.
+    h.open_bytes(stack(32, 32, 1), "other.tif");
+    h.settle();
+    assert!(h.drew("1,000 rows × 3 columns"), "{:?}", h.texts());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The grid lays out the rows and the columns in view, not the table: as
+/// many rows for a hundred thousand as for a thousand, and a dozen-odd of
+/// the most columns a plugin may return. Scrolled sideways, the columns in
+/// view are laid out where the whole table would put them, under their
+/// headings.
+#[test]
+fn a_table_window_lays_out_only_what_is_in_view() {
+    use fasttiff_plugin_api::{Column, Table};
+    let mut h = Headless::new(Target::Desktop).maximized(true);
+    h.open_bytes(stack(64, 48, 1), "cells.tif");
+    h.settle();
+    let laid_out = |h: &mut Headless, table: Table| {
+        h.app.tables.clear();
+        h.app.show_table(0, table);
+        h.frames(3);
+        h.app.tables[0].laid_out
+    };
+    let tall = |rows: i64| {
+        Table::new("Tall")
+            .column(Column::i64("Count", (0..rows).collect()))
+            .column(Column::f64(
+                "Area",
+                (0..rows).map(|i| i as f64 / 3.0).collect(),
+            ))
+            .column(Column::str(
+                "Label",
+                (0..rows).map(|i| format!("cell {i}")).collect(),
+            ))
+    };
+    let thousand = laid_out(&mut h, tall(1_000));
+    let hundred_thousand = laid_out(&mut h, tall(100_000));
+    assert!((10..60).contains(&thousand.rows), "{thousand:?}");
+    assert_eq!(thousand.rows, hundred_thousand.rows);
+    assert_eq!(hundred_thousand.cells, 3 * hundred_thousand.rows);
+
+    // A column a region, at the most columns a plugin may return; each
+    // value says where it is, `column * 1,000,000 + row`.
+    let columns = 4096;
+    let wide = (0..columns as i64).fold(Table::new("Traces"), |t, c| {
+        t.column(Column::i64(
+            format!("ROI {c}"),
+            (0..100).map(|r| c * 1_000_000 + r).collect(),
+        ))
+    });
+    let at_start = laid_out(&mut h, wide);
+    let per_row = at_start.cells / at_start.rows;
+    assert!((1..30).contains(&per_row), "{at_start:?}");
+    assert!(h.drew("ROI 0") && h.drew("0"), "{:?}", h.texts());
+
+    // Sideways, far along.
+    let body = h.text_rect("ROI 0").center() + egui::vec2(0.0, 60.0);
+    h.wheel_with(body, -400.0, Modifiers::SHIFT);
+    h.frames(30);
+    let scrolled = h.app.tables[0].laid_out;
+    assert!(
+        scrolled.cells / scrolled.rows <= per_row + 1,
+        "{at_start:?} -> {scrolled:?}"
+    );
+    assert!(!h.drew("ROI 0"), "still at the start: {:?}", h.texts());
+    let heading = h
+        .texts()
+        .into_iter()
+        .find_map(|(t, r)| {
+            let c: i64 = t.strip_prefix("ROI ")?.parse().ok()?;
+            (c > 20).then_some((c, r))
+        })
+        .unwrap_or_else(|| panic!("no column far along: {:?}", h.texts()));
+    let (column, heading_rect) = heading;
+    // Numbers to the right, headings too: row 0 of that column ends where
+    // its heading does.
+    let value = h.text_rect(&(column * 1_000_000).to_string());
+    assert!(
+        (value.max.x - heading_rect.max.x).abs() < 1.0,
+        "column {column}: heading {heading_rect:?}, value {value:?}"
+    );
+}
+
 // --------------------------------------------------------------- repaints
 
 /// A movie playing asks for the next frame at its own rate, and nothing

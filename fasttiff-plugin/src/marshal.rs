@@ -13,9 +13,9 @@
 
 use crate::abi::*;
 use crate::api::{
-    Animation, AnimationOutput, Confidence, ExportRequest, Exporter, ImportHost, ImportRequest,
-    Importer, MovieResolution, Outcome, ParamDecl, ParamKind, ParamValue, Params, PixelType,
-    PlaneRef, Plugin, SelectionKind, StreamTarget,
+    Animation, AnimationOutput, ColumnData, Confidence, ExportRequest, Exporter, ImportHost,
+    ImportRequest, Importer, MovieResolution, Outcome, ParamDecl, ParamKind, ParamValue, Params,
+    PixelType, PlaneRef, Plugin, SelectionKind, StreamTarget,
 };
 use crate::{guard, status_of, CHost};
 
@@ -239,6 +239,44 @@ unsafe extern "C" fn no_finish_document(_ctx: *mut core::ffi::c_void) -> FtStatu
     FtStatus::Unsupported
 }
 
+unsafe extern "C" fn no_begin_table(_ctx: *mut core::ffi::c_void, _title: FtStr) -> FtStatus {
+    FtStatus::Unsupported
+}
+
+unsafe extern "C" fn no_push_column_f64(
+    _ctx: *mut core::ffi::c_void,
+    _name: FtStr,
+    _unit: FtStr,
+    _values: *const f64,
+    _len: u64,
+) -> FtStatus {
+    FtStatus::Unsupported
+}
+
+unsafe extern "C" fn no_push_column_i64(
+    _ctx: *mut core::ffi::c_void,
+    _name: FtStr,
+    _unit: FtStr,
+    _values: *const i64,
+    _len: u64,
+) -> FtStatus {
+    FtStatus::Unsupported
+}
+
+unsafe extern "C" fn no_push_column_str(
+    _ctx: *mut core::ffi::c_void,
+    _name: FtStr,
+    _unit: FtStr,
+    _values: *const FtStr,
+    _len: u64,
+) -> FtStatus {
+    FtStatus::Unsupported
+}
+
+unsafe extern "C" fn no_end_table(_ctx: *mut core::ffi::c_void) -> FtStatus {
+    FtStatus::Unsupported
+}
+
 /// The host's result sink, copied into a value this plugin may safely hold.
 ///
 /// The same dance as [`registrar_of`], and for the same reason — but this one
@@ -270,8 +308,8 @@ unsafe fn sink_of(sink: *const FtSink) -> Result<FtSink, FtStatus> {
         declared.min(core::mem::size_of::<FtSink>()),
     );
     // Every field the copy did not reach, written in the order they were
-    // appended. `offset_of!(FtSink, set_animation) + p == size_of` is pinned
-    // in the ABI crate, so the next appended field fails that assertion rather
+    // appended. `offset_of!(FtSink, end_table) + p == size_of` is pinned in
+    // the ABI crate, so the next appended field fails that assertion rather
     // than silently leaving a hole here.
     let p = buf.as_mut_ptr();
     if !crate::abi::ft_covers!(sink, FtSink, set_info) {
@@ -297,6 +335,21 @@ unsafe fn sink_of(sink: *const FtSink) -> Result<FtSink, FtStatus> {
     }
     if !crate::abi::ft_covers!(sink, FtSink, finish_document) {
         core::ptr::addr_of_mut!((*p).finish_document).write(no_finish_document);
+    }
+    if !crate::abi::ft_covers!(sink, FtSink, begin_table) {
+        core::ptr::addr_of_mut!((*p).begin_table).write(no_begin_table);
+    }
+    if !crate::abi::ft_covers!(sink, FtSink, push_column_f64) {
+        core::ptr::addr_of_mut!((*p).push_column_f64).write(no_push_column_f64);
+    }
+    if !crate::abi::ft_covers!(sink, FtSink, push_column_i64) {
+        core::ptr::addr_of_mut!((*p).push_column_i64).write(no_push_column_i64);
+    }
+    if !crate::abi::ft_covers!(sink, FtSink, push_column_str) {
+        core::ptr::addr_of_mut!((*p).push_column_str).write(no_push_column_str);
+    }
+    if !crate::abi::ft_covers!(sink, FtSink, end_table) {
+        core::ptr::addr_of_mut!((*p).end_table).write(no_end_table);
     }
     Ok(buf.assume_init())
 }
@@ -858,7 +911,67 @@ pub unsafe fn write_outcome(sink: &FtSink, outcome: Outcome) -> FtStatus {
             FtOutcomeKind::SelectRegion,
             FtStr::from_str(&prompt),
         ),
+        Outcome::Table(table) => write_table(sink, &table),
     }
+}
+
+/// Declare a table, hand it over a column a call, close it, then say to show
+/// it.
+///
+/// A column crosses in one call, as a series of a plot does: a table of a
+/// hundred thousand rows is a handful of calls, and the host copies each
+/// column once.
+///
+/// # Safety
+/// `sink` must be a valid `FtSink` for the duration of the call.
+unsafe fn write_table(sink: &FtSink, table: &crate::api::Table) -> FtStatus {
+    // As for a plot: saying so beats a success nothing came of, and beats
+    // refusing the plugin at load on a host that can run its other work.
+    if !crate::abi::ft_covers!(sink as *const FtSink, FtSink, end_table) {
+        crate::last_error::set(
+            "this plugin returned a table, and this host is too old to show one; it \
+             needs a FastTIFF built against plugin ABI 1.12 or newer",
+        );
+        return FtStatus::Unsupported;
+    }
+    // Checked on this side too, so a plugin hears of its own ragged table in
+    // its own words rather than as the host refusing a column.
+    if let Err(why) = table.validate() {
+        crate::last_error::set(format!("the table \"{}\" is ragged: {why}", table.title));
+        return FtStatus::BadArgument;
+    }
+    let st = (sink.begin_table)(sink.ctx, FtStr::from_str(&table.title));
+    if st != FtStatus::Ok {
+        return st;
+    }
+    for column in &table.columns {
+        let name = FtStr::from_str(&column.name);
+        let unit = FtStr::from_str(&column.unit);
+        // An empty column pushes a dangling-but-aligned pointer with a zero
+        // length, which the contract says the host never reads.
+        let st = match &column.data {
+            ColumnData::F64(v) => {
+                (sink.push_column_f64)(sink.ctx, name, unit, v.as_ptr(), v.len() as u64)
+            }
+            ColumnData::I64(v) => {
+                (sink.push_column_i64)(sink.ctx, name, unit, v.as_ptr(), v.len() as u64)
+            }
+            // The cells borrowed for the one call that copies them, and let
+            // go before the next column's are made.
+            ColumnData::Str(v) => {
+                let cells: Vec<FtStr> = v.iter().map(|s| FtStr::from_str(s)).collect();
+                (sink.push_column_str)(sink.ctx, name, unit, cells.as_ptr(), cells.len() as u64)
+            }
+        };
+        if st != FtStatus::Ok {
+            return st;
+        }
+    }
+    let st = (sink.end_table)(sink.ctx);
+    if st != FtStatus::Ok {
+        return st;
+    }
+    (sink.set_outcome)(sink.ctx, FtOutcomeKind::Table, FtStr::EMPTY)
 }
 
 /// Declare an animation, then say to carry it out.

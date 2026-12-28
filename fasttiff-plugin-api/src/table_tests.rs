@@ -152,6 +152,22 @@ fn floats_are_written_short() {
     );
 }
 
+/// `CsvF64` is what the file holds, cell for cell, so a host can show it.
+#[test]
+fn csv_f64_writes_what_the_csv_holds() {
+    let values = floats();
+    let t = Table::new("t").column(Column::f64("v", values.clone()));
+    let csv = t.to_csv().expect("a valid table");
+    let cells: Vec<&str> = csv
+        .split("\r\n")
+        .skip(1)
+        .filter(|l| !l.is_empty())
+        .collect();
+    let shown: Vec<String> = values.iter().map(|&v| CsvF64(v).to_string()).collect();
+    assert_eq!(cells, shown);
+    assert_eq!(CsvF64(0.1 + 0.2).to_string(), "0.30000000000000004");
+}
+
 #[test]
 fn only_fields_that_need_quotes_get_them() {
     let t = Table::new("t").column(Column::str(

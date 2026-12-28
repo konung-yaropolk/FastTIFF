@@ -193,7 +193,16 @@ pub const ABI_MAJOR: u32 = 1;
 ///   only the strips or tiles that cover it; on an older host
 ///   `fasttiff-plugin` reads the whole plane and copies the box out. All four
 ///   appended to a table read with [`covers`].
-pub const ABI_MINOR: u32 = 11;
+/// * **12** — tables of results. [`FtSink::begin_table`] declares one,
+///   [`FtSink::push_column_f64`], [`FtSink::push_column_i64`] and
+///   [`FtSink::push_column_str`] hand it over a whole column a call, and
+///   [`FtSink::end_table`] closes it; [`FtOutcomeKind::Table`] asks the host
+///   to show it. The five are appended to a table read with [`covers`], and
+///   the kind is a new value of an open enum: on an older host
+///   `fasttiff-plugin` refuses the run, saying the host is too old to show a
+///   table, and a host that does not know the kind refuses it as any kind it
+///   does not know.
+pub const ABI_MINOR: u32 = 12;
 
 /// The one symbol a plugin library must export, NUL-terminated for `dlsym`.
 ///
@@ -1056,6 +1065,9 @@ open_enum! {
         /// Open each completed result as its own document. Each one was ended
         /// with [`FtSink::finish_document`] before this final outcome.
         NewDocuments = 9,
+        /// Show the table declared through [`FtSink::begin_table`] and closed
+        /// with [`FtSink::end_table`]. Added in minor 12.
+        Table = 10,
     }
 }
 
@@ -1126,6 +1138,9 @@ pub const FT_STRING_CHANNEL_NAME: u32 = 2;
 /// replaces what was said before — a colour or name for the same index
 /// replaces the earlier one, `set_info` replaces the earlier metadata — so
 /// what is said last is what the result says.
+///
+/// A table is `begin_table`, its columns, then `end_table`, all before
+/// `set_outcome`.
 ///
 /// # Threads
 ///
@@ -1264,6 +1279,58 @@ pub struct FtSink {
     /// follow. This is separate from `set_outcome`: it cannot accidentally
     /// turn a normal single-image result into several documents.
     pub finish_document: unsafe extern "C" fn(ctx: *mut c_void) -> FtStatus,
+
+    /// Declare a table of results called `title`: a measurement's row per
+    /// region, a count per group. Its columns follow, one call each, in the
+    /// order they are shown; [`end_table`](Self::end_table) closes it, and
+    /// `set_outcome(FtOutcomeKind::Table, ...)` shows it. Appended in minor
+    /// 12.
+    ///
+    /// A column crosses whole, as a series of a plot does, rather than a call
+    /// per cell: a table of a hundred thousand rows is a handful of calls.
+    /// One table a run; a second `begin_table` is `BadArgument`.
+    pub begin_table: unsafe extern "C" fn(ctx: *mut c_void, title: FtStr) -> FtStatus,
+    /// One column of numbers: its name, what its values are in (`unit`, such
+    /// as `"micron^2"`; empty for a plain number), and `len` `f64`s at
+    /// `values`, aligned for them, which the host copies before returning.
+    /// Every column is as long as the first one pushed, and one of another
+    /// length is `BadArgument` with nothing of it kept. `len` may be zero,
+    /// and then `values` is never read; otherwise a null or misaligned
+    /// `values` is `BadArgument`. Appended in minor 12.
+    pub push_column_f64: unsafe extern "C" fn(
+        ctx: *mut c_void,
+        name: FtStr,
+        unit: FtStr,
+        values: *const f64,
+        len: u64,
+    ) -> FtStatus,
+    /// One column of whole numbers, `len` `i64`s at `values`, under
+    /// [`push_column_f64`](Self::push_column_f64)'s rules. Appended in minor
+    /// 12.
+    pub push_column_i64: unsafe extern "C" fn(
+        ctx: *mut c_void,
+        name: FtStr,
+        unit: FtStr,
+        values: *const i64,
+        len: u64,
+    ) -> FtStatus,
+    /// One column of text, `len` [`FtStr`]s at `values`, each one cell,
+    /// under [`push_column_f64`](Self::push_column_f64)'s rules; the host
+    /// copies every cell before returning, and a cell that is not UTF-8 is
+    /// `BadArgument`. Appended in minor 12.
+    pub push_column_str: unsafe extern "C" fn(
+        ctx: *mut c_void,
+        name: FtStr,
+        unit: FtStr,
+        values: *const FtStr,
+        len: u64,
+    ) -> FtStatus,
+    /// Close the table [`begin_table`](Self::begin_table) declared: no column
+    /// may follow, and it is what `set_outcome(FtOutcomeKind::Table, ...)`
+    /// shows. A table the plugin did not close is refused there, so one the
+    /// plugin gave up on half way is never shown as if it were whole.
+    /// Appended in minor 12.
+    pub end_table: unsafe extern "C" fn(ctx: *mut c_void) -> FtStatus,
 }
 
 /// The floats of a pose this minor defines: a 3×3 rotation, row-major. See
@@ -1597,7 +1664,7 @@ const _: () = {
     assert!(size_of::<FtImporterVtable>() == 8 + 4 * p);
     assert!(size_of::<FtExporterVtable>() == 8 + 3 * p);
     assert!(size_of::<FtParamSink>() == 8 + 2 * p);
-    assert!(size_of::<FtSink>() == 8 + 12 * p);
+    assert!(size_of::<FtSink>() == 8 + 17 * p);
     assert!(size_of::<FtHost>() == 8 + 25 * p);
 
     // The append rule, pinned. `CORE` is what an older host declares, so it
@@ -1608,7 +1675,7 @@ const _: () = {
     assert!(FtRegistrar::CORE == offset_of!(FtRegistrar, add_exporter));
     assert!(FtRegistrar::WITH_EXPORTERS == size_of::<FtRegistrar>());
 
-    // The same rule for the two tables minors 2 to 11 appended to. `CORE` still
+    // The same rule for the two tables minors 2 to 12 appended to. `CORE` still
     // ends where the first optional field begins, and the newest field is last
     // — which is what every `ft_covers!` check in the workspace assumes, and
     // what the stub-the-uncovered-tail code in `fasttiff-plugin` relies on.
@@ -1617,7 +1684,12 @@ const _: () = {
     assert!(offset_of!(FtSink, set_channel_name) + p == offset_of!(FtSink, set_animation));
     assert!(offset_of!(FtSink, set_animation) + p == offset_of!(FtSink, set_channel_lut));
     assert!(offset_of!(FtSink, set_channel_lut) + p == offset_of!(FtSink, finish_document));
-    assert!(offset_of!(FtSink, finish_document) + p == size_of::<FtSink>());
+    assert!(offset_of!(FtSink, finish_document) + p == offset_of!(FtSink, begin_table));
+    assert!(offset_of!(FtSink, begin_table) + p == offset_of!(FtSink, push_column_f64));
+    assert!(offset_of!(FtSink, push_column_f64) + p == offset_of!(FtSink, push_column_i64));
+    assert!(offset_of!(FtSink, push_column_i64) + p == offset_of!(FtSink, push_column_str));
+    assert!(offset_of!(FtSink, push_column_str) + p == offset_of!(FtSink, end_table));
+    assert!(offset_of!(FtSink, end_table) + p == size_of::<FtSink>());
     assert!(FtHost::CORE == offset_of!(FtHost, stack_info));
     assert!(offset_of!(FtHost, param_value) + p == offset_of!(FtHost, channel_lut));
     assert!(offset_of!(FtHost, channel_lut) + p == offset_of!(FtHost, animating));
@@ -1632,7 +1704,7 @@ const _: () = {
     assert!(FT_LUT_BYTES == 768);
     // The minor the newest field was appended in, beside the assertions an
     // append has to move: one that moves them without the bump fails here.
-    assert!(ABI_MINOR == 11);
+    assert!(ABI_MINOR == 12);
 
     // Carried by value into a plugin's own allocation, so its prologue is
     // where a shorter one is detected. Grown in minor 11 from 24 bytes, the
@@ -1703,6 +1775,7 @@ const _: () = {
     assert!(FtOutcomeKind::StopAnimation.0 == 7);
     assert!(FtOutcomeKind::SelectRegion.0 == 8);
     assert!(FtOutcomeKind::NewDocuments.0 == 9);
+    assert!(FtOutcomeKind::Table.0 == 10);
 
     assert!(FT_POSE_FLOATS == 9);
     assert!(FT_ANIMATION_PLAY == 0);

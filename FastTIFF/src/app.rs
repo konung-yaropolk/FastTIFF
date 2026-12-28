@@ -81,6 +81,8 @@ mod scale;
 mod screen;
 mod scroll;
 mod scrub_bar;
+// The tables plugins return, each in a window of its own.
+mod table_window;
 mod toolbar;
 mod widgets;
 mod windows;
@@ -1026,6 +1028,12 @@ pub struct ViewerApp {
     /// The canvas tools: a plot's regions, a rectangle a plugin asked for, the
     /// point counter.
     tools: Tools,
+    /// The tables plugins returned, a window each, oldest first. Results
+    /// rather than tools: they draw nothing on the picture, so a new
+    /// document leaves them up (see [`table_window`]).
+    tables: Vec<table_window::TableWindow>,
+    /// Table windows opened so far, for each new one's id.
+    table_serial: u64,
     #[cfg(feature = "plugin-roi-overlay")]
     regions: roi_overlay::Layer,
     /// The rectangle a plugin asked for, drawn and confirmed, waiting for the
@@ -1219,6 +1227,8 @@ impl ViewerApp {
             open_rx,
             job: None,
             tools: Tools::default(),
+            tables: Vec::new(),
+            table_serial: 0,
             #[cfg(feature = "plugin-roi-overlay")]
             regions: Default::default(),
             picked: None,
@@ -1859,6 +1869,7 @@ impl ViewerApp {
             Ok(Product::SelectRegion(prompt)) => {
                 self.start_region_pick(index, params, &name, prompt)
             }
+            Ok(Product::Table(table)) => self.show_table(index, *table),
             Err(e) => self.say(format!("{name}: {e}")),
         }
     }
@@ -2555,6 +2566,7 @@ impl ViewerApp {
         self.poll_plugin_dialog(ctx);
         self.poll_plot(ctx);
         self.poll_point_counter(ctx);
+        self.poll_tables(ctx);
     }
 
     /// The main window's chords, read once the tool windows have been drawn

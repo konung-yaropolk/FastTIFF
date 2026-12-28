@@ -65,14 +65,16 @@
 //! * **One thread at a time** for any one plugin; different plugins may run at
 //!   once. The trait is `Send`, not `Sync`.
 //! * **Results are checked.** An [`ImageResult`] must [`validate`]; a plot
-//!   needs a finite x axis; both have size limits a runaway loop would hit
-//!   first. A result that fails is an error naming the plugin, not a document.
+//!   needs a finite x axis; a [`Table`]'s columns must all be as long as the
+//!   first ([`Table::validate`]). Each has size limits a runaway loop would
+//!   hit first — a table's are 4096 columns, 2^25 cells and 256 MiB of text.
+//!   A result that fails is an error naming the plugin, not a document.
 //! * **A panic is contained** and reported as a failure naming the plugin, in
 //!   the dialog as well as the run. A dialog that cannot be built is reported,
 //!   and the plugin is not run.
 //! * **What crosses, crosses whole**: the stack's shape, calibration, channel
 //!   windows and colour tables, the selection, the dialog's pending values in;
-//!   pixels, colours, channel names and metadata, plots and messages out.
+//!   pixels, colours, channel names and metadata, plots, tables and messages out.
 //!
 //! [`validate`]: ImageResult::validate
 //!
@@ -199,4 +201,7 @@ pub const API_VERSION_MAJOR: u32 = 1;
 /// answers. Carried by the C ABI's minor 11, which also carries a selection's
 /// vertices, so a polygon, a polyline or points reach a plugin across it as
 /// themselves.
-pub const API_VERSION_MINOR: u32 = 9;
+/// 10: [`Outcome::Table`], a [`Table`] of results for the host to show and
+/// save as CSV, and [`table::CsvF64`], a number as that CSV writes it.
+/// Carried by the C ABI's minor 12, a column a call.
+pub const API_VERSION_MINOR: u32 = 10;

@@ -775,7 +775,11 @@ Three kinds:
   (contrast window, the channels' colour tables, 3D camera), and a
   plane-at-a-time reader, which also reads just a box of a plane, decoding only
   the strips or tiles under it — then return a new document, a file to write, a
-  chart, an animation of the 3D view, or a message. A chart can ask for a
+  chart, a table, an animation of the 3D view, or a message. A table —
+  columns of numbers, whole numbers or text — opens in a window of its own,
+  with a button to save it as CSV; the window draws only the rows and columns
+  in view, so a hundred thousand rows, or four thousand columns, scroll as
+  smoothly as ten. A chart can ask for a
   selection tool, and the host then runs the plugin again for each new set of
   regions the user draws — rectangles, ellipses, polygons, polylines and
   points, each handed over as the shape drawn; an animation is a list of

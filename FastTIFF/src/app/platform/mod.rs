@@ -71,6 +71,9 @@ mod web;
 
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) use native::Desktop as Current;
+// A test's answer to the file dialog the desktop would show.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(super) use native::answer_next_ask;
 #[cfg(target_arch = "wasm32")]
 pub(super) use web::Browser as Current;
 

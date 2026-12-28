@@ -544,6 +544,19 @@ pub enum Outcome {
     /// A host that predates it refuses the run with a message saying so, as it
     /// does any outcome it does not know.
     SelectRegion { prompt: String },
+    /// Show this table of results: a measurement's row per region and plane,
+    /// a count per group. The host shows it in a window of its own, where the
+    /// user reads it and saves it as CSV ([`Table::write_csv`]). See
+    /// [`crate::table`].
+    ///
+    /// The host checks it with [`Table::validate`] and refuses one that
+    /// fails, naming the plugin, as it does an image; so does this side,
+    /// before it crosses. A host that predates tables refuses the run with a
+    /// message saying it is too old to show one.
+    ///
+    /// [`Table::write_csv`]: crate::Table::write_csv
+    /// [`Table::validate`]: crate::Table::validate
+    Table(crate::table::Table),
     /// The user cancelled. The host discards everything and says so.
     Cancelled,
 }

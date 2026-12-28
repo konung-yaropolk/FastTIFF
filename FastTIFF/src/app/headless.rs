@@ -124,6 +124,15 @@ impl Headless {
     /// An empty window of 800 x 600 points at one pixel per point, following
     /// `target`'s decisions and offering the built-in plugins.
     pub(super) fn new(target: Target) -> Self {
+        Self::with_plugins(target, fasttiff_builtin_plugins::register)
+    }
+
+    /// The same, offering what `builtins` registers instead: a test's own
+    /// plugin beside the built-ins, or in place of them.
+    pub(super) fn with_plugins(
+        target: Target,
+        builtins: impl FnOnce(&mut fast_tiff_viewer::plugins::Registry),
+    ) -> Self {
         // A worker wakes the interface through one process-wide context
         // (`UI`), recorded by the first frame drawn. A test process draws
         // many windows at once, on threads of their own, and a job in one of
@@ -137,7 +146,7 @@ impl Headless {
             app: ViewerApp::assemble(
                 None,
                 target,
-                fast_tiff_viewer::plugins::Registry::new(fasttiff_builtin_plugins::register),
+                fast_tiff_viewer::plugins::Registry::new(builtins),
             ),
             ctx,
             frame: eframe::Frame::_new_kittest(),
@@ -442,6 +451,14 @@ impl Headless {
             });
         }
         out
+    }
+
+    /// Answer the next file dialog the app shows with `path`, as a user
+    /// choosing it there would. Without an answer a dialog is cancelled: none
+    /// is ever shown under test.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn answer_file_dialog(&mut self, path: std::path::PathBuf) {
+        super::platform::answer_next_ask(path);
     }
 
     /// Whether the last frame drew text containing `text`.

@@ -162,27 +162,23 @@ impl Platform for Desktop {
 
     /// The dialog blocks the interface, which is right — it is a modal, and
     /// nothing else should be happening while it is up.
+    ///
+    /// Under test there is no dialog, which would wait for a user who is not
+    /// there: the answer is whatever the test gave (`answer_next_ask`), and
+    /// a cancel when it gave none.
     fn ask_path(
         purpose: Purpose,
         name: Option<&str>,
         dir: Option<&Path>,
         filters: &[FileType],
     ) -> Option<PathBuf> {
-        let mut dialog = rfd::FileDialog::new();
-        for t in filters {
-            let exts: Vec<&str> = t.extensions.iter().map(String::as_str).collect();
-            dialog = dialog.add_filter(&t.description, &exts);
+        #[cfg(test)]
+        {
+            let _ = (purpose, name, dir, filters);
+            ANSWER.with(|a| a.borrow_mut().take())
         }
-        if let Some(name) = name {
-            dialog = dialog.set_file_name(name);
-        }
-        if let Some(dir) = dir {
-            dialog = dialog.set_directory(dir);
-        }
-        match purpose {
-            Purpose::Open => dialog.pick_file(),
-            Purpose::Save => dialog.save_file(),
-        }
+        #[cfg(not(test))]
+        ask_with_a_dialog(purpose, name, dir, filters)
     }
 
     fn download(_bytes: &[u8], _name: &str, _mime: &str) -> Result<(), String> {
@@ -592,6 +588,46 @@ fn window_size_is_not_ours(ctx: &egui::Context) -> bool {
 fn monitor_work_area(ctx: &egui::Context) -> Option<egui::Vec2> {
     ctx.input(|i| i.viewport().monitor_size)
         .map(|m| egui::vec2((m.x * 0.95).max(1.0), (m.y * 0.90).max(1.0)))
+}
+
+/// The file dialog [`Desktop::ask_path`] shows.
+#[cfg(not(test))]
+fn ask_with_a_dialog(
+    purpose: Purpose,
+    name: Option<&str>,
+    dir: Option<&Path>,
+    filters: &[FileType],
+) -> Option<PathBuf> {
+    let mut dialog = rfd::FileDialog::new();
+    for t in filters {
+        let exts: Vec<&str> = t.extensions.iter().map(String::as_str).collect();
+        dialog = dialog.add_filter(&t.description, &exts);
+    }
+    if let Some(name) = name {
+        dialog = dialog.set_file_name(name);
+    }
+    if let Some(dir) = dir {
+        dialog = dialog.set_directory(dir);
+    }
+    match purpose {
+        Purpose::Open => dialog.pick_file(),
+        Purpose::Save => dialog.save_file(),
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// What the next [`Desktop::ask_path`] on this thread answers. A
+    /// thread's own, as the frames of a headless window are drawn on the
+    /// test's thread, and tests run side by side.
+    static ANSWER: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Answer the next file dialog this thread would show with `path`, as a user
+/// choosing it would.
+#[cfg(test)]
+pub(in crate::app) fn answer_next_ask(path: PathBuf) {
+    ANSWER.with(|a| *a.borrow_mut() = Some(path));
 }
 
 /// Whether at least `every` ms have passed since the time in `last`, claiming

@@ -251,8 +251,8 @@ boundary, in its own process, so there is no second set of rules to learn and
 nothing a built-in can see or return that you cannot. Your plugin gets the
 channels' colour tables in `view().luts`, the file's calibration and channel
 names in `stack_info()`, and the selection and pending dialog values; it can
-return pixels, channel colours and names, metadata, a plot, an animation of the
-3D view, or a message. A
+return pixels, channel colours and names, metadata, a plot, a table, an
+animation of the 3D view, or a message. A
 panic, a result that does not validate, or a dialog that cannot be built is
 reported with your plugin's name on it — for a built-in, the same way.
 
@@ -291,8 +291,18 @@ carries its own size and fields are only ever appended, so an older plugin runs
 on a newer host and a newer plugin runs on an older one — each side reads only
 the fields both agree exist.
 
-The current minor is **1.11**, which carries a selection's vertices and reads
-of part of a plane. A region record may be a polygon, a polyline or points,
+The current minor is **1.12**, which carries tables of results.
+`FtSink::begin_table` declares one, `push_column_f64`, `push_column_i64` and
+`push_column_str` hand it over a whole column a call (a name, a unit and the
+column's values, which the host copies), `end_table` closes it, and
+`FtOutcomeKind::Table` asks the host to show it: behind
+`Outcome::Table(Table)`. FastTIFF shows it in a window of its own, a row per
+line, and saves it as CSV, exactly `Table::write_csv`. On an older host this
+crate refuses the run with a message saying the host is too old to show a
+table; everything else the plugin does still works there.
+
+Minor 1.11 added a selection's vertices and reads of part of a plane. A
+region record may be a polygon, a polyline or points,
 with its line width and vertex count appended to `FtRoi` and the vertices
 behind `FtHost::selection_vertices`, so a plugin built on this crate gets the
 shapes the user drew. An ellipse reaching above or left of the image, which
@@ -355,8 +365,26 @@ names, which an older host simply does not send.
 
 What changed in the code a plugin, or a host written for one, is made of,
 newest first. The minor above says what a host can do; this says what to
-change in yours. The first entry is `fasttiff-plugin-api` 1.9, the second
-1.8, the third 1.7, the last two 1.6 (`API_VERSION_MINOR`).
+change in yours. The first entry is `fasttiff-plugin-api` 1.10, the second
+1.9, the third 1.8, the fourth 1.7, the last two 1.6 (`API_VERSION_MINOR`).
+
+* **Tables of results (ABI minor 12).** `Outcome` gains `Table(Table)`, so a
+  `match` on it needs an arm for it. Return one for a table of results — a
+  measurement's row per region and plane, a count per group — and the host
+  shows it in a window of its own and saves it as CSV: what `write_csv`
+  writes, so a test of a plugin can compare against that. Every column must
+  be as long as the first: a ragged table is refused, with the column named,
+  before it crosses (`Table::validate`). A table crosses the C table a column
+  a call, so one of a hundred thousand rows is a handful of calls:
+  `FtSink` gains `begin_table`, `push_column_f64`, `push_column_i64`,
+  `push_column_str` and `end_table`, and `FtOutcomeKind` the value `Table`
+  (10). A host copies each column before the call returns, and refuses a
+  column of another length than the first, one pushed outside
+  `begin_table`/`end_table`, a second table in a run, and a table of more
+  than 4096 columns, 2^25 cells or 256 MiB of text, naming the limit. On a
+  host older than 1.12 the run fails with a message saying the host is too
+  old to show a table. `table::CsvF64` writes a number as the CSV does, for
+  a host or a test that shows one.
 
 * **Vertex selections across the C table, and reads of part of a plane (ABI
   minor 11).** A plugin built on this crate is now handed a polygon, a

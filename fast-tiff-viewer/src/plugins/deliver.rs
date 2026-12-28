@@ -20,7 +20,7 @@
 
 use super::{write_result, ResultDest, ResultTiff, StackHost};
 use fasttiff_plugin_api::{
-    Animation, DocumentResult, HostContext, ImageResult, Lut, Outcome, Plot, StreamTarget,
+    Animation, DocumentResult, HostContext, ImageResult, Lut, Outcome, Plot, StreamTarget, Table,
 };
 
 /// What a plugin's run came to, once everything that can be done off the
@@ -63,6 +63,8 @@ pub enum Product {
     /// Have the user draw a rectangle, with this prompt in the status line,
     /// then run the plugin again with it.
     SelectRegion(String),
+    /// Show this table of results, for the user to read and save as CSV.
+    Table(Box<Table>),
 }
 
 /// How a window of its own took the result.
@@ -164,6 +166,13 @@ pub fn finish(
         Outcome::StopAnimation => return Ok(without_result(host, Product::StopAnimation)),
         Outcome::SelectRegion { prompt } => {
             return Ok(without_result(host, Product::SelectRegion(prompt)))
+        }
+        // Nothing to write either: a table is shown, and written only when
+        // the user saves it. Checked here as well as where it crossed, for a
+        // host handed an outcome by something other than the C boundary.
+        Outcome::Table(table) => {
+            table.validate()?;
+            return Ok(without_result(host, Product::Table(Box::new(table))));
         }
     };
     let Some(result) = result else {

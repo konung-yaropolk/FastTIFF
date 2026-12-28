@@ -56,11 +56,11 @@ use std::path::{Path, PathBuf};
 
 use fasttiff_plugin_abi as abi;
 use fasttiff_plugin_api::{
-    Animation, AnimationOutput, Confidence, DocumentResult, ExportRequest, Exporter, FileType,
-    HostContext, ImageSpec, ImportHost, ImportRequest, ImportResult, Importer, Lut,
-    MovieResolution, NativeMut, Outcome, ParamDecl, ParamKind, ParamValue, Params, PixelType,
+    Animation, AnimationOutput, Column, ColumnData, Confidence, DocumentResult, ExportRequest,
+    Exporter, FileType, HostContext, ImageSpec, ImportHost, ImportRequest, ImportResult, Importer,
+    Lut, MovieResolution, NativeMut, Outcome, ParamDecl, ParamKind, ParamValue, Params, PixelType,
     Plane, PlaneData, PlaneRef, Plot, Plugin, PluginError, PluginInfo, Pose, SelectionKind, Series,
-    StackInfo, StreamTarget,
+    StackInfo, StreamTarget, Table,
 };
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1822,7 +1822,36 @@ struct ResultSink {
     plot: Option<PlotSink>,
     /// The animation being declared, once `set_animation` has been called.
     animation: Option<Animation>,
+    /// The table being declared, once `begin_table` has been called.
+    table: Option<TableSink>,
 }
+
+/// A table, accumulating: what `begin_table` named, the columns pushed so
+/// far, and whether `end_table` closed it.
+struct TableSink {
+    table: Table,
+    ended: bool,
+    /// Cells copied so far, against [`MAX_TABLE_CELLS`].
+    cells: u64,
+    /// Bytes of text copied so far, against [`MAX_TABLE_TEXT`].
+    text: u64,
+}
+
+/// More columns than any table anyone reads; bounds a runaway loop a column
+/// at a time, as [`MAX_SERIES`] does a plot's series.
+const MAX_TABLE_COLUMNS: usize = 4096;
+
+/// Cells in a whole table, across every column: 256 MiB of numbers. Room
+/// for ImageJ's eleven measurement columns over three million rows — a
+/// hundred regions over thirty thousand planes — and far short of a plugin
+/// that has started allocating by mistake. (Such a table takes seconds to
+/// save as CSV — a million rows of ten columns took 0.9 s in a release build
+/// — which the app does on a worker.)
+const MAX_TABLE_CELLS: u64 = 1 << 25;
+
+/// Bytes of text in a whole table, across every text cell: 256 MiB, room for
+/// a label of eighty characters on each of three million rows.
+const MAX_TABLE_TEXT: u64 = 1 << 28;
 
 /// A chart, accumulating. Separate from the image fields above because a run
 /// produces one or the other, never both, and sharing a `name` between them
@@ -2337,6 +2366,240 @@ unsafe extern "C" fn sink_set_animation(
     })
 }
 
+unsafe extern "C" fn sink_begin_table(
+    ctx: *mut std::ffi::c_void,
+    title: abi::FtStr,
+) -> abi::FtStatus {
+    host_guard(|| {
+        let Some(mut s) = enter::<ResultSink>(ctx) else {
+            return abi::FtStatus::BadArgument;
+        };
+        // One table a run. A second would be a second result, which no
+        // outcome carries — and a host that kept the last would throw the
+        // first away without a word.
+        if s.table.is_some() {
+            return s.refuse_table("the plugin began a second table; a run returns one");
+        }
+        let Some(title) = title.as_str() else {
+            return s.refuse_table("the plugin titled its table with something that is not text");
+        };
+        s.table = Some(TableSink {
+            table: Table::new(title),
+            ended: false,
+            cells: 0,
+            text: 0,
+        });
+        abi::FtStatus::Ok
+    })
+}
+
+unsafe extern "C" fn sink_push_column_f64(
+    ctx: *mut std::ffi::c_void,
+    name: abi::FtStr,
+    unit: abi::FtStr,
+    values: *const f64,
+    len: u64,
+) -> abi::FtStatus {
+    push_column(ctx, name, unit, len, |_, n, _| {
+        copied(values, n).map(ColumnData::F64)
+    })
+}
+
+unsafe extern "C" fn sink_push_column_i64(
+    ctx: *mut std::ffi::c_void,
+    name: abi::FtStr,
+    unit: abi::FtStr,
+    values: *const i64,
+    len: u64,
+) -> abi::FtStatus {
+    push_column(ctx, name, unit, len, |_, n, _| {
+        copied(values, n).map(ColumnData::I64)
+    })
+}
+
+unsafe extern "C" fn sink_push_column_str(
+    ctx: *mut std::ffi::c_void,
+    name: abi::FtStr,
+    unit: abi::FtStr,
+    values: *const abi::FtStr,
+    len: u64,
+) -> abi::FtStatus {
+    push_column(ctx, name, unit, len, |t, n, name| {
+        // SAFETY: the plugin's `n` cells, under `push_column_str`'s contract;
+        // `pushed` checks they are aligned before a slice is made of them.
+        let cells = match n {
+            0 => &[][..],
+            _ if values.is_null() => return Err(NO_VALUES.into()),
+            _ => unsafe { pushed::<abi::FtStr>(values.cast(), n) }.ok_or(MISALIGNED_COLUMN)?,
+        };
+        let mut out = Vec::with_capacity(n);
+        for (row, cell) in cells.iter().enumerate() {
+            // Counted before a cell is read, so a cell claiming a gigabyte is
+            // refused rather than copied.
+            t.text = t.text.saturating_add(cell.len);
+            if t.text > MAX_TABLE_TEXT {
+                return Err(too_much_text());
+            }
+            // SAFETY: the cell is the plugin's, valid for this call.
+            match unsafe { cell.as_str() } {
+                Some(v) => out.push(v.to_string()),
+                None => return Err(format!("row {row} of the column \"{name}\" is not text")),
+            }
+        }
+        Ok(ColumnData::Str(out))
+    })
+}
+
+unsafe extern "C" fn sink_end_table(ctx: *mut std::ffi::c_void) -> abi::FtStatus {
+    host_guard(|| {
+        let Some(mut s) = enter::<ResultSink>(ctx) else {
+            return abi::FtStatus::BadArgument;
+        };
+        let why = match s.table.as_mut() {
+            Some(t) if !t.ended => {
+                t.ended = true;
+                return abi::FtStatus::Ok;
+            }
+            Some(_) => "the plugin ended its table twice",
+            None => "the plugin ended a table it never began",
+        };
+        s.refuse_table(why)
+    })
+}
+
+/// Why a column was refused, for the reasons every kind of column shares.
+const NO_VALUES: &str = "the plugin pushed a column with no values behind it";
+const MISALIGNED_COLUMN: &str =
+    "the plugin pushed a column at an address not aligned for its values";
+
+/// Why a table past [`MAX_TABLE_CELLS`] was refused, naming the limit: a real
+/// measurement can reach it, and is owed more than "too large".
+fn too_many_cells() -> String {
+    format!(
+        "the plugin's table has more than {} cells, the most a plugin may return",
+        grouped(MAX_TABLE_CELLS)
+    )
+}
+
+/// Why a table past [`MAX_TABLE_TEXT`] was refused.
+fn too_much_text() -> String {
+    format!(
+        "the plugin's table has more than {} MiB of text, the most a plugin may return",
+        MAX_TABLE_TEXT >> 20
+    )
+}
+
+/// `33554432` -> `"33,554,432"`.
+fn grouped(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (i, d) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(d);
+    }
+    out
+}
+
+/// Take one column, under the rules every kind shares: a table begun and not
+/// yet ended, a name and a unit that are text, as many values as the columns
+/// before it, and room left for them. `copy` copies the plugin's `n` values
+/// once all that holds, given the table and the column's name, and says why
+/// when it cannot.
+///
+/// # Safety
+/// `ctx` must be the run's gated [`ResultSink`], and `copy` must read only
+/// what the callback's contract lets it.
+unsafe fn push_column(
+    ctx: *mut std::ffi::c_void,
+    name: abi::FtStr,
+    unit: abi::FtStr,
+    len: u64,
+    copy: impl FnOnce(&mut TableSink, usize, &str) -> Result<ColumnData, String>,
+) -> abi::FtStatus {
+    host_guard(|| {
+        let Some(mut s) = enter::<ResultSink>(ctx) else {
+            return abi::FtStatus::BadArgument;
+        };
+        match take_column(&mut s, name, unit, len, copy) {
+            Ok(()) => abi::FtStatus::Ok,
+            Err(why) => s.refuse_table(why),
+        }
+    })
+}
+
+/// [`push_column`]'s checks and copy, the reason for a refusal returned.
+///
+/// # Safety
+/// As [`push_column`]: `name` and `unit` are the plugin's, valid for the call.
+unsafe fn take_column(
+    s: &mut ResultSink,
+    name: abi::FtStr,
+    unit: abi::FtStr,
+    len: u64,
+    copy: impl FnOnce(&mut TableSink, usize, &str) -> Result<ColumnData, String>,
+) -> Result<(), String> {
+    let Some(t) = s.table.as_mut() else {
+        return Err("the plugin pushed a column before declaring the table".into());
+    };
+    if t.ended {
+        return Err("the plugin pushed a column after ending its table".into());
+    }
+    if t.table.columns.len() >= MAX_TABLE_COLUMNS {
+        return Err(format!(
+            "the plugin pushed more than {MAX_TABLE_COLUMNS} columns"
+        ));
+    }
+    let (Some(name), Some(unit)) = (name.as_str(), unit.as_str()) else {
+        return Err(
+            "the plugin named a column, or its unit, with something that is not text".into(),
+        );
+    };
+    // The first column says how many rows there are; `Table::validate`'s
+    // words for one that disagrees.
+    let rows = t.table.rows() as u64;
+    if !t.table.columns.is_empty() && len != rows {
+        return Err(format!(
+            "column \"{name}\" has {len} values where the table has {rows} rows"
+        ));
+    }
+    // Refused before anything is copied: the length is the plugin's word,
+    // and the copy is sized from it.
+    t.cells = t.cells.saturating_add(len);
+    if t.cells > MAX_TABLE_CELLS {
+        return Err(too_many_cells());
+    }
+    let data = copy(t, len as usize, name)?;
+    t.table.columns.push(Column {
+        name: name.to_string(),
+        unit: unit.to_string(),
+        data,
+    });
+    Ok(())
+}
+
+/// The plugin's `n` values at `values`, copied: none when `n` is zero, with
+/// the pointer never read, and a refusal when there are some and it is null
+/// or misaligned.
+///
+/// # Safety
+/// When `values` passes those checks, it must point at `n` initialised `T`s,
+/// `n` of which fit in `isize` bytes, as `push_column_f64` states.
+unsafe fn copied<T: Copy>(values: *const T, n: usize) -> Result<Vec<T>, String> {
+    if n == 0 {
+        return Ok(Vec::new());
+    }
+    if values.is_null() {
+        return Err(NO_VALUES.into());
+    }
+    // SAFETY: non-null, and `pushed` checks the alignment; the rest is the
+    // caller's.
+    unsafe { pushed::<T>(values.cast(), n) }
+        .map(<[T]>::to_vec)
+        .ok_or_else(|| MISALIGNED_COLUMN.into())
+}
+
 fn sink_table(sink: &Gated<ResultSink>) -> abi::FtSink {
     abi::FtSink {
         struct_size: std::mem::size_of::<abi::FtSink>() as u32,
@@ -2353,10 +2616,24 @@ fn sink_table(sink: &Gated<ResultSink>) -> abi::FtSink {
         set_animation: sink_set_animation,
         set_channel_lut: sink_set_channel_lut,
         finish_document: sink_finish_document,
+        begin_table: sink_begin_table,
+        push_column_f64: sink_push_column_f64,
+        push_column_i64: sink_push_column_i64,
+        push_column_str: sink_push_column_str,
+        end_table: sink_end_table,
     }
 }
 
 impl ResultSink {
+    /// Refuse a table call, keeping the first reason: a plugin that goes on
+    /// past a refusal is refused again for what followed from it — an
+    /// `end_table` after a refused `begin_table` ends "a table it never
+    /// began" — and the user is owed the cause.
+    fn refuse_table(&mut self, why: impl Into<String>) -> abi::FtStatus {
+        self.problem.get_or_insert_with(|| why.into());
+        abi::FtStatus::BadArgument
+    }
+
     /// Dense tables up to the highest declared result channel.
     fn result_luts(&self) -> Vec<Lut> {
         match self.luts.keys().next_back() {
@@ -2522,6 +2799,21 @@ impl ResultSink {
             }
             abi::FtOutcomeKind::StopAnimation => Ok(Outcome::StopAnimation),
             abi::FtOutcomeKind::SelectRegion => Ok(Outcome::SelectRegion { prompt: self.text }),
+            abi::FtOutcomeKind::Table => match self.table {
+                Some(t) if t.ended => {
+                    // Every column was held to the first one's length as it
+                    // came; checked whole here as an image is, whatever the
+                    // plugin checked on its side.
+                    t.table.validate().map_err(PluginError::failed)?;
+                    Ok(Outcome::Table(t.table))
+                }
+                Some(_) => Err(PluginError::failed(format!(
+                    "{name} asked for its table to be shown without ending it"
+                ))),
+                None => Err(PluginError::failed(format!(
+                    "{name} asked for a table to be shown without declaring one"
+                ))),
+            },
             abi::FtOutcomeKind::NewDocuments => {
                 if self.pushed != 0 || self.pixel_type.is_some() {
                     return Err(PluginError::failed(

@@ -6,8 +6,10 @@
 //! (a column of means, a column of areas) and how it crosses to the host: one
 //! slice per column, not a call per cell.
 //!
-//! [`Table::write_csv`] writes it as CSV (RFC 4180), the format every
-//! spreadsheet and analysis environment reads.
+//! A plugin hands one back as [`Outcome::Table`](crate::Outcome::Table), and
+//! the host shows it in a window of its own. [`Table::write_csv`] writes it as
+//! CSV (RFC 4180), the format every spreadsheet and analysis environment
+//! reads; the host's Save CSV writes exactly that.
 
 use std::io::{self, Write};
 
@@ -176,19 +178,54 @@ fn write_text<W: Write>(out: &mut W, s: &str) -> io::Result<()> {
     }
 }
 
-/// Rust's shortest round-trip digits; positional between 1e-5 and 1e16, where
-/// that stays short, and with an exponent outside, where `1e300` would
-/// otherwise be three hundred digits.
-fn write_f64<W: Write>(out: &mut W, v: f64) -> io::Result<()> {
+/// A number as [`Table::write_csv`] writes it: Rust's shortest digits that
+/// read back as the same number, positional between 1e-5 and 1e16, where that
+/// stays short, and with an exponent outside, where `1e300` would otherwise
+/// be three hundred digits; NaN and the infinities as `NaN`, `Infinity` and
+/// `-Infinity`.
+///
+/// For a host that shows a table's numbers and wants to say what the saved
+/// file will hold: `CsvF64(0.1 + 0.2).to_string()` is `"0.30000000000000004"`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CsvF64(pub f64);
+
+impl std::fmt::Display for CsvF64 {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let v = self.0;
+        match csv_form(v) {
+            CsvForm::Word(w) => f.write_str(w),
+            CsvForm::Positional => write!(f, "{v}"),
+            CsvForm::Exponent => write!(f, "{v:e}"),
+        }
+    }
+}
+
+/// How [`CsvF64`] writes a number; shared with [`write_f64`], which writes
+/// straight to the file rather than through a second formatter a value.
+enum CsvForm {
+    Word(&'static str),
+    Positional,
+    Exponent,
+}
+
+fn csv_form(v: f64) -> CsvForm {
     let a = v.abs();
     if v.is_nan() {
-        out.write_all(b"NaN")
+        CsvForm::Word("NaN")
     } else if v.is_infinite() {
-        out.write_all(if v > 0.0 { b"Infinity" } else { b"-Infinity" })
+        CsvForm::Word(if v > 0.0 { "Infinity" } else { "-Infinity" })
     } else if a == 0.0 || (1e-5..1e16).contains(&a) {
-        write!(out, "{v}")
+        CsvForm::Positional
     } else {
-        write!(out, "{v:e}")
+        CsvForm::Exponent
+    }
+}
+
+fn write_f64<W: Write>(out: &mut W, v: f64) -> io::Result<()> {
+    match csv_form(v) {
+        CsvForm::Word(w) => out.write_all(w.as_bytes()),
+        CsvForm::Positional => write!(out, "{v}"),
+        CsvForm::Exponent => write!(out, "{v:e}"),
     }
 }
 

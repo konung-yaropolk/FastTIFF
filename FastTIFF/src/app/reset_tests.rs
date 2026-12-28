@@ -121,12 +121,14 @@ fn a_canvas_result_from_the_last_document_is_not_shown_on_the_next() {
     let plot = || Product::Plot(Box::new(fasttiff_plugin_api::Plot::new("trace")));
     let pick = || Product::SelectRegion("Draw a rectangle".into());
     let news = || Product::Message("done".into());
+    let table = || Product::Table(Box::new(fasttiff_plugin_api::Table::new("areas")));
 
     // `finish_open` counts the document that landed after the run began.
     let (before, after) = (0, 1);
     assert!(run_on(before, plot()).outlived(after), "a plot");
     assert!(run_on(before, pick()).outlived(after), "a region pick");
     assert!(!run_on(before, news()).outlived(after), "a message");
+    assert!(!run_on(before, table()).outlived(after), "a table");
     assert!(!run_on(after, plot()).outlived(after), "its own plot");
     assert!(!run_on(after, pick()).outlived(after), "its own pick");
 

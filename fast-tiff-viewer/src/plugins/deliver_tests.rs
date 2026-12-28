@@ -418,3 +418,37 @@ fn the_host_takes_a_restatement_until_the_first_plane() {
     assert!(files_in(&dir).is_empty());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A table is shown, not written: it comes back whole for the app to put in
+/// a window, any result the plugin streamed first is let go, and a ragged one
+/// is refused here too, for an outcome that never crossed the boundary.
+#[test]
+fn a_table_is_handed_back_to_be_shown() {
+    use fasttiff_plugin_api::{Column, Table};
+    let dir = scratch("table");
+    let s = stack();
+    let (mut h, _) = host(&s, &dir);
+    stream_into(&mut h);
+    let table = Table::new("T").column(Column::i64("N", vec![1, 2]));
+    let product = finish(
+        Outcome::Table(table.clone()),
+        &mut h,
+        &mut Platform::default(),
+    )
+    .expect("a table is a result");
+    let Product::Table(got) = product else {
+        panic!("a table should come back as one, not {product:?}");
+    };
+    assert_eq!(*got, table);
+    assert!(
+        h.take_result().is_none(),
+        "the streamed result outlived the table"
+    );
+    assert!(files_in(&dir).is_empty(), "a file was kept for a table");
+
+    let (mut h, _) = host(&s, &dir);
+    let ragged = table.column(Column::i64("M", vec![1]));
+    let e = finish(Outcome::Table(ragged), &mut h, &mut Platform::default()).unwrap_err();
+    assert!(e.contains("\"M\" has 1 values"), "{e}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

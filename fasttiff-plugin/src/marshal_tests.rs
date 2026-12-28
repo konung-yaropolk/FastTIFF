@@ -10,7 +10,7 @@
 //! host at least as new as me". These pin both directions of that.
 
 use super::*;
-use crate::api::PlaneData;
+use crate::api::{PlaneData, Table};
 
 unsafe extern "C" fn begin(
     _c: *mut core::ffi::c_void,
@@ -176,6 +176,99 @@ unsafe extern "C" fn set_animation(
     FtStatus::Ok
 }
 
+/// A table as the table callbacks received it: its title, each column's
+/// name, unit and values, and whether it was ended.
+#[derive(Debug, Default, PartialEq)]
+struct RecordedTable {
+    title: String,
+    columns: Vec<crate::api::Column>,
+    ended: bool,
+    /// Calls that carried a column, to tell a column a call from a cell a
+    /// call.
+    calls: usize,
+}
+
+static TABLE: std::sync::Mutex<Option<RecordedTable>> = std::sync::Mutex::new(None);
+
+unsafe extern "C" fn begin_table(_c: *mut core::ffi::c_void, title: FtStr) -> FtStatus {
+    *TABLE.lock().unwrap() = Some(RecordedTable {
+        title: title.as_str().unwrap_or("?").into(),
+        ..RecordedTable::default()
+    });
+    FtStatus::Ok
+}
+
+/// Keep one column of the table begun, as `push_column_*` received it.
+fn record_column(name: FtStr, unit: FtStr, data: ColumnData) -> FtStatus {
+    let mut table = TABLE.lock().unwrap();
+    let Some(t) = table.as_mut().filter(|t| !t.ended) else {
+        return FtStatus::BadArgument;
+    };
+    t.calls += 1;
+    // SAFETY: the plugin's strings, valid for the call that carries them.
+    let (name, unit) = unsafe { (name.as_str(), unit.as_str()) };
+    t.columns.push(crate::api::Column {
+        name: name.unwrap_or("?").into(),
+        unit: unit.unwrap_or("?").into(),
+        data,
+    });
+    FtStatus::Ok
+}
+
+/// `len` values at `values`, read as a host would: none, and the pointer
+/// untouched, when there are none.
+unsafe fn values_at<T: Copy>(values: *const T, len: u64) -> Vec<T> {
+    if len == 0 {
+        Vec::new()
+    } else {
+        core::slice::from_raw_parts(values, len as usize).to_vec()
+    }
+}
+
+unsafe extern "C" fn push_column_f64(
+    _c: *mut core::ffi::c_void,
+    name: FtStr,
+    unit: FtStr,
+    values: *const f64,
+    len: u64,
+) -> FtStatus {
+    record_column(name, unit, ColumnData::F64(values_at(values, len)))
+}
+
+unsafe extern "C" fn push_column_i64(
+    _c: *mut core::ffi::c_void,
+    name: FtStr,
+    unit: FtStr,
+    values: *const i64,
+    len: u64,
+) -> FtStatus {
+    record_column(name, unit, ColumnData::I64(values_at(values, len)))
+}
+
+unsafe extern "C" fn push_column_str(
+    _c: *mut core::ffi::c_void,
+    name: FtStr,
+    unit: FtStr,
+    values: *const FtStr,
+    len: u64,
+) -> FtStatus {
+    let cells = values_at(values, len)
+        .iter()
+        .map(|c| c.as_str().unwrap_or("?").to_string())
+        .collect();
+    record_column(name, unit, ColumnData::Str(cells))
+}
+
+unsafe extern "C" fn end_table(_c: *mut core::ffi::c_void) -> FtStatus {
+    match TABLE.lock().unwrap().as_mut() {
+        Some(t) => {
+            t.ended = true;
+            FtStatus::Ok
+        }
+        None => FtStatus::BadArgument,
+    }
+}
+
 unsafe extern "C" fn recording_outcome(
     _c: *mut core::ffi::c_void,
     k: FtOutcomeKind,
@@ -202,6 +295,11 @@ fn sink(size: usize) -> FtSink {
         set_animation,
         set_channel_lut: channel_lut,
         finish_document,
+        begin_table,
+        push_column_f64,
+        push_column_i64,
+        push_column_str,
+        end_table,
     }
 }
 
@@ -3263,4 +3361,246 @@ fn a_region_whose_vertices_cannot_be_had_is_its_box() {
     let h = unsafe { crate::host::CHost::new(short.as_ptr()) }.expect("a minor-10 host");
     assert_eq!(h.selection(), boxes());
     assert_eq!(seen.vertex_calls.get(), 0, "past the end of its table");
+}
+
+// ------------------------------------------------------------------- tables
+
+/// Every kind of column, an empty text cell, one that needs quoting in CSV,
+/// and numbers a decimal form would round.
+fn a_table() -> Table {
+    Table::new("Areas, per region")
+        .column(crate::api::Column::str(
+            "Label",
+            vec!["a".into(), "".into(), "b, \"c\"".into()],
+        ))
+        .column(crate::api::Column::i64(
+            "Count",
+            vec![i64::MIN, 0, i64::MAX],
+        ))
+        .column(crate::api::Column::f64("Area", vec![0.1 + 0.2, f64::NAN, -0.0]).unit("micron^2"))
+}
+
+/// What a plugin returns is what the host is handed: the title, and each
+/// column whole in one call, in order, with its name and unit.
+#[test]
+fn a_table_crosses_a_column_a_call() {
+    let _alone = alone();
+    *TABLE.lock().unwrap() = None;
+    LAST_KIND.store(u32::MAX, core::sync::atomic::Ordering::Relaxed);
+    let s = recording_sink(core::mem::size_of::<FtSink>());
+    let table = a_table();
+    // SAFETY: the callbacks are real and the table outlives the call.
+    let st = unsafe { write_outcome(&s, Outcome::Table(table.clone())) };
+    assert_eq!(st, FtStatus::Ok);
+    assert_eq!(
+        LAST_KIND.load(core::sync::atomic::Ordering::Relaxed),
+        FtOutcomeKind::Table.0
+    );
+    let got = TABLE.lock().unwrap().take().expect("no table crossed");
+    assert!(got.ended, "the table was not ended");
+    assert_eq!(got.calls, 3, "a column a call");
+    assert_eq!(got.title, table.title);
+    // `NaN != NaN`, so the columns are compared through their bits.
+    assert_eq!(got.columns.len(), table.columns.len());
+    for (a, b) in got.columns.iter().zip(&table.columns) {
+        assert_eq!((&a.name, &a.unit), (&b.name, &b.unit));
+        match (&a.data, &b.data) {
+            (ColumnData::F64(x), ColumnData::F64(y)) => assert_eq!(
+                x.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                y.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+            ),
+            (x, y) => assert_eq!(x, y),
+        }
+    }
+}
+
+/// A table of no rows is a table — the measurement of nothing — and crosses
+/// with no pointer read.
+#[test]
+fn a_table_of_no_rows_crosses() {
+    let _alone = alone();
+    *TABLE.lock().unwrap() = None;
+    let s = recording_sink(core::mem::size_of::<FtSink>());
+    let table = Table::new("Nothing found")
+        .column(crate::api::Column::f64("Mean", Vec::new()))
+        .column(crate::api::Column::str("Label", Vec::new()));
+    // SAFETY: as above.
+    let st = unsafe { write_outcome(&s, Outcome::Table(table.clone())) };
+    assert_eq!(st, FtStatus::Ok);
+    let got = TABLE.lock().unwrap().take().expect("no table crossed");
+    assert_eq!(got.columns, table.columns);
+}
+
+/// A ragged table is the plugin's mistake, said in its own words before any
+/// of it crosses.
+#[test]
+fn a_ragged_table_is_refused_before_it_crosses() {
+    let _alone = alone();
+    *TABLE.lock().unwrap() = None;
+    let s = recording_sink(core::mem::size_of::<FtSink>());
+    let ragged = Table::new("T")
+        .column(crate::api::Column::i64("A", vec![1, 2]))
+        .column(crate::api::Column::i64("B", vec![1]));
+    crate::last_error::set("");
+    // SAFETY: as above.
+    let st = unsafe { write_outcome(&s, Outcome::Table(ragged)) };
+    assert_eq!(st, FtStatus::BadArgument);
+    assert!(TABLE.lock().unwrap().is_none(), "a ragged table crossed");
+    let msg = unsafe { crate::last_error::get().as_str().unwrap_or("").to_string() };
+    assert!(msg.contains("\"B\" has 1 values"), "{msg}");
+}
+
+/// A host from before tables is told nothing it cannot take, and the user is
+/// told why the run did not work.
+#[test]
+fn a_host_too_old_for_tables_refuses_with_a_reason() {
+    let _alone = alone();
+    *TABLE.lock().unwrap() = None;
+    let older = core::mem::offset_of!(FtSink, begin_table);
+    let s = sink(older);
+    crate::last_error::set("");
+    // SAFETY: the callbacks are real; only the declared size is older.
+    let st = unsafe { write_outcome(&s, Outcome::Table(a_table())) };
+    assert_eq!(st, FtStatus::Unsupported);
+    assert!(TABLE.lock().unwrap().is_none(), "the old host was called");
+    let msg = unsafe { crate::last_error::get().as_str().unwrap_or("").to_string() };
+    assert!(msg.contains("too old"), "unhelpful: {msg}");
+    assert!(
+        msg.contains("1.12"),
+        "the message must name the version: {msg}"
+    );
+}
+
+/// A sink the host allocated to the minor-11 layout is copied within it, and
+/// its missing table callbacks stubbed rather than read from past the end.
+#[test]
+fn a_minor_11_sink_is_copied_within_what_the_host_allocated() {
+    let _alone = alone();
+    let declared = core::mem::offset_of!(FtSink, begin_table);
+    let short = Exactly::holding(&sink(declared), declared);
+    // SAFETY: the block holds a well-formed prefix of an `FtSink`.
+    let copied = unsafe { sink_of(short.as_ptr()) }.expect("a minor-11 sink");
+    assert_eq!(copied.struct_size as usize, declared);
+    // SAFETY: `copied` is a fully initialised local.
+    assert!(!unsafe { crate::abi::ft_covers!(&copied as *const FtSink, FtSink, end_table) });
+    // The stubs refuse, rather than being whatever followed the allocation.
+    // SAFETY: the stubs read none of their arguments.
+    unsafe {
+        let none = FtStr::EMPTY;
+        assert_eq!(
+            (copied.begin_table)(copied.ctx, none),
+            FtStatus::Unsupported
+        );
+        let p = core::ptr::NonNull::dangling().as_ptr();
+        assert_eq!(
+            (copied.push_column_f64)(copied.ctx, none, none, p, 0),
+            FtStatus::Unsupported
+        );
+        let p = core::ptr::NonNull::dangling().as_ptr();
+        assert_eq!(
+            (copied.push_column_i64)(copied.ctx, none, none, p, 0),
+            FtStatus::Unsupported
+        );
+        let p = core::ptr::NonNull::dangling().as_ptr();
+        assert_eq!(
+            (copied.push_column_str)(copied.ctx, none, none, p, 0),
+            FtStatus::Unsupported
+        );
+        assert_eq!((copied.end_table)(copied.ctx), FtStatus::Unsupported);
+    }
+    // SAFETY: `copied` is a valid sink for the call.
+    let st = unsafe { write_outcome(&copied, Outcome::Table(a_table())) };
+    assert_eq!(st, FtStatus::Unsupported);
+}
+
+/// A host that refuses `begin_table` hears nothing more of the table: no
+/// column is pushed, and its status is the run's.
+#[test]
+fn a_refused_begin_table_sends_nothing_more() {
+    let _alone = alone();
+    unsafe extern "C" fn refuse(_c: *mut core::ffi::c_void, _t: FtStr) -> FtStatus {
+        FtStatus::OutOfRange
+    }
+    *TABLE.lock().unwrap() = None;
+    LAST_KIND.store(u32::MAX, core::sync::atomic::Ordering::Relaxed);
+    let s = FtSink {
+        begin_table: refuse,
+        ..recording_sink(core::mem::size_of::<FtSink>())
+    };
+    // SAFETY: as above.
+    let st = unsafe { write_outcome(&s, Outcome::Table(a_table())) };
+    assert_eq!(st, FtStatus::OutOfRange);
+    assert!(TABLE.lock().unwrap().is_none(), "a column was pushed");
+    assert_eq!(
+        LAST_KIND.load(core::sync::atomic::Ordering::Relaxed),
+        u32::MAX,
+        "a table that did not cross was asked to be shown"
+    );
+}
+
+/// A host that refuses a column stops the table there: the columns before it
+/// crossed, none after it is pushed, the table is not ended, and the
+/// refusal is the run's status.
+#[test]
+fn a_refused_column_ends_the_table_there() {
+    let _alone = alone();
+    // The table's second column, its counts.
+    unsafe extern "C" fn refuse(
+        _c: *mut core::ffi::c_void,
+        _n: FtStr,
+        _u: FtStr,
+        _v: *const i64,
+        _l: u64,
+    ) -> FtStatus {
+        FtStatus::BadArgument
+    }
+    *TABLE.lock().unwrap() = None;
+    LAST_KIND.store(u32::MAX, core::sync::atomic::Ordering::Relaxed);
+    let s = FtSink {
+        push_column_i64: refuse,
+        ..recording_sink(core::mem::size_of::<FtSink>())
+    };
+    // SAFETY: as above.
+    let st = unsafe { write_outcome(&s, Outcome::Table(a_table())) };
+    assert_eq!(st, FtStatus::BadArgument);
+    let got = TABLE.lock().unwrap().take().expect("the table was begun");
+    let names: Vec<&str> = got.columns.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(
+        names,
+        ["Label"],
+        "a column after the refused one was pushed"
+    );
+    assert_eq!(got.calls, 1);
+    assert!(!got.ended, "a table refused a column was ended");
+    assert_eq!(
+        LAST_KIND.load(core::sync::atomic::Ordering::Relaxed),
+        u32::MAX,
+        "a table refused a column was asked to be shown"
+    );
+}
+
+/// A host that refuses `end_table` is not then asked to show the table.
+#[test]
+fn a_refused_end_table_is_not_shown() {
+    let _alone = alone();
+    unsafe extern "C" fn refuse(_c: *mut core::ffi::c_void) -> FtStatus {
+        FtStatus::BadArgument
+    }
+    *TABLE.lock().unwrap() = None;
+    LAST_KIND.store(u32::MAX, core::sync::atomic::Ordering::Relaxed);
+    let s = FtSink {
+        end_table: refuse,
+        ..recording_sink(core::mem::size_of::<FtSink>())
+    };
+    // SAFETY: as above.
+    let st = unsafe { write_outcome(&s, Outcome::Table(a_table())) };
+    assert_eq!(st, FtStatus::BadArgument);
+    let got = TABLE.lock().unwrap().take().expect("the table was begun");
+    assert_eq!(got.calls, 3, "every column crossed before the end");
+    assert!(!got.ended);
+    assert_eq!(
+        LAST_KIND.load(core::sync::atomic::Ordering::Relaxed),
+        u32::MAX,
+        "a table whose end was refused was asked to be shown"
+    );
 }

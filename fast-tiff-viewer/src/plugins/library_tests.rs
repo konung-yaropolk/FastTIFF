@@ -4211,3 +4211,423 @@ fn a_dialog_or_an_import_reads_no_box() {
         .expect("the provided read");
     assert_eq!(provided.asked.get(), 1);
 }
+
+// ------------------------------------------------------------------- tables
+
+/// A table of `rows` rows in every kind of column, with the values a
+/// marshalling bug would change: NaN with a payload, a negative zero, a
+/// subnormal, the infinities, the ends of `i64`, and text that is empty,
+/// not ASCII, or needs quoting in CSV.
+fn a_table_of(rows: usize) -> Table {
+    let odd = [
+        f64::from_bits(0x7FF8_0000_DEAD_BEEF),
+        -0.0,
+        f64::MIN_POSITIVE / 3.0,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        0.1 + 0.2,
+    ];
+    let words = ["", "région", "a, \"b\"", "two\r\nlines", "Ⅸ"];
+    Table::new("Measurements")
+        .column(Column::str(
+            "Label",
+            (0..rows)
+                .map(|r| format!("{}{r}", words[r % words.len()]))
+                .collect(),
+        ))
+        .column(Column::i64(
+            "Count",
+            (0..rows)
+                .map(|r| match r % 3 {
+                    0 => i64::MIN + r as i64,
+                    1 => i64::MAX - r as i64,
+                    _ => -(r as i64),
+                })
+                .collect(),
+        ))
+        .column(
+            Column::f64(
+                "Mean",
+                (0..rows)
+                    .map(|r| match r % 7 {
+                        6 => r as f64 / 7.0,
+                        k => odd[k],
+                    })
+                    .collect(),
+            )
+            .unit("photons"),
+        )
+}
+
+/// A table's columns, with each float as its bits, so a NaN compares equal to
+/// itself and a negative zero unequal to a positive one.
+fn exactly(t: &Table) -> Vec<(String, String, Vec<u64>, Vec<String>)> {
+    t.columns
+        .iter()
+        .map(|c| {
+            let (bits, text) = match &c.data {
+                ColumnData::F64(v) => (v.iter().map(|x| x.to_bits()).collect(), Vec::new()),
+                ColumnData::I64(v) => (v.iter().map(|&x| x as u64).collect(), Vec::new()),
+                ColumnData::Str(v) => (Vec::new(), v.clone()),
+            };
+            (c.name.clone(), c.unit.clone(), bits, text)
+        })
+        .collect()
+}
+
+/// How many rows the round trip carries. Miri interprets every copy, so it
+/// gets a table that still spans every pattern of values many times over.
+const ROUND_TRIP_ROWS: usize = if cfg!(miri) { 300 } else { 100_000 };
+
+/// Returns [`a_table_of`] [`ROUND_TRIP_ROWS`] rows.
+#[derive(Default)]
+struct Tabulates;
+
+impl Plugin for Tabulates {
+    fn info(&self) -> PluginInfo {
+        PluginInfo::new("dev.test.tabulates", "Tabulates")
+    }
+    fn run(&mut self, _h: &mut dyn HostContext, _p: &Params) -> Result<Outcome, PluginError> {
+        Ok(Outcome::Table(a_table_of(ROUND_TRIP_ROWS)))
+    }
+}
+
+/// A hundred thousand rows of every kind of column come through the C ABI
+/// exactly — every float's bits, every integer, every string — the plugin's
+/// half and the host's both the real ones.
+#[test]
+fn a_hundred_thousand_rows_cross_the_boundary_exactly() {
+    let mut p = plugin_of::<Tabulates>().expect("registers");
+    let out = p
+        .run(&mut FakeHost::default(), &Params::new())
+        .expect("runs");
+    let Outcome::Table(got) = out else {
+        panic!("a table should arrive, not {out:?}");
+    };
+    let want = a_table_of(ROUND_TRIP_ROWS);
+    assert_eq!(got.rows(), ROUND_TRIP_ROWS);
+    assert_eq!(got.title, want.title);
+    assert!(exactly(&got) == exactly(&want), "a value changed crossing");
+    // And so the same file is saved from it.
+    assert_eq!(got.to_csv(), want.to_csv());
+}
+
+/// Declare a table titled `T`.
+unsafe fn table_begin(t: &abi::FtSink) -> abi::FtStatus {
+    (t.begin_table)(t.ctx, abi::FtStr::from_str("T"))
+}
+
+/// Push `v` as a column of numbers called `name`.
+unsafe fn f64_column(t: &abi::FtSink, name: &str, v: &[f64]) -> abi::FtStatus {
+    (t.push_column_f64)(
+        t.ctx,
+        abi::FtStr::from_str(name),
+        abi::FtStr::EMPTY,
+        v.as_ptr(),
+        v.len() as u64,
+    )
+}
+
+/// The happy path through the sink alone, so the refusals below are not just
+/// "everything is refused".
+#[test]
+fn a_well_formed_table_arrives_as_one() {
+    let sink = against_the_sink(|t| unsafe {
+        assert_eq!(table_begin(t), abi::FtStatus::Ok);
+        let ints = [3i64, -4];
+        assert_eq!(
+            (t.push_column_i64)(
+                t.ctx,
+                abi::FtStr::from_str("N"),
+                abi::FtStr::EMPTY,
+                ints.as_ptr(),
+                2
+            ),
+            abi::FtStatus::Ok
+        );
+        let cells = [abi::FtStr::from_str("x"), abi::FtStr::EMPTY];
+        assert_eq!(
+            (t.push_column_str)(
+                t.ctx,
+                abi::FtStr::from_str("Label"),
+                abi::FtStr::EMPTY,
+                cells.as_ptr(),
+                2
+            ),
+            abi::FtStatus::Ok
+        );
+        let means = [0.5f64, 1.5];
+        assert_eq!(
+            (t.push_column_f64)(
+                t.ctx,
+                abi::FtStr::from_str("Mean"),
+                abi::FtStr::from_str("µm"),
+                means.as_ptr(),
+                2
+            ),
+            abi::FtStatus::Ok
+        );
+        assert_eq!((t.end_table)(t.ctx), abi::FtStatus::Ok);
+        (t.set_outcome)(t.ctx, abi::FtOutcomeKind::Table, abi::FtStr::EMPTY);
+    });
+    let Ok(Outcome::Table(table)) = sink.finish("test") else {
+        panic!("a well-formed table should arrive");
+    };
+    assert_eq!(
+        table,
+        Table::new("T")
+            .column(Column::i64("N", vec![3, -4]))
+            .column(Column::str("Label", vec!["x".into(), String::new()]))
+            .column(Column::f64("Mean", vec![0.5, 1.5]).unit("µm"))
+    );
+}
+
+/// A table of no rows, its columns pushed with null pointers, is a table: the
+/// pointer of an empty column is never read.
+#[test]
+fn an_empty_column_needs_no_values_behind_it() {
+    let sink = against_the_sink(|t| unsafe {
+        assert_eq!(table_begin(t), abi::FtStatus::Ok);
+        let none = abi::FtStr::EMPTY;
+        let name = abi::FtStr::from_str("A");
+        assert_eq!(
+            (t.push_column_f64)(t.ctx, name, none, std::ptr::null(), 0),
+            abi::FtStatus::Ok
+        );
+        assert_eq!(
+            (t.push_column_i64)(t.ctx, name, none, std::ptr::null(), 0),
+            abi::FtStatus::Ok
+        );
+        assert_eq!(
+            (t.push_column_str)(t.ctx, name, none, std::ptr::null(), 0),
+            abi::FtStatus::Ok
+        );
+        assert_eq!((t.end_table)(t.ctx), abi::FtStatus::Ok);
+        (t.set_outcome)(t.ctx, abi::FtOutcomeKind::Table, abi::FtStr::EMPTY);
+    });
+    let Ok(Outcome::Table(table)) = sink.finish("test") else {
+        panic!("a table of no rows is a table");
+    };
+    assert_eq!((table.rows(), table.columns.len()), (0, 3));
+}
+
+/// Run `push` against a begun table, then ask for it to be shown, and say
+/// what the host made of that.
+fn refusal(push: impl FnOnce(&abi::FtSink) -> abi::FtStatus) -> String {
+    let sink = against_the_sink(|t| unsafe {
+        assert_eq!(table_begin(t), abi::FtStatus::Ok);
+        assert_eq!(push(t), abi::FtStatus::BadArgument, "it should be refused");
+        (t.end_table)(t.ctx);
+        (t.set_outcome)(t.ctx, abi::FtOutcomeKind::Table, abi::FtStr::EMPTY);
+    });
+    sink.finish("test")
+        .expect_err("a refused column must fail the run")
+        .to_string()
+}
+
+/// A column of a length other than the first one's is refused as it comes,
+/// in `Table::validate`'s words, and nothing of it is kept.
+#[test]
+fn a_column_of_another_length_is_refused() {
+    let err = refusal(|t| unsafe {
+        assert_eq!(f64_column(t, "A", &[1.0, 2.0]), abi::FtStatus::Ok);
+        f64_column(t, "B", &[1.0])
+    });
+    assert!(
+        err.contains("\"B\" has 1 values where the table has 2 rows"),
+        "{err}"
+    );
+}
+
+/// A null, a misaligned pointer, a cell that is not text: refused, never read
+/// as values.
+#[test]
+fn a_column_with_nothing_sound_behind_it_is_refused() {
+    let err = refusal(|t| unsafe {
+        (t.push_column_f64)(
+            t.ctx,
+            abi::FtStr::from_str("A"),
+            abi::FtStr::EMPTY,
+            std::ptr::null(),
+            3,
+        )
+    });
+    assert!(err.contains("no values behind it"), "{err}");
+
+    let backing = [0u64; 3];
+    let err = refusal(|t| unsafe {
+        let off = backing.as_ptr().cast::<u8>().add(1).cast::<i64>();
+        (t.push_column_i64)(t.ctx, abi::FtStr::from_str("A"), abi::FtStr::EMPTY, off, 2)
+    });
+    assert!(err.contains("not aligned"), "{err}");
+
+    let bad = [0xFFu8, 0xFE];
+    let err = refusal(|t| unsafe {
+        let cells = [
+            abi::FtStr::from_str("fine"),
+            abi::FtStr {
+                ptr: bad.as_ptr(),
+                len: 2,
+            },
+        ];
+        (t.push_column_str)(
+            t.ctx,
+            abi::FtStr::from_str("L"),
+            abi::FtStr::EMPTY,
+            cells.as_ptr(),
+            2,
+        )
+    });
+    assert!(
+        err.contains("row 1 of the column \"L\" is not text"),
+        "{err}"
+    );
+}
+
+/// A length past the most cells a table may have is refused before anything
+/// is copied — the pointer here is dangling, and Miri would see it read — and
+/// so is a text cell claiming more text than a table may hold. Each refusal
+/// names the limit, for a real measurement that reached it.
+#[test]
+fn a_table_past_its_limits_is_refused_before_it_is_copied() {
+    let err = refusal(|t| unsafe {
+        let dangling = std::ptr::NonNull::<f64>::dangling().as_ptr();
+        (t.push_column_f64)(
+            t.ctx,
+            abi::FtStr::from_str("A"),
+            abi::FtStr::EMPTY,
+            dangling,
+            1 << 40,
+        )
+    });
+    assert!(
+        err.contains("more than 33,554,432 cells, the most a plugin may return"),
+        "{err}"
+    );
+
+    let err = refusal(|t| unsafe {
+        let cells = [abi::FtStr {
+            ptr: std::ptr::NonNull::<u8>::dangling().as_ptr(),
+            len: u64::MAX,
+        }];
+        (t.push_column_str)(
+            t.ctx,
+            abi::FtStr::from_str("A"),
+            abi::FtStr::EMPTY,
+            cells.as_ptr(),
+            1,
+        )
+    });
+    assert!(
+        err.contains("more than 256 MiB of text, the most a plugin may return"),
+        "{err}"
+    );
+}
+
+/// A plugin that carries on past a refusal is refused again for what follows
+/// from it; the run reports the first reason, the cause.
+#[test]
+fn the_first_table_refusal_is_the_one_reported() {
+    let bad = [0xFFu8, 0xFE];
+    let sink = against_the_sink(|t| unsafe {
+        let title = abi::FtStr {
+            ptr: bad.as_ptr(),
+            len: 2,
+        };
+        assert_eq!((t.begin_table)(t.ctx, title), abi::FtStatus::BadArgument);
+        assert_eq!(f64_column(t, "A", &[1.0]), abi::FtStatus::BadArgument);
+        assert_eq!((t.end_table)(t.ctx), abi::FtStatus::BadArgument);
+        (t.set_outcome)(t.ctx, abi::FtOutcomeKind::Table, abi::FtStr::EMPTY);
+    });
+    let err = sink
+        .finish("test")
+        .expect_err("a refused table")
+        .to_string();
+    assert!(
+        err.contains("titled its table with something that is not text"),
+        "{err}"
+    );
+
+    let err = refusal(|t| unsafe {
+        assert_eq!(f64_column(t, "A", &[1.0, 2.0]), abi::FtStatus::Ok);
+        let st = f64_column(t, "B", &[1.0]);
+        // Carried on regardless, into a refusal of its own.
+        let none = (t.push_column_f64)(
+            t.ctx,
+            abi::FtStr::from_str("C"),
+            abi::FtStr::EMPTY,
+            std::ptr::null(),
+            2,
+        );
+        assert_eq!(none, abi::FtStatus::BadArgument);
+        st
+    });
+    assert!(err.contains("\"B\" has 1 values"), "{err}");
+}
+
+/// Past the last column a table can have, the next is refused.
+#[test]
+fn a_table_of_too_many_columns_is_refused() {
+    let err = refusal(|t| unsafe {
+        for _ in 0..MAX_TABLE_COLUMNS {
+            assert_eq!(f64_column(t, "A", &[]), abi::FtStatus::Ok);
+        }
+        f64_column(t, "A", &[])
+    });
+    assert!(
+        err.contains(&format!("more than {MAX_TABLE_COLUMNS} columns")),
+        "{err}"
+    );
+}
+
+/// The order is the contract: begun, its columns, ended, then shown. Each way
+/// out of it is refused with a reason, and none shows a table.
+#[test]
+fn a_table_out_of_order_is_refused() {
+    let before = against_the_sink(|t| unsafe {
+        assert_eq!(f64_column(t, "A", &[1.0]), abi::FtStatus::BadArgument);
+    });
+    let err = before.problem.expect("a column before the table");
+    assert!(err.contains("before declaring the table"), "{err}");
+
+    let after = against_the_sink(|t| unsafe {
+        table_begin(t);
+        (t.end_table)(t.ctx);
+        assert_eq!(f64_column(t, "A", &[1.0]), abi::FtStatus::BadArgument);
+    });
+    let err = after.problem.expect("a column after the end");
+    assert!(err.contains("after ending its table"), "{err}");
+
+    let twice = against_the_sink(|t| unsafe {
+        table_begin(t);
+        assert_eq!(table_begin(t), abi::FtStatus::BadArgument);
+    });
+    let err = twice.problem.expect("a second table");
+    assert!(err.contains("second table"), "{err}");
+
+    let ended_twice = against_the_sink(|t| unsafe {
+        table_begin(t);
+        (t.end_table)(t.ctx);
+        assert_eq!((t.end_table)(t.ctx), abi::FtStatus::BadArgument);
+    });
+    assert!(ended_twice.problem.is_some());
+
+    let never_begun = against_the_sink(|t| unsafe {
+        assert_eq!((t.end_table)(t.ctx), abi::FtStatus::BadArgument);
+    });
+    assert!(never_begun.problem.is_some());
+
+    let unended = against_the_sink(|t| unsafe {
+        table_begin(t);
+        f64_column(t, "A", &[1.0]);
+        (t.set_outcome)(t.ctx, abi::FtOutcomeKind::Table, abi::FtStr::EMPTY);
+    });
+    let err = unended.finish("test").expect_err("a table not ended");
+    assert!(err.to_string().contains("without ending it"), "{err}");
+
+    let undeclared = against_the_sink(|t| unsafe {
+        (t.set_outcome)(t.ctx, abi::FtOutcomeKind::Table, abi::FtStr::EMPTY);
+    });
+    let err = undeclared.finish("test").expect_err("no table at all");
+    assert!(err.to_string().contains("without declaring one"), "{err}");
+}
