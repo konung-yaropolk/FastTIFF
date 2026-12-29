@@ -163,6 +163,10 @@ mod units;
 pub mod view2d;
 mod viewer;
 mod volume;
+// Built 3D volumes kept per timepoint under the memory budget, so a 4D
+// stack's timepoints are each built only once. (A comment, not docs: outer
+// docs would have rustdoc resolve the module's own links from here.)
+mod volumecache;
 mod window;
 mod worker;
 

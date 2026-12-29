@@ -234,6 +234,7 @@ fn an_override_drops_the_build_under_way_and_a_toggle_keeps_it() {
     r.volume.inline = Some(InlineBuild {
         key: (r.volume.generation, 0, crate::volume::Level::Full),
         build,
+        overtaken: false,
     });
     r.volume.failed = Some(1);
 

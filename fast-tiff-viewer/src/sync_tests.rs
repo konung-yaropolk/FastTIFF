@@ -412,6 +412,11 @@ fn volume_params(calls: &[Call]) -> VolumeParams {
         .expect("the ray-march was given its params")
 }
 
+/// The volumes `viewer`'s document keeps, a timepoint each.
+fn kept(viewer: &Viewer) -> &crate::volumecache::VolumeCache {
+    &viewer.document.as_ref().expect("open").services.volumes
+}
+
 /// The shape, format and origin voxels of the one volume uploaded.
 fn the_volume(calls: &[Call]) -> ((u32, u32, u32), usize, TexelFormat, Vec<f32>) {
     let mut volumes = calls.iter().filter_map(|c| match c {
@@ -2963,7 +2968,8 @@ fn a_frame_refused_beside_the_volume_kept_gets_the_volume_back_not_half_its_budg
     let calls = sync_until_built(&mut viewer, &mut r, &inputs);
     assert!(matches!(calls.first(), Some(Call::ReleaseImage)));
     let whole = (whole_volume() as usize, TexelFormat::Unorm16);
-    assert_eq!(volume_uploads(&calls), [whole], "built again");
+    assert_eq!(volume_uploads(&calls), [whole], "up again");
+    assert_eq!(kept(&viewer).stats().hits, 1, "kept, not built again");
     let volume = &viewer.residency.volume;
     assert_eq!((volume.generation, volume.planned), (generation, planned));
 
@@ -4093,10 +4099,13 @@ fn playback_whose_full_builds_keep_up_refills_the_volume_in_place() {
 /// whole volume up, the next timepoint's full volume is asked for first;
 /// once the clock has left it unbuilt, previews follow, each shown as the
 /// timepoint it is of, and the view is never without a volume. Once the
-/// movie stops, the timepoint it rests on is built whole.
+/// movie stops, the timepoint it rests on is built whole. Nothing is kept
+/// here (a budget of nothing): what kept volumes do to such a movie is the
+/// next test's.
 #[test]
 fn playback_whose_full_builds_lag_shows_previews() {
     let mut viewer = opened_as(SampleType::U16, 1, 16, 4);
+    viewer.set_memory_budget(0);
     viewer.view_mode = ViewMode::Volume;
     let mut r = Recorder::default();
     let mut inputs = FrameInputs::default();
@@ -4141,6 +4150,7 @@ fn playback_whose_full_builds_lag_shows_previews() {
         std::thread::sleep(Duration::from_millis(1));
     }
     assert!((0..4).all(|t| previews.contains(&t)), "{previews:?}");
+    assert_eq!(kept(&viewer).stats().kept, 0);
 
     viewer.playback.playing = false;
     let rest = viewer.document().unwrap().frame() as u32;
@@ -4148,6 +4158,663 @@ fn playback_whose_full_builds_lag_shows_previews() {
     let full = volumes(&calls);
     assert_eq!(full.last(), Some(&((W, H, 16), unorm(rest * 16))));
     assert!(!viewer.volume_preview());
+}
+
+/// The movie of the test before, whose full volumes cannot keep up with
+/// the clock, with room for volumes kept: a timepoint whose full volume
+/// was built before, and kept, is shown whole, with no build. The first is,
+/// built before the movie started, and any whose full build the clock left
+/// but the builder finished. The others are shown a preview at a time, as
+/// before, each as the timepoint it is of. The timepoint after a whole
+/// volume has its full volume asked for first, as at the start of the
+/// movie, so a timepoint the clock leaves before that lands may go unshown
+/// in a round. Once the movie stops, the timepoint it rests on is whole,
+/// kept or built.
+#[test]
+fn playback_whose_full_builds_lag_shows_the_volumes_kept_whole() {
+    let mut viewer = opened_as(SampleType::U16, 1, 16, 4);
+    viewer.view_mode = ViewMode::Volume;
+    let mut r = Recorder::default();
+    let mut inputs = FrameInputs::default();
+    inputs.volume.preview_from = 0;
+    inputs.volume.build_units = 1;
+    sync_until(&mut viewer, &mut r, &inputs, |v, _| {
+        v.volume_built() && !v.volume_building()
+    });
+    r.take();
+    viewer.playback.play();
+    let (mut previews, mut whole) = (Vec::new(), Vec::new());
+    let deadline = Instant::now() + Duration::from_secs(30);
+    // Three times round.
+    while previews.len() + whole.len() < 12 {
+        let volume = &viewer.residency.volume;
+        let full_asked = volume.requested.is_some_and(|key| key.2 == Level::Full);
+        let frame = viewer.document().unwrap().frame();
+        let whole_up = volume.built_frame == Some(frame) && !viewer.volume_preview();
+        if full_asked || (whole_up && !viewer.volume_building()) {
+            let mut doc = viewer.document_mut().unwrap();
+            let next = (doc.frame() + 1) % 4;
+            doc.set_frame(next);
+        }
+        let hits = kept(&viewer).stats().hits;
+        viewer.sync(&mut r, &inputs);
+        assert!(viewer.volume_built(), "a volume drawn all the way");
+        for (dims, corner) in volumes(&r.take()) {
+            let t = viewer.residency.volume.built_frame.expect("up") as u32;
+            if dims == (W, H, 16) {
+                assert_eq!(corner, unorm(t * 16), "shown as the timepoint it is of");
+                assert_eq!(kept(&viewer).stats().hits, hits + 1, "kept, not built");
+                whole.push(t);
+            } else {
+                assert_eq!(dims, (W, H, 2), "else only previews");
+                assert_eq!(corner, unorm(t * 16 + 3), "shown as the timepoint it is of");
+                previews.push(t);
+            }
+        }
+        assert!(Instant::now() < deadline, "{previews:?} {whole:?}");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(whole.contains(&0), "built before: {whole:?}");
+    assert!(previews.contains(&2), "never built whole: {previews:?}");
+
+    viewer.playback.playing = false;
+    let rest = viewer.document().unwrap().frame() as u32;
+    let calls = sync_until(&mut viewer, &mut r, &inputs, |v, _| !v.volume_building());
+    let resting = viewer.residency.volume.built_frame == Some(rest as usize);
+    match volumes(&calls).last() {
+        Some(last) => assert_eq!(last, &((W, H, 16), unorm(rest * 16))),
+        None => assert!(resting, "whole already, kept"),
+    }
+    assert!(!viewer.volume_preview());
+}
+
+// --------------------------------------------------------- the kept volumes
+
+/// Show every timepoint of `viewer`'s 4D stack in turn, `rounds` times
+/// round, each until its volume is up whole: the builds asked for on the
+/// way, and the first voxel of every volume uploaded, a round each.
+fn play_round(
+    viewer: &mut Viewer,
+    r: &mut Recorder,
+    inputs: &FrameInputs,
+    rounds: usize,
+) -> (Vec<Vec<BuildKey>>, Vec<Vec<f32>>) {
+    let n = viewer.document().unwrap().frame_count();
+    let (mut asked, mut shown) = (Vec::new(), Vec::new());
+    for _ in 0..rounds {
+        let (mut builds, mut corners) = (Vec::new(), Vec::new());
+        for t in 0..n {
+            viewer.document_mut().unwrap().set_frame(t);
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                viewer.sync(r, inputs);
+                corners.extend(volumes(&r.take()).into_iter().map(|(_, c)| c));
+                if let Some(key) = viewer.residency.volume.requested {
+                    if builds.last() != Some(&key) {
+                        builds.push(key);
+                    }
+                }
+                let volume = &viewer.residency.volume;
+                if volume.built_frame == Some(t) && !viewer.volume_building() {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "timepoint {t}");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        asked.push(builds);
+        shown.push(corners);
+    }
+    (asked, shown)
+}
+
+/// A 4D stack played round twice: the first time round every timepoint's
+/// volume is built, and kept; the second, every one is found among them,
+/// and handed over with no build asked for, with threads or without, each
+/// the timepoint it is of, refilling the textures in place.
+#[test]
+fn a_4d_loop_played_round_again_builds_nothing() {
+    // Two channels, three slices, five timepoints: the planes of timepoint
+    // `t` start at `t * 6`.
+    let mut viewer = opened_as(SampleType::U16, 2, 3, 5);
+    viewer.view_mode = ViewMode::Volume;
+    let mut r = Recorder::default();
+    let inputs = FrameInputs::default();
+    viewer.playback.play();
+    let (asked, shown) = play_round(&mut viewer, &mut r, &inputs, 2);
+    let unorm = |p| (sample(p) / 65535.0) as f32;
+    let corners: Vec<f32> = (0..5).map(|t| unorm(t * 6)).collect();
+    assert_eq!(asked[0].len(), 5, "{:?}", asked[0]);
+    assert!(asked[0].iter().all(|key| key.2 == Level::Full));
+    assert_eq!(shown[0], corners);
+    assert_eq!(asked[1], [], "none built the second time round");
+    assert_eq!(shown[1], corners, "each the timepoint it is of");
+    let stats = kept(&viewer).stats();
+    assert_eq!((stats.kept, stats.hits, stats.misses), (5, 5, 5));
+    assert_eq!((stats.evicted, stats.declined), (0, 0));
+    assert!(r.held.is_none() && r.sliced.is_none());
+
+    // Stopped, a scrub back over them builds nothing either.
+    viewer.playback.playing = false;
+    let (asked, _) = play_round(&mut viewer, &mut r, &inputs, 1);
+    assert_eq!(asked[0], []);
+    // One look a timepoint: not one a sync.
+    let stats = kept(&viewer).stats();
+    assert_eq!((stats.hits, stats.misses), (10, 5));
+    // No build under way at any timepoint found, and none to spare: no pass
+    // round the stack for the next timepoint lacking.
+    assert_eq!(kept(&viewer).walks(), 0);
+}
+
+/// A volume given back for the 2D view's textures comes back from the
+/// volumes kept, with no build, into new textures: handed over a share a
+/// sync, as a new volume built is.
+#[test]
+fn a_volume_given_back_comes_back_from_the_volumes_kept_a_share_a_sync() {
+    let (mut viewer, mut r) = shown_in_2d(NO_ROOM_BESIDE);
+    let mut inputs = FrameInputs::default();
+    viewer.view_mode = ViewMode::Volume;
+    sync_until_built(&mut viewer, &mut r, &inputs);
+    r.image_results
+        .push_back(Poll::Ready(Err("out of memory".into())));
+    viewer.view_mode = ViewMode::Movie;
+    viewer.sync(&mut r, &inputs);
+    assert!(!viewer.volume_built(), "given back");
+    r.take();
+
+    viewer.view_mode = ViewMode::Volume;
+    inputs.volume.upload_bytes = 1 << 10;
+    let calls = sync_until_built(&mut viewer, &mut r, &inputs);
+    let shares = shares(&calls);
+    assert!(shares.len() > 2, "a share a sync: {shares:?}");
+    assert_eq!(
+        shares.iter().map(|&(bytes, _)| bytes).sum::<u64>(),
+        whole_volume()
+    );
+    assert_eq!(shares.last().map(|&(_, done)| done), Some(true));
+    let stats = kept(&viewer).stats();
+    assert_eq!((stats.hits, stats.misses), (1, 1), "built once");
+}
+
+/// A movie whose full volumes cannot keep up with the clock (here it moves
+/// on at every sync a build is under way, or the volume of the timepoint on
+/// show is up), of a stack fast enough to
+/// read that no preview is planned: the build under way is finished first,
+/// with threads as without, shown as the timepoint it is of, and kept. Asked
+/// for afresh at every step, none landed with threads, and the view stayed
+/// on the volume it entered with while the movie played. Each finished is
+/// kept, so the timepoints a round leaves unbuilt are the next round's to
+/// build, and none is built twice.
+#[test]
+fn playback_without_previews_whose_builds_lag_shows_each_build_it_finishes() {
+    let mut viewer = opened_as(SampleType::U16, 1, 3, 6);
+    viewer.view_mode = ViewMode::Volume;
+    let mut r = Recorder::default();
+    let mut inputs = FrameInputs::default();
+    // A full volume many syncs long without threads.
+    inputs.volume.build_units = 1;
+    sync_until(&mut viewer, &mut r, &inputs, |v, _| {
+        v.volume_built() && !v.volume_building()
+    });
+    r.take();
+    viewer.playback.play();
+    let (mut built, mut found) = (vec![0], Vec::new());
+    let deadline = Instant::now() + Duration::from_secs(30);
+    // Until every timepoint has been built, and kept, and found once since.
+    let all = |found: &[u32]| (0..6).all(|t| found.contains(&t));
+    while kept(&viewer).stats().kept < 6 || !all(&found) {
+        let volume = &viewer.residency.volume;
+        let on_show = volume.built_frame == Some(viewer.document().unwrap().frame());
+        if volume.requested.is_some() || on_show {
+            let mut doc = viewer.document_mut().unwrap();
+            let next = (doc.frame() + 1) % 6;
+            doc.set_frame(next);
+        }
+        let hits = kept(&viewer).stats().hits;
+        viewer.sync(&mut r, &inputs);
+        for (dims, corner) in volumes(&r.take()) {
+            let t = viewer.residency.volume.built_frame.expect("up") as u32;
+            assert_eq!(dims, (W, H, 3));
+            assert_eq!(corner, unorm(t * 3), "shown as the timepoint it is of");
+            match kept(&viewer).stats().hits > hits {
+                true => found.push(t),
+                false => {
+                    assert!(!built.contains(&t), "built twice: {built:?} {t}");
+                    built.push(t);
+                }
+            }
+        }
+        assert!(Instant::now() < deadline, "{built:?} {found:?}");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(built.len() > 1, "built while playing: {built:?}");
+}
+
+/// The volumes kept stay within their account of the memory budget: past
+/// it, the least recently shown goes, where nothing plays. While a movie
+/// plays, only what there is room for is kept, and the next time round
+/// finds every one of those.
+#[test]
+fn the_volumes_kept_stay_within_their_account() {
+    let mut viewer = opened_as(SampleType::U16, 2, 3, 6);
+    viewer.view_mode = ViewMode::Volume;
+    let mut r = Recorder::default();
+    let inputs = FrameInputs::default();
+    sync_until(&mut viewer, &mut r, &inputs, uploaded_a_volume);
+    let (_, one) = kept(&viewer).account().expect("one kept");
+    // Room for two and a half.
+    viewer.set_memory_budget(one * 5 / 2);
+    play_round(&mut viewer, &mut r, &inputs, 1);
+    let (limit, used) = kept(&viewer).account().unwrap();
+    assert!(used <= limit, "{used} of {limit}");
+    assert_eq!(kept(&viewer).times(), [4, 5], "the most recently shown");
+    let report = viewer.memory_budget().report();
+    let charged: u64 = report.iter().map(|a| a.used).sum();
+    assert!(charged <= one * 5 / 2, "{report:?}");
+
+    viewer.playback.play();
+    let (asked, _) = play_round(&mut viewer, &mut r, &inputs, 2);
+    assert_eq!(asked[0].len(), 4, "0 to 3 built: {:?}", asked[0]);
+    assert_eq!(kept(&viewer).times(), [4, 5], "nothing let go of for them");
+    assert_eq!(asked[1].len(), 4, "4 and 5 found: {:?}", asked[1]);
+    let (limit, used) = kept(&viewer).account().unwrap();
+    assert!(used <= limit);
+}
+
+/// Another channel layout, its volumes of another shape, lets go of every
+/// volume kept of the one before, and closes the account; the volumes of
+/// the new one are kept from then.
+#[test]
+fn a_layout_change_lets_go_of_the_volumes_kept() {
+    let mut viewer = opened_as(SampleType::U16, 2, 3, 2);
+    viewer.view_mode = ViewMode::Volume;
+    let mut r = Recorder::default();
+    let inputs = FrameInputs::default();
+    play_round(&mut viewer, &mut r, &inputs, 1);
+    assert_eq!(kept(&viewer).times(), [0, 1]);
+    let generation = viewer.residency.volume.generation;
+
+    // Two slices of three timepoints, where there were three of two.
+    viewer.set_dimension_order(2, 2, 3);
+    viewer.sync(&mut r, &inputs);
+    assert_ne!(viewer.residency.volume.generation, generation);
+    assert_eq!(kept(&viewer).stats().evicted, 2);
+    let before = viewer.memory_budget().report();
+    assert!(
+        before.iter().all(|a| a.name != "kept volumes"),
+        "{before:?}"
+    );
+    sync_until(&mut viewer, &mut r, &inputs, |v, _| {
+        v.volume_built() && !v.volume_building()
+    });
+    assert_eq!(kept(&viewer).times().len(), 1, "of the new layout");
+}
+
+/// A generation planned again (here as an upload out of memory, or a lower
+/// VRAM limit, would plan it) lets go of the volumes kept of the one
+/// before at the next sync: they are of another size.
+#[test]
+fn a_volume_planned_again_lets_go_of_the_volumes_kept() {
+    let mut viewer = opened_as(SampleType::U16, 1, 3, 3);
+    viewer.view_mode = ViewMode::Volume;
+    let mut r = Recorder::default();
+    let inputs = FrameInputs::default();
+    play_round(&mut viewer, &mut r, &inputs, 1);
+    assert_eq!(kept(&viewer).times().len(), 3);
+    viewer.residency.volume.rebuild();
+    viewer.sync(&mut r, &inputs);
+    assert!(
+        kept(&viewer).times().len() <= 1,
+        "{:?}",
+        kept(&viewer).times()
+    );
+    assert_eq!(kept(&viewer).stats().evicted, 3);
+}
+
+/// A preview, the coarse volume shown while the full one builds, is never
+/// kept: only the full volume that follows it.
+#[test]
+fn previews_are_not_kept() {
+    let mut viewer = opened_as(SampleType::U16, 1, 16, 2);
+    viewer.view_mode = ViewMode::Volume;
+    let mut r = Recorder::default();
+    let mut inputs = FrameInputs::default();
+    inputs.volume.preview_from = 0;
+    let calls = sync_until(&mut viewer, &mut r, &inputs, |v, _| {
+        v.volume_built() && !v.volume_building()
+    });
+    let shapes: Vec<_> = volumes(&calls).into_iter().map(|(d, _)| d).collect();
+    assert_eq!(shapes, [(W, H, 2), (W, H, 16)], "a preview, then whole");
+    let stats = kept(&viewer).stats();
+    assert_eq!((stats.kept, stats.declined), (1, 0));
+    assert_eq!(kept(&viewer).times(), [0]);
+
+    // Back on it, from another timepoint: whole at once, no preview first.
+    viewer.document_mut().unwrap().set_frame(1);
+    sync_until(&mut viewer, &mut r, &inputs, |v, _| {
+        v.volume_built() && !v.volume_building()
+    });
+    viewer.document_mut().unwrap().set_frame(0);
+    let calls = sync_until(&mut viewer, &mut r, &inputs, |v, _| {
+        v.volume_built() && !v.volume_building()
+    });
+    let shapes: Vec<_> = volumes(&calls).into_iter().map(|(d, _)| d).collect();
+    assert_eq!(shapes, [(W, H, 16)]);
+}
+
+/// Every timepoint kept, then the GPU refuses the volume up late (WebGPU),
+/// out of memory: rebuilt at no more than half its size, a new generation.
+/// A timepoint kept at the old size is not handed over again: it is built
+/// anew, and no volume of the old plan is found.
+#[test]
+fn a_volume_refused_late_lets_go_of_the_volumes_kept_of_the_plan_before() {
+    let mut viewer = opened_as(SampleType::U16, 1, 3, 3);
+    viewer.view_mode = ViewMode::Volume;
+    let mut r = Recorder {
+        memory: Some(4 << 30),
+        ..Recorder::default()
+    };
+    let inputs = FrameInputs::default();
+    play_round(&mut viewer, &mut r, &inputs, 1);
+    assert_eq!(kept(&viewer).times().len(), 3);
+    let generation = viewer.residency.volume.generation;
+    let hits = kept(&viewer).stats().hits;
+    r.late = Some((VolumeUploadError::OutOfMemory("no room".into()), 512 * MB));
+    viewer.sync(&mut r, &inputs);
+    assert_ne!(viewer.residency.volume.generation, generation);
+    assert_eq!(viewer.residency.volume.budget_cap, Some(256 * MB));
+    for t in [0, 1] {
+        viewer.document_mut().unwrap().set_frame(t);
+        sync_until(&mut viewer, &mut r, &inputs, |v, _| {
+            v.volume_built() && !v.volume_building() && v.residency.volume.built_frame == Some(t)
+        });
+    }
+    assert_eq!(
+        kept(&viewer).stats().hits,
+        hits,
+        "a volume of the old plan reused"
+    );
+    assert!(kept(&viewer).times().len() <= 3);
+}
+
+/// The full build of a timepoint asked for while a movie played, then the
+/// timepoint left for the one whose volume is up, and its build finished by
+/// the thread and kept meanwhile: back on it, it comes whole at once from
+/// the volumes kept, with no preview first. The look that missed it before
+/// is not taken for an answer.
+#[cfg(feature = "threads")]
+#[test]
+fn a_timepoint_kept_while_left_comes_back_whole_with_no_preview() {
+    let mut viewer = opened_as(SampleType::U16, 1, 16, 3);
+    viewer.view_mode = ViewMode::Volume;
+    let mut r = Recorder::default();
+    let mut inputs = FrameInputs::default();
+    inputs.volume.preview_from = 0;
+    sync_until(&mut viewer, &mut r, &inputs, |v, _| {
+        v.volume_built() && !v.volume_building() && !v.volume_preview()
+    });
+    viewer.playback.play();
+    viewer.document_mut().unwrap().set_frame(1);
+    viewer.sync(&mut r, &inputs);
+    let requested = viewer.residency.volume.requested;
+    assert_eq!(requested.map(|k| (k.1, k.2)), Some((1, Level::Full)));
+    viewer.playback.playing = false;
+    viewer.document_mut().unwrap().set_frame(0);
+    viewer.sync(&mut r, &inputs);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !kept(&viewer).times().contains(&1) {
+        assert!(
+            Instant::now() < deadline,
+            "the thread finishes it and keeps it"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    r.take();
+    viewer.document_mut().unwrap().set_frame(1);
+    let calls = sync_until(&mut viewer, &mut r, &inputs, |v, _| {
+        v.volume_built() && !v.volume_building() && !v.volume_preview()
+    });
+    let shapes: Vec<_> = volumes(&calls).into_iter().map(|(d, _)| d).collect();
+    let stats = kept(&viewer).stats();
+    assert_eq!(shapes, [(W, H, 16)], "{stats:?}");
+}
+
+/// A volume given back for the 2D view's textures, then a VRAM limit set in
+/// the 2D view that leaves the plan as it was: the generation stands, and
+/// back in 3D the volume kept is found, not built again.
+#[test]
+fn a_vram_limit_that_leaves_the_plan_as_it_was_keeps_the_volumes_kept() {
+    let (mut viewer, mut r) = shown_in_2d(4 << 30);
+    let inputs = FrameInputs::default();
+    viewer.view_mode = ViewMode::Volume;
+    sync_until_built(&mut viewer, &mut r, &inputs);
+    let reduction = viewer.residency.volume.planned.unwrap().reduction;
+    viewer.view_mode = ViewMode::Movie;
+    viewer.sync(&mut r, &inputs);
+    // As `size_image` leaves it when the GPU refuses the 2D textures beside
+    // the volume.
+    {
+        use scivis_render::VolumeRenderer as _;
+        r.release_volume();
+    }
+    viewer.residency.volume.volume_given_back();
+    assert!(!viewer.volume_built(), "given back");
+    let generation = viewer.residency.volume.generation;
+    viewer.vram_share = VramShare::Percent75;
+    viewer.sync(&mut r, &inputs);
+    assert_eq!(viewer.residency.volume.generation, generation);
+    viewer.view_mode = ViewMode::Volume;
+    sync_until_built(&mut viewer, &mut r, &inputs);
+    let after = viewer.residency.volume.planned.unwrap().reduction;
+    assert_eq!(after.dims, reduction.dims, "the plan stands");
+    let stats = kept(&viewer).stats();
+    assert_eq!((stats.hits, stats.evicted), (1, 0), "{stats:?}");
+}
+
+/// A 4D stack of `frames` timepoints of `slices` LZW planes of 256 x 256 of
+/// noise: its volumes take long enough to build for a test to act while one
+/// is under way.
+#[cfg(feature = "threads")]
+fn slow_to_build(slices: u32, frames: u32) -> Viewer {
+    const SIDE: u32 = 256;
+    let opts = WriterOptions::new(SIDE, SIDE, SampleType::U16)
+        .compression(Compression::Lzw)
+        .metadata(StackMetaWrite::new(1, slices as usize));
+    let mut w = TiffWriter::new(std::io::Cursor::new(Vec::new()), opts).unwrap();
+    for p in 0..slices * frames {
+        let plane: Vec<u16> = (0..SIDE * SIDE)
+            .map(|i| (i.wrapping_mul(2_654_435_761).wrapping_add(p) >> 16) as u16)
+            .collect();
+        w.write_frame_u16(&plane).unwrap();
+    }
+    let mut viewer = Viewer::new();
+    let bytes = w.finish().unwrap().into_inner();
+    viewer.load_bytes(bytes, "slow.tif".into()).unwrap();
+    viewer
+}
+
+/// With threads: a movie plays, the volumes kept have room for no more, and
+/// a full build asked for at a miss is under way when the clock lands on a
+/// timepoint kept. That build is stopped where nothing would take it: the
+/// movie asks for another timepoint's build before it is back on its own.
+/// Run to its end, it was a build's time and a volume's memory for
+/// nothing, at every such step. It goes on where its timepoint is the next
+/// the movie lacks, which takes it when it is on show, and where the
+/// volumes kept have room for it, which keep it.
+#[cfg(feature = "threads")]
+#[test]
+fn a_build_nothing_would_take_or_keep_stops_when_a_kept_volume_lands() {
+    let mut viewer = slow_to_build(16, 4);
+    viewer.view_mode = ViewMode::Volume;
+    let mut r = Recorder::default();
+    let inputs = FrameInputs::default();
+    let up = |t: usize| {
+        move |v: &Viewer, _: &[Call]| {
+            v.residency.volume.built_frame == Some(t) && v.volume_built() && !v.volume_building()
+        }
+    };
+    sync_until(&mut viewer, &mut r, &inputs, up(0));
+    let (_, one) = kept(&viewer).account().expect("one kept");
+    // Room for two.
+    viewer.set_memory_budget(one * 5 / 2);
+    viewer.document_mut().unwrap().set_frame(1);
+    sync_until(&mut viewer, &mut r, &inputs, up(1));
+    assert_eq!(kept(&viewer).times(), [0, 1]);
+    let idle = |viewer: &Viewer| {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let builder = || viewer.document().unwrap().services.volume_builder.as_ref();
+        while builder().is_some_and(|b| b.busy()) {
+            assert!(Instant::now() < deadline, "the builder never stopped");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+    // Ask for the build of `miss`, then land on `hit`, kept, while it is
+    // under way, and wait for the builder.
+    let step = |viewer: &mut Viewer, r: &mut Recorder, miss: usize, hit: usize| {
+        viewer.document_mut().unwrap().set_frame(miss);
+        viewer.sync(r, &inputs);
+        let asked = viewer.residency.volume.requested;
+        assert_eq!(
+            asked.map(|k| (k.1, k.2)),
+            Some((miss, Level::Full)),
+            "a miss"
+        );
+        viewer.document_mut().unwrap().set_frame(hit);
+        viewer.sync(r, &inputs);
+        assert_eq!(viewer.residency.volume.built_frame, Some(hit), "found");
+        idle(viewer);
+    };
+
+    viewer.playback.play();
+    // Played on from 0, the movie asks for 2's build before 3 is back.
+    let declined = kept(&viewer).stats().declined;
+    let walks = kept(&viewer).walks();
+    step(&mut viewer, &mut r, 3, 0);
+    let stats = kept(&viewer).stats();
+    assert_eq!(stats.declined, declined, "stopped: {stats:?}");
+    // No room: the next timepoint lacking is looked for, once.
+    assert_eq!(kept(&viewer).walks(), walks + 1);
+
+    // Played on from 1, 2 is the next it asks for: finished, not kept, and
+    // taken when 2 is on show, in the first sync there.
+    step(&mut viewer, &mut r, 2, 1);
+    assert_eq!(kept(&viewer).stats().declined, declined + 1);
+    viewer.document_mut().unwrap().set_frame(2);
+    viewer.sync(&mut r, &inputs);
+    assert_eq!(viewer.residency.volume.built_frame, Some(2), "taken");
+
+    // Room for one more: finished, and kept.
+    viewer.set_memory_budget(one * 9 / 2);
+    step(&mut viewer, &mut r, 3, 0);
+    assert!(
+        kept(&viewer).times().contains(&3),
+        "{:?}",
+        kept(&viewer).times()
+    );
+    assert_eq!(kept(&viewer).stats().declined, declined + 1);
+    // Room decides it: the next lacking is not looked for.
+    assert_eq!(kept(&viewer).walks(), walks + 2);
+}
+
+/// Timepoints 1 and 3 kept and the build of 0 under way when a movie
+/// starts: 1 is found and shown whole, then 2 is built and shown. The build
+/// of 0, which nothing will show after 1, is not: the movie never goes back
+/// in time. On the interface thread it was finished first and landed after
+/// 1, and with previews an older, coarse one replaced the whole volume
+/// found. With threads it is finished and kept, or stopped, never shown.
+#[test]
+fn a_volume_found_while_playing_is_not_followed_by_an_older_one() {
+    for preview_from in [u64::MAX, 0] {
+        let mut viewer = opened_as(SampleType::U16, 1, 16, 4);
+        viewer.view_mode = ViewMode::Volume;
+        let mut r = Recorder::default();
+        let mut inputs = FrameInputs::default();
+        inputs.volume.preview_from = preview_from;
+        inputs.volume.build_units = 1;
+        for t in [1, 3] {
+            viewer.document_mut().unwrap().set_frame(t);
+            sync_until(&mut viewer, &mut r, &inputs, |v, _| {
+                v.residency.volume.built_frame == Some(t)
+                    && !v.volume_preview()
+                    && !v.volume_building()
+            });
+        }
+        assert_eq!(kept(&viewer).times(), [1, 3]);
+        viewer.document_mut().unwrap().set_frame(0);
+        viewer.sync(&mut r, &inputs);
+        assert!(viewer.volume_building(), "the build of 0 under way");
+
+        viewer.playback.play();
+        let mut shown = Vec::new();
+        for t in [1, 2] {
+            viewer.document_mut().unwrap().set_frame(t);
+            let deadline = Instant::now() + Duration::from_secs(30);
+            loop {
+                viewer.sync(&mut r, &inputs);
+                let volume = &viewer.residency.volume;
+                let now = (volume.built_frame, viewer.volume_preview());
+                if shown.last() != Some(&now) {
+                    shown.push(now);
+                }
+                if now == (Some(t), false) && !viewer.volume_building() {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "{preview_from}: {shown:?}");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        let times: Vec<_> = shown.iter().map(|&(t, _)| t).collect();
+        assert!(!times.contains(&Some(0)), "{preview_from}: {shown:?}");
+        assert!(times.is_sorted(), "back in time: {preview_from}: {shown:?}");
+        assert_eq!(shown[0], (Some(1), false), "found whole: {shown:?}");
+    }
+}
+
+/// Out of the 3D view the volumes kept give way to the decoded planes: the
+/// 2D view's plane cache has the limit it had before 3D was entered, and
+/// the volumes keep what fits beside it, found when 3D is back.
+#[test]
+fn back_in_2d_the_planes_have_the_room_they_had_before_3d() {
+    use crate::planecache::PLANE_CACHE_BYTES;
+    let mut viewer = opened_compressed(1, 3, 4);
+    let mut r = Recorder::default();
+    let inputs = FrameInputs::default();
+    for t in [0, 1, 0] {
+        show_frame(&mut viewer, &mut r, t);
+    }
+    let (_, planes) = account(&viewer, "decoded planes").expect("a plane kept");
+    assert_eq!(planes, PLANE_CACHE_BYTES);
+
+    viewer.view_mode = ViewMode::Volume;
+    sync_until(&mut viewer, &mut r, &inputs, uploaded_a_volume);
+    let (_, one) = kept(&viewer).account().expect("one kept");
+    // The planes' share and two volumes and a half: in 3D, three volumes,
+    // their claim of four against the planes' share; in 2D, two.
+    viewer.set_memory_budget(PLANE_CACHE_BYTES + one * 5 / 2);
+    play_round(&mut viewer, &mut r, &inputs, 1);
+    assert_eq!(
+        kept(&viewer).times(),
+        [1, 2, 3],
+        "{:?}",
+        viewer.memory_budget()
+    );
+    let (_, cut) = account(&viewer, "decoded planes").unwrap();
+    assert!(cut < PLANE_CACHE_BYTES, "{cut}");
+
+    viewer.view_mode = ViewMode::Movie;
+    show_frame(&mut viewer, &mut r, 1);
+    let (_, planes) = account(&viewer, "decoded planes").unwrap();
+    assert_eq!(planes, PLANE_CACHE_BYTES, "{:?}", viewer.memory_budget());
+    assert_eq!(kept(&viewer).times(), [2, 3], "the most recently shown");
+    assert!(all_within(&viewer), "{:?}", viewer.memory_budget());
+
+    viewer.view_mode = ViewMode::Volume;
+    viewer.document_mut().unwrap().set_frame(2);
+    let hits = kept(&viewer).stats().hits;
+    sync_until(&mut viewer, &mut r, &inputs, |v, _| {
+        v.residency.volume.built_frame == Some(2) && !v.volume_building()
+    });
+    assert_eq!(kept(&viewer).stats().hits, hits + 1, "found");
 }
 
 // ---------------------------------------------------------- the plane cache

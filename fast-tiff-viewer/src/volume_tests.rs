@@ -29,7 +29,7 @@ fn within_seconds(what: &str, mut f: impl FnMut() -> bool) {
 #[test]
 fn a_stack_held_in_memory_is_built_in_the_background() {
     let stack = Arc::new(TiffStack::from_bytes(tiny_tiff()).expect("parse"));
-    let builder = VolumeBuilder::new(stack).expect("the thread should spawn");
+    let builder = VolumeBuilder::new(stack, &kept()).expect("the thread should spawn");
     assert!(builder.request(7, plan()));
     let mut answer = None;
     within_seconds("the builder should answer", || {
@@ -99,7 +99,7 @@ fn a_build_cancelled_after_its_planes_skips_the_mip_chain() {
 #[test]
 fn the_newest_of_several_requests_is_the_one_answered() {
     let stack = Arc::new(u16_stack(64, 64, 64, |f, i| (f * 7 + i) as u16));
-    let builder = VolumeBuilder::new(stack).expect("the thread should spawn");
+    let builder = VolumeBuilder::new(stack, &kept()).expect("the thread should spawn");
     for generation in 1..=3 {
         assert!(builder.request(generation, u16_plan(64)));
     }
@@ -127,7 +127,7 @@ fn the_newest_of_several_requests_is_the_one_answered() {
 fn a_dropped_builder_lets_go_of_its_stack() {
     let stack = Arc::new(u16_stack(256, 256, 128, |f, i| (f + i) as u16));
     let weak = Arc::downgrade(&stack);
-    let builder = VolumeBuilder::new(stack).expect("the thread should spawn");
+    let builder = VolumeBuilder::new(stack, &kept()).expect("the thread should spawn");
     assert!(builder.request(1, u16_plan(128)));
     drop(builder);
     within_seconds("the dropped builder letting go of its stack", || {
@@ -148,6 +148,13 @@ fn plan() -> VolumePlan {
         level: Level::Full,
         planes: None,
     }
+}
+
+/// Kept volumes of a budget of their own, for a builder to keep its full
+/// volumes in.
+#[cfg(feature = "threads")]
+fn kept() -> VolumeCache {
+    VolumeCache::new(&fast_tiff_lib::budget::MemoryBudget::default())
 }
 
 /// The smallest stack `TiffStack::open` will accept.
@@ -1561,7 +1568,7 @@ fn a_cancelled_build_of_either_pass_stops_at_the_next_plane() {
 #[test]
 fn the_full_volume_asked_for_after_its_preview_is_the_one_answered() {
     let stack = Arc::new(u16_stack(64, 64, 64, |f, i| (f * 7 + i) as u16));
-    let builder = VolumeBuilder::new(stack).expect("the thread should spawn");
+    let builder = VolumeBuilder::new(stack, &kept()).expect("the thread should spawn");
     let preview = VolumePlan {
         strides: (1, 1, PREVIEW_DEPTH_STEP),
         level: Level::Preview,

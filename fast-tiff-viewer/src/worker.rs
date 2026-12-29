@@ -42,7 +42,7 @@
 //! # The epoch
 //!
 //! Cancelling is one counter that a worker and its jobs share. Every new
-//! request moves it on, and so does dropping the worker. A job's
+//! request moves it on, and so do a cancel and dropping the worker. A job's
 //! [`CancelToken`] remembers the value it was issued at and is cancelled once
 //! the two differ, so a check is one atomic load. That is cheap enough for a
 //! job to make at each natural step — a slice of a volume, a band of a window,
@@ -324,6 +324,39 @@ mod threaded {
             Some(out)
         }
 
+        /// Stop the job asked for last, running or waiting, unless `spare`
+        /// says it is worth finishing: for one whose answer nobody will
+        /// take. Nothing that has finished is touched: a result waiting
+        /// stays to be taken, one that finished while `spare` decided
+        /// included. `spare` is asked only where a job is running or
+        /// waiting, and off the worker's lock, so it may look something up
+        /// without holding up the job's publish.
+        pub(crate) fn cancel_unless(&self, spare: impl FnOnce(&K) -> bool) {
+            let finished =
+                |s: &State<K, Req, Out>, last: &K| s.done.as_ref().is_some_and(|(k, _)| k == last);
+            let last = {
+                let s = self.shared.lock();
+                match &s.last {
+                    Some(last) if !finished(&s, last) => last.clone(),
+                    _ => return,
+                }
+            };
+            if spare(&last) {
+                return;
+            }
+            let mut s = self.shared.lock();
+            if s.last.as_ref() != Some(&last) || finished(&s, &last) {
+                return;
+            }
+            // Under the lock, as in `request`: the job's publish check sees
+            // the epoch moved, and drops what it made.
+            self.shared.epoch.fetch_add(1, Ordering::Relaxed);
+            s.last = None;
+            let queued = s.queued.take();
+            drop(s);
+            drop(queued);
+        }
+
         /// Whether a finished result is waiting to be taken, whatever it is
         /// for: for tests that have to wait for the worker rather than race
         /// it.
@@ -450,6 +483,10 @@ where
     }
 
     pub(crate) fn take_if(&self, _wanted: impl FnOnce(&K) -> bool) -> Option<Out> {
+        match self.never {}
+    }
+
+    pub(crate) fn cancel_unless(&self, _spare: impl FnOnce(&K) -> bool) {
         match self.never {}
     }
 

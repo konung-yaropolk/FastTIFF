@@ -188,3 +188,64 @@ fn releasing_what_was_never_charged_is_a_bug() {
     account.charge(3);
     account.release(5);
 }
+
+/// A cache of things of one size asks in whole ones: alone, for the whole
+/// ones its claim holds; beside another, for the least share that gives it
+/// as many as its claim would, the part of one over going to the other.
+#[test]
+fn a_share_in_units_holds_back_no_part_of_one() {
+    let memory = MemoryBudget::new(1000);
+    let volumes = memory.register_leftover("volumes", 0);
+    // Alone: 3 of 300 in a claim of 1000.
+    assert_eq!(volumes.set_share_in_units(1000, 300), 900);
+    assert_eq!(volumes.limit(), 900);
+
+    // Beside planes asking for 1000: a claim of 4000 is four fifths of the
+    // 1000, 800, two units; the planes have the 400 left, not 200.
+    let planes = memory.register_leftover("planes", 1000);
+    assert_eq!(volumes.set_share_in_units(4000, 300), 600);
+    let (v, p) = (volumes.limit(), planes.limit());
+    assert!((600..900).contains(&v), "{v}");
+    assert_eq!(p, 1000 - 600, "the part of a unit is theirs");
+    assert!(u128::from(v + p) <= 1000);
+
+    // A claim with no whole unit in it asks for nothing.
+    assert_eq!(volumes.set_share_in_units(4000, 900), 0);
+    assert_eq!((volumes.limit(), planes.limit()), (0, 1000));
+
+    // Units of a byte: the claim's limit itself.
+    assert_eq!(volumes.set_share_in_units(4000, 0), 800);
+    assert_eq!(volumes.limit(), 800);
+}
+
+/// What a share in units gives is what the limit then is, for ordinary
+/// accounts and leftover ones, cut or not, and never more than the total.
+#[test]
+fn a_share_in_units_gives_the_units_it_says() {
+    for total in [0, 1, 999, 1000, 4096, GIB, 5 * GIB] {
+        for unit in [1, 7, 300, 293 * MIB] {
+            for claim in [0, 1, 1000, 4 * GIB] {
+                let memory = MemoryBudget::new(total);
+                let _bands = memory.register("bands", total / 3);
+                let planes = memory.register_leftover("planes", GIB);
+                for leftover in [true, false] {
+                    let account = match leftover {
+                        true => memory.register_leftover("units", 0),
+                        false => memory.register("units", 0),
+                    };
+                    let whole = account.set_share_in_units(claim, unit);
+                    let limit = account.limit();
+                    assert_eq!(whole % unit, 0);
+                    assert!(
+                        whole <= limit && limit < whole + unit,
+                        "{total} {unit} {claim} {leftover}: {whole} {limit}"
+                    );
+                    account.set_share(claim);
+                    assert_eq!(whole, account.limit() / unit * unit, "as the claim");
+                    assert!(granted(&memory) <= u128::from(total));
+                    let _ = planes.limit();
+                }
+            }
+        }
+    }
+}

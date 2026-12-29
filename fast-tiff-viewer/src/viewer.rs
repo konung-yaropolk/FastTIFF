@@ -392,11 +392,17 @@ impl Viewer {
 
     /// Let the caches here hold `bytes` between them, whichever document is
     /// open: what is kept in memory only to save decoding it again. Those are
-    /// the decoded bands of a frame too large for one texture, and the
-    /// decoded planes of frames shown and left, so that going back to one
-    /// does not decode it again: what the bands' shares leave, up to a GiB,
-    /// half that in a browser. The pictures on screen, a volume being built
-    /// and a file held in memory are not caches, and are not counted.
+    /// the decoded bands of a frame too large for one texture; the decoded
+    /// planes of frames shown and left, so that going back to one does not
+    /// decode it again, up to a GiB, half that in a browser; and the 3D
+    /// volumes built, a timepoint each, so that a timepoint of a 4D stack
+    /// come back on show is not built again, up to a volume for every
+    /// timepoint or 4 GiB, 512 MiB in a browser. The planes and the volumes
+    /// have what the bands' shares leave, in proportion to those figures
+    /// where that is short, in the 3D view; out of it the volumes keep only
+    /// what fits beside the planes' whole share. The pictures on screen, a
+    /// volume being built and a file held in memory are not caches, and are
+    /// not counted.
     ///
     /// For the frontend to set, which knows the machine: a browser tab has a
     /// heap of 4 GiB at most whatever the computer has. Until it does there is

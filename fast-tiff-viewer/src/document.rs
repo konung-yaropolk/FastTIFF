@@ -18,6 +18,7 @@ use crate::planecache::PlaneCache;
 use crate::prefetch::Prefetcher;
 pub use crate::units::{SampleUnits, Window};
 use crate::volume::VolumeBuilder;
+use crate::volumecache::VolumeCache;
 use fast_tiff_lib::budget::MemoryBudget;
 use fast_tiff_lib::TiffStack;
 use scivis_render::ChannelKind;
@@ -216,6 +217,13 @@ pub(crate) struct Services {
     /// to be decoded: one borrowed from the file is never kept. See
     /// [`crate::planecache`].
     pub(crate) planes: PlaneCache,
+    /// Full 3D volumes built, per timepoint of the newest volume generation,
+    /// so that a timepoint of a 4D stack come back on show is one upload and
+    /// no build: kept by the builds that make them, the background
+    /// builder's and the one stepped on the interface thread, and looked up
+    /// by the 3D view before it asks for a build. See
+    /// [`crate::volumecache`].
+    pub(crate) volumes: VolumeCache,
     /// The histograms of the frame on screen; see [`Document::histograms`].
     pub(crate) histograms: crate::histogram::FrameHistograms,
 }
@@ -236,6 +244,7 @@ impl Services {
             volume_builder: None,
             bands: BandCache::new(&memory),
             planes: PlaneCache::new(&memory),
+            volumes: VolumeCache::new(&memory),
             histograms: Default::default(),
             memory,
         }
@@ -281,16 +290,18 @@ impl Services {
     /// for each that holds anything, nothing for the others.
     pub(crate) fn trim_caches(&mut self) {
         self.planes.trim();
+        self.volumes.trim();
         self.bands.trim();
         if let Some(worker) = &self.window_worker {
             worker.trim();
         }
     }
 
-    /// The volume builder over `tiff`, started if it is not running.
+    /// The volume builder over `tiff`, started if it is not running, keeping
+    /// the full volumes it builds in [`volumes`](Self::volumes).
     pub(crate) fn start_volume_builder(&mut self, tiff: &Arc<TiffStack>) -> Option<&VolumeBuilder> {
         if self.volume_builder.is_none() {
-            self.volume_builder = VolumeBuilder::new(Arc::clone(tiff));
+            self.volume_builder = VolumeBuilder::new(Arc::clone(tiff), &self.volumes);
         }
         self.volume_builder.as_ref()
     }
@@ -613,6 +624,17 @@ impl Document {
             slices as u32
         } else {
             dims.frames.max(1) as u32
+        }
+    }
+
+    /// How many 3D volumes the stack has, one a timepoint: its timepoints
+    /// when it has a time axis apart from the depth (4D), and one otherwise,
+    /// whose depth is the frame axis.
+    pub(crate) fn volume_timepoints(&self) -> usize {
+        let dims = self.display.dims();
+        match dims.slices > 1 {
+            true => dims.frames.max(1),
+            false => 1,
         }
     }
 }

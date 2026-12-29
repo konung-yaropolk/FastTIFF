@@ -48,6 +48,11 @@
 //! which should not cost them what they hold for its sake: the leftover
 //! accounts share the rest between them, in proportion where it is short.
 //!
+//! A cache of things all of one size can use only a whole number of them,
+//! and the part of one its limit has over would be held back from the others
+//! for nothing: [`Account::set_share_in_units`] asks for the least share that
+//! still gives it as many.
+//!
 //! A limit moves when the total is set or another account comes or goes, and
 //! the account finds out when it next asks.
 //!
@@ -116,6 +121,34 @@ impl Books {
         // Rounded down, so the limits come to the total at most. No larger
         // than the share, so it fits.
         (u128::from(line.share) * pool / asked) as u64
+    }
+
+    /// The least share that gives the account of `line` a limit of `limit`
+    /// at least, beside the others as they stand: `limit` itself where the
+    /// shares then fit, else what the proportion asks for. `None` where no
+    /// share would.
+    fn share_for(&self, line: &Line, limit: u64) -> Option<u64> {
+        let asked = |leftover: bool| -> u128 {
+            let open = self.open.iter().filter(|l| l.leftover == leftover);
+            open.filter(|l| l.id != line.id)
+                .map(|l| u128::from(l.share))
+                .sum()
+        };
+        let total = u128::from(self.total);
+        let (pool, others) = match line.leftover {
+            // The account's own share is not among the ordinary ones a
+            // leftover account's pool is what is left of.
+            false => (total, asked(false)),
+            true => (total.saturating_sub(asked(false)), asked(true)),
+        };
+        let wanted = u128::from(limit);
+        if wanted + others <= pool {
+            return Some(limit);
+        }
+        // Short: the limit is share * pool / (share + others), at least
+        // `wanted` once share * (pool - wanted) >= wanted * others.
+        let room = pool.checked_sub(wanted).filter(|&room| room > 0)?;
+        u64::try_from((wanted * others).div_ceil(room)).ok()
     }
 }
 
@@ -279,6 +312,33 @@ impl Account {
     /// memory, or less.
     pub fn set_share(&self, share: u64) {
         self.budget.lock().line_mut(self.id).share = share;
+    }
+
+    /// Ask for `claim`, of which only whole units of `unit` bytes are of
+    /// use, for a cache of things all of one size: the share is set to the
+    /// least that gives as many whole units as `claim` would, beside the
+    /// other accounts as they stand, so a part of a unit no one can use is
+    /// not held back from them. Returns those units' bytes: the limit is
+    /// that, or a little more, and less than one unit more. A `unit` of `0`
+    /// is a byte.
+    ///
+    /// Where the shares come to more than the total, the others' limits go
+    /// up by what the part of a unit was. The share does not follow them
+    /// afterwards: ask again when what may be held matters, as before
+    /// keeping another unit.
+    pub fn set_share_in_units(&self, claim: u64, unit: u64) -> u64 {
+        let mut books = self.budget.lock();
+        books.line_mut(self.id).share = claim;
+        let line = books.line(self.id);
+        let whole = match books.limit(line) {
+            limit if unit == 0 => limit,
+            limit => limit / unit * unit,
+        };
+        // No larger than the claim, which gives as much: the limit grows
+        // with the share.
+        let share = books.share_for(line, whole).map_or(claim, |s| s.min(claim));
+        books.line_mut(self.id).share = share;
+        whole
     }
 }
 

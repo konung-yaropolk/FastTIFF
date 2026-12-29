@@ -378,4 +378,51 @@ mod threaded {
             weak.upgrade().is_none().then_some(())
         });
     }
+
+    /// A job asked for and stopped with no other asked for: the one running
+    /// stops at its next check and publishes nothing, unless it is spared;
+    /// a job that has finished is not touched, nor is the spare asked of it.
+    /// Asked for again after, it is a new request.
+    #[test]
+    fn a_job_stopped_unless_spared_publishes_nothing() {
+        let (first_tx, first) = mpsc::channel::<u32>();
+        let (go, wait) = mpsc::channel::<()>();
+        let worker = LatestWorker::spawn(
+            "test-cancel",
+            Unclaimed::Keep,
+            move |&key: &u32, (): (), cancel: &CancelToken| {
+                first_tx.send(key).unwrap();
+                wait.recv().unwrap();
+                (!cancel.is_cancelled()).then_some(key)
+            },
+        )
+        .expect("the thread should spawn");
+
+        // Spared: it runs to its end.
+        worker.request(1, ());
+        assert_eq!(first.recv().unwrap(), 1);
+        worker.cancel_unless(|&k| k == 1);
+        go.send(()).unwrap();
+        assert_eq!(
+            eventually("the spared answer", || worker.take_if(|_| true)),
+            1
+        );
+
+        // Not spared: it stops, and nothing is published.
+        worker.request(2, ());
+        assert_eq!(first.recv().unwrap(), 2);
+        worker.cancel_unless(|_| false);
+        go.send(()).unwrap();
+        eventually("the job's end", || (!worker.busy()).then_some(()));
+        assert!(!published(&worker), "the stopped job published nothing");
+
+        // Asked for again, it runs again; finished, a cancel leaves it.
+        worker.request(2, ());
+        assert_eq!(first.recv().unwrap(), 2, "a new request, not a repeat");
+        go.send(()).unwrap();
+        eventually("the answer", || published(&worker).then_some(()));
+        worker.cancel_unless(|_| panic!("asked of a finished job"));
+        assert_eq!(worker.take_if(|&k| k == 2), Some(2), "a finished one stays");
+        worker.cancel_unless(|_| panic!("asked with no job asked for"));
+    }
 }

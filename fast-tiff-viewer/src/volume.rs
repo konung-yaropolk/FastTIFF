@@ -47,6 +47,10 @@
 //! and used only on an exact `(generation, time, level)` match, so a stale
 //! build can cost work but never show wrong data.
 //!
+//! A full volume is kept besides, per timepoint, in the document's kept
+//! volumes ([`crate::volumecache`]), by the build that made it: a timepoint
+//! of a 4D stack come back on show is one upload and no build.
+//!
 //! # A preview first
 //!
 //! A stack whose planes are slow to read is shown coarse at once, then whole:
@@ -82,6 +86,7 @@
 use crate::planecache::LayoutPlanes;
 use crate::prefetch::{decode_having, decode_jobs, ChannelBufs, ChannelJob, ReadScratch, Samples};
 use crate::units::SampleUnits;
+use crate::volumecache::VolumeCache;
 use crate::worker::{CancelToken, Cancelled, LatestWorker, Unclaimed};
 use fast_tiff_lib::{Compression, Crop, TiffStack};
 #[cfg(feature = "threads")]
@@ -120,6 +125,62 @@ pub(crate) fn ram_limit(available: Option<u64>) -> usize {
 pub struct BuiltVolume {
     pub packed: PackedVolume,
     pub stats: BuildStats,
+}
+
+/// A volume for the view to hand to the renderer: one a build just made, in
+/// the `Arc` the document's kept volumes share where it is a full one
+/// ([`VolumeCache::deposit`](crate::volumecache::VolumeCache::deposit)), or
+/// one kept from before.
+pub(crate) struct Landed {
+    pub(crate) packed: Arc<PackedVolume>,
+    /// What building it took; `None` for a volume kept from before, which
+    /// was not built for this.
+    pub(crate) stats: Option<BuildStats>,
+}
+
+/// Bytes of packed volumes handed to a thread of their own to be freed
+/// ([`let_go`]) and not freed yet: RAM a volume planned meanwhile can count
+/// on, which the system does not yet say is free.
+static LETTING_GO: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Let go of a packed volume the view is done with, where that costs the
+/// frame nothing: on a thread of its own, where there are threads, when
+/// this is the last handle on it. Giving the memory of a large one back to
+/// the system is no small thing, 64 ms for 768 MB on Windows, a frame and
+/// more of the interface thread's. Until that thread has freed it, its
+/// bytes are counted in [`letting_go`].
+pub(crate) fn let_go(volume: Arc<PackedVolume>) {
+    #[cfg(feature = "threads")]
+    {
+        use std::sync::atomic::Ordering;
+        // Not for a volume a thread costs more than, nor for one held
+        // elsewhere still (the kept volumes, say), where only a count goes
+        // down.
+        const WORTH_A_THREAD: usize = 16 << 20;
+        if Arc::strong_count(&volume) == 1 && volume.layout.total_bytes() >= WORTH_A_THREAD {
+            let bytes = crate::volumecache::held_bytes(&volume);
+            LETTING_GO.fetch_add(bytes, Ordering::Relaxed);
+            let freed = move || {
+                drop(volume);
+                LETTING_GO.fetch_sub(bytes, Ordering::Relaxed);
+            };
+            // A thread that cannot be had drops it with the closure, here,
+            // without running it.
+            let started = std::thread::Builder::new()
+                .name("volume release".into())
+                .spawn(freed);
+            if started.is_err() {
+                LETTING_GO.fetch_sub(bytes, Ordering::Relaxed);
+            }
+            return;
+        }
+    }
+    drop(volume);
+}
+
+/// Bytes of volumes being freed on threads of their own ([`let_go`]).
+pub(crate) fn letting_go() -> u64 {
+    LETTING_GO.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// What a volume build read, decoded and spent its time on: what tells
@@ -262,13 +323,25 @@ pub(crate) struct VolumePlan {
     pub planes: Option<LayoutPlanes>,
 }
 
+impl VolumePlan {
+    /// How many volumes the stack has, one a timepoint: its timepoints in
+    /// the 4D case, and one otherwise, whose depth is the frame axis.
+    pub(crate) fn timepoints(&self) -> usize {
+        match self.slices > 1 {
+            true => self.frames.max(1),
+            false => 1,
+        }
+    }
+}
+
 /// Which pass over a stack a volume build is: see [the module
 /// docs](self#a-preview-first).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Level {
     /// A coarse placeholder, shown while the full volume builds: one source
     /// plane of each output slice's box along the depth, averaged in x and
-    /// y, at [`preview_strides`]. Never kept once the full volume is up.
+    /// y, at [`preview_strides`]. Never kept once the full volume is up,
+    /// nor among the document's kept volumes ([`crate::volumecache`]).
     Preview,
     /// The volume the view is planned to show: every source voxel of each
     /// box averaged, at the generation's strides.
@@ -1685,30 +1758,39 @@ fn add_runs<const S: usize, T: Copy>(out_row: &mut [f32], row: &[T], unit: impl 
 }
 
 /// The background volume builder: a `LatestWorker` ([`crate::worker`]) keyed
-/// by `(generation, time)`.
+/// by `(generation, time, level)`.
 ///
 /// A newer request cancels the build in progress at its next plane (see
 /// [`build_volume`]), and dropping the builder — closing the file, opening
 /// another — does the same, so the thread lets go of the stack and its
 /// half-built volume one plane after it is dropped rather than when the build
-/// would have finished. A finished volume nobody took is dropped before the
-/// next build starts (`Unclaimed::Discard`): one builder never holds two.
+/// would have finished. A full volume it finishes is kept in the document's
+/// kept volumes ([`crate::volumecache`]) before it is published, so one the
+/// view has stopped waiting for, of a timepoint the movie has played on
+/// from, is there when its timepoint comes back. What is published is a
+/// second handle on it, dropped before the next build starts
+/// (`Unclaimed::Discard`) where nobody took it: one builder never holds two
+/// volumes of its own.
 ///
 /// `new` returns `None` when the thread cannot start, and always without the
 /// `threads` feature; the view then steps a [`VolumeBuild`] itself, a share
 /// of it a sync.
-pub(crate) struct VolumeBuilder(LatestWorker<BuildKey, VolumePlan, Result<BuiltVolume, String>>);
+pub(crate) struct VolumeBuilder(LatestWorker<BuildKey, VolumePlan, Result<Landed, String>>);
 
 impl VolumeBuilder {
     /// Spawn a worker over `stack` — the window's own, shared, so a stack held
     /// in memory (a plugin's result, an import, every file in a browser) gets
-    /// one as well as a mapped file does. Returns `None` if the thread fails
-    /// to spawn — callers then build on their own thread instead.
-    pub(crate) fn new(stack: Arc<TiffStack>) -> Option<Self> {
+    /// one as well as a mapped file does — that keeps the full volumes it
+    /// builds in `kept`, while that is there: the builder does not keep it.
+    /// Returns `None` if the thread fails to spawn — callers then build on
+    /// their own thread instead.
+    pub(crate) fn new(stack: Arc<TiffStack>, kept: &VolumeCache) -> Option<Self> {
+        let kept = kept.weak();
         // A failed build is published with the reason, for the view to say
         // and not ask again; a cancelled one is not published at all.
-        let build = move |_: &BuildKey, plan: VolumePlan, cancel: &CancelToken| {
-            build_volume(&stack, &plan, cancel).ok()
+        let build = move |key: &BuildKey, plan: VolumePlan, cancel: &CancelToken| {
+            let built = build_volume(&stack, &plan, cancel).ok()?;
+            Some(built.map(|built| kept.deposit(*key, built, plan.timepoints())))
         };
         LatestWorker::spawn("fasttiff-volume", Unclaimed::Discard, build).map(VolumeBuilder)
     }
@@ -1725,8 +1807,23 @@ impl VolumeBuilder {
     /// Take the finished build iff it matches `key`; otherwise leave the
     /// slot untouched (a newer build will replace it) and return `None`. The
     /// `Result` is the build's own: the volume, or why there is none.
-    pub(crate) fn take_matching(&self, key: BuildKey) -> Option<Result<BuiltVolume, String>> {
+    pub(crate) fn take_matching(&self, key: BuildKey) -> Option<Result<Landed, String>> {
         self.0.take_if(|asked| *asked == key)
+    }
+
+    /// Stop the build asked for last, running or waiting, unless `spare`
+    /// says it is worth finishing: for one nothing will show. A build that
+    /// has finished is left to be taken. `spare` is asked only where a build
+    /// is running or waiting, and off the worker's lock.
+    pub(crate) fn cancel_unless(&self, spare: impl FnOnce(&BuildKey) -> bool) {
+        self.0.cancel_unless(spare);
+    }
+
+    /// Whether a build is running or waiting to: for tests that wait for
+    /// the builder to be done.
+    #[cfg(all(test, feature = "threads"))]
+    pub(crate) fn busy(&self) -> bool {
+        self.0.busy()
     }
 }
 

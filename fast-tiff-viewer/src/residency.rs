@@ -26,7 +26,7 @@
 //! |---|---|
 //! | the frame | the frame's pixels, the overview and the window asked for (each of one frame) |
 //! | which channels are on ([`Revision::enabled`]) | the same three: each is made of the channels that were on |
-//! | the channel layout ([`Revision::layout`]) | everything: the pixels and the window they were cut to, the LUTs, the overview, the window asked for, and the volume, whose GPU memory goes back, with the build of it under way on this thread, the upload of it under way, and the record of a build that failed |
+//! | the channel layout ([`Revision::layout`]) | everything: the pixels and the window they were cut to, the LUTs, the overview, the window asked for, and the volume, whose GPU memory goes back, with the build of it under way on this thread, the upload of it under way, the record of a build that failed, and, with the generation it moves, the volumes the document kept of the layout before ([`crate::volumecache`]) |
 //! | the LUTs | the LUTs |
 //!
 //! A contrast window moves nothing: it goes to the shader with every frame.
@@ -35,6 +35,8 @@
 //! build of another timepoint under way on this thread is the sync's to
 //! settle: replaced by the build of the timepoint on show, or finished first
 //! while the movie plays, and let go of once the timepoint on show is up.
+//! Nor are the full volumes the document keeps a timepoint each: they are
+//! of the volume's generation, and stay while it does.
 //!
 //! What this replaced was a flag at every site that could change the model,
 //! each resetting its own subset; a site that forgot showed a stale texture
@@ -415,7 +417,8 @@ pub(crate) struct VolumeResidency {
     /// again — another layout, or a smaller rebuild after the GPU ran out of
     /// memory — so an in-flight build for an older one is recognized as stale
     /// and ignored, and cancelled by the next request, which carries the new
-    /// one.
+    /// one. The document's kept volumes ([`crate::volumecache`]) are of one
+    /// generation, and let go of when it moves.
     pub(crate) generation: u64,
     /// Which timepoint the uploaded volume holds (`Some(frame_index)` in the
     /// 4D case, else `Some(0)`); `None` means no volume is uploaded yet, so a
@@ -446,7 +449,8 @@ pub(crate) struct VolumeResidency {
     /// ([`uploading`](Self::uploading)), held until the renderer has let go
     /// of its part of them, which the sync that gives it back does: the last
     /// to let go of a large one frees it, some tens of milliseconds of the
-    /// thread that does (see `sync::let_go`), so that is not the renderer's.
+    /// thread that does (see [`let_go`](crate::volume::let_go)), so that is
+    /// not the renderer's.
     pub(crate) given_up: Vec<Arc<PackedVolume>>,
     /// The `(generation, time, level)` being built, on the background
     /// builder or on this thread ([`inline`](Self::inline)), so a frontend
@@ -458,12 +462,24 @@ pub(crate) struct VolumeResidency {
     /// kept from one sync to the next. Dropped with the generation it is of,
     /// for the build of another timepoint come on show unless the movie is
     /// playing, and when the timepoint on show is up unless the movie is
-    /// playing on to its own (see `sync::step_inline`).
+    /// playing on to its own (see `sync::step_inline`), or when a volume
+    /// kept lands in its place and it is not worth finishing (see
+    /// `sync::kept_volume`).
     pub(crate) inline: Option<InlineBuild>,
     /// The timepoint whose build failed, said in a notice and not asked for
     /// again on every frame while it is on show; `None` until one does, once
     /// another timepoint is on show, and from the next generation.
     pub(crate) failed: Option<usize>,
+    /// The `(generation, time)` last looked for among the document's kept
+    /// volumes ([`crate::volumecache`]) and not found, so that it is not
+    /// looked for again at every sync while its build is under way: one
+    /// look a timepoint come on show. `None` again when a volume lands, so a
+    /// timepoint whose volume is given back while it stays on show is looked
+    /// for again, and at every sync that wants nothing built (the timepoint
+    /// on show up, being handed over, or failed), so one left before its
+    /// build landed, which the thread may finish and keep meanwhile, is
+    /// looked for again when it is back.
+    pub(crate) kept_missed: Option<(u64, usize)>,
     /// The budget and the reduction worked out for the current generation,
     /// before its first build was asked for: every timepoint of a 4D stack is
     /// built with these strides, so at the same size, and what the view will
@@ -532,6 +548,11 @@ pub(crate) struct InlineBuild {
     /// The `(generation, time, level)` it is a build of.
     pub(crate) key: BuildKey,
     pub(crate) build: VolumeBuild,
+    /// A volume of a timepoint after it, found among the document's kept
+    /// volumes, was shown while it was under way: it is finished for the
+    /// kept volumes, and shown only if its own timepoint is on show by
+    /// then, never after the newer one (see `sync::kept_volume`).
+    pub(crate) overtaken: bool,
 }
 
 impl std::fmt::Debug for InlineBuild {
@@ -588,6 +609,7 @@ impl Default for VolumeResidency {
             requested: None,
             inline: None,
             failed: None,
+            kept_missed: None,
             planned: None,
             uploaded_dims: None,
             uploaded_bytes: 0,
@@ -644,8 +666,9 @@ impl VolumeResidency {
 
     /// The renderer has given the volume back, the one being handed over
     /// too, while the plan stands: the 2D view needed its memory (see
-    /// `sync::size_image`). Nothing of it is up; the 3D view builds it
-    /// again, to the same plan, when it comes back.
+    /// `sync::size_image`). Nothing of it is up; the 3D view takes it from
+    /// the document's kept volumes when it comes back, or, where it is not
+    /// kept, builds it again, to the same plan.
     pub(crate) fn volume_given_back(&mut self) {
         self.give_up_upload();
         self.uploaded_generation = None;

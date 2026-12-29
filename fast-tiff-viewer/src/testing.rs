@@ -62,6 +62,24 @@ pub fn planes_decoded(viewer: &crate::Viewer) -> u64 {
 
 pub use crate::planecache::PlaneCacheStats;
 
+/// How the kept volumes of `viewer`'s document have been used since the
+/// document opened: what the 3D view looked for and found among them, what
+/// the builds kept, and what was let go of. The 3D view keeps the full
+/// volumes it builds, per timepoint, so that a timepoint of a 4D stack come
+/// back on show is not built again.
+pub fn kept_volume_stats(viewer: &crate::Viewer) -> Option<KeptVolumeStats> {
+    Some(viewer.document.as_ref()?.services.volumes.stats())
+}
+
+/// The timepoint whose volume the renderer holds for `viewer`'s 3D view,
+/// whole or a preview of it; `None` while it holds none. A bench counts
+/// the volumes shown while a 4D stack plays by it.
+pub fn volume_timepoint(viewer: &crate::Viewer) -> Option<usize> {
+    viewer.residency.volume.built_frame
+}
+
+pub use crate::volumecache::KeptVolumeStats;
+
 /// Give the channels of `doc` these LUTs, in order, as a reinterpretation of
 /// its channels does. A frontend picks a LUT from the presets; the PNG
 /// exporter's tests need one of their own — pure green, say — to show that
