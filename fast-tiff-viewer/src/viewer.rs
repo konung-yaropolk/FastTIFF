@@ -16,6 +16,7 @@ use crate::dimensions::{apply_dimension_override, shape_note};
 use crate::document::{Document, DocumentMut, Services};
 use crate::frame::Pose;
 use crate::notice::{Notice, NoticeKind, Notices};
+use crate::planecache::Pace;
 use crate::residency::Residency;
 use crate::roi::Roi;
 use fast_tiff_lib::budget::MemoryBudget;
@@ -159,6 +160,17 @@ impl Playback {
     /// the frame being scrubbed to and the next one along.
     pub fn set_scrubbing(&mut self, held: bool) {
         self.scrubbing = held;
+    }
+
+    /// The movie's pace, for the plane cache ([`Pace::keeping`]): its frame
+    /// interval while it plays (not while the scrubber holds it, which
+    /// suspends it), and the smoothed demand.
+    pub(crate) fn pace(&self) -> Pace {
+        let playing = self.playing && !self.scrubbing;
+        Pace {
+            interval: playing.then(|| std::time::Duration::from_secs_f64(1.0 / self.fps.max(0.1))),
+            demand: self.demand_ema,
+        }
     }
 
     /// Restart the clock, so the first tick after resuming doesn't jump by
@@ -379,16 +391,18 @@ impl Viewer {
     }
 
     /// Let the caches here hold `bytes` between them, whichever document is
-    /// open: what is kept in memory only to save decoding it again. The
-    /// decoded bands of a frame too large for one texture are the one so far;
-    /// the pictures on screen, a volume being built and a file held in memory
-    /// are not caches, and are not counted.
+    /// open: what is kept in memory only to save decoding it again. Those are
+    /// the decoded bands of a frame too large for one texture, and the
+    /// decoded planes of frames shown and left, so that going back to one
+    /// does not decode it again: what the bands' shares leave, up to a GiB,
+    /// half that in a browser. The pictures on screen, a volume being built
+    /// and a file held in memory are not caches, and are not counted.
     ///
     /// For the frontend to set, which knows the machine: a browser tab has a
     /// heap of 4 GiB at most whatever the computer has. Until it does there is
     /// no total, and each cache keeps as much as it has a use for. Each also
     /// keeps no more than that, so a generous figure costs nothing. A smaller
-    /// one than is held takes effect as each cache is next used.
+    /// one than is held takes effect at the next sync.
     pub fn set_memory_budget(&mut self, bytes: u64) {
         self.memory.set_total(bytes);
     }

@@ -146,6 +146,7 @@ fn plan() -> VolumePlan {
         format: scivis_render::pack::TexelFormat::Unorm8,
         strides: (1, 1, 1),
         level: Level::Full,
+        planes: None,
     }
 }
 
@@ -911,6 +912,67 @@ fn a_build_counts_the_ifds_it_reads_and_the_bytes_it_decodes() {
     let rgb = WriterOptions::new(w, h, SampleType::U8).samples_per_pixel(3);
     let (_, counts, _) = stats_of(rgb, depth, plane * 3, usize::MAX);
     assert_eq!(counts, (depth, depth * 3 * plane as u64, 0));
+}
+
+/// A full build of a compressed stack reads the planes the 2D view kept in
+/// the plane cache from there, decoding only the rest, and packs the volume
+/// it packs reading every plane, to the bit. It keeps nothing there, and
+/// leaves what is there as it was.
+#[test]
+fn a_build_reads_the_planes_the_view_kept_and_keeps_none() {
+    use crate::planecache::PlaneKey;
+    use crate::prefetch::{build_jobs, decode_jobs};
+    use fast_tiff_lib::{Compression, SampleType, StackMetaWrite, TiffWriter, WriterOptions};
+    let (w, h, depth) = (16u32, 8u32, 6usize);
+    let caps = scivis_render::VolumeCaps {
+        max_3d_size: 2048,
+        unorm16: true,
+        float32: true,
+        half_floats: false,
+    };
+    let opts = WriterOptions::new(w, h, SampleType::U16)
+        .metadata(StackMetaWrite::new(2, 1))
+        .compression(Compression::Lzw);
+    let mut writer = TiffWriter::new(std::io::Cursor::new(Vec::new()), opts).unwrap();
+    for p in 0..2 * depth as u32 {
+        let plane: Vec<u16> = (0..w * h).map(|i| (p * 1000 + i * 7) as u16).collect();
+        writer.write_frame_u16(&plane).unwrap();
+    }
+    let bytes = writer.finish().unwrap().into_inner();
+    let doc = crate::Document::from_bytes(bytes, "stack.tif".into(), false).unwrap();
+
+    // Frames 1 and 4 shown and left: both channels of each kept.
+    let cache = &doc.services.planes;
+    let layout = doc.display.revision().layout;
+    for t in [1, 4] {
+        let jobs = build_jobs(&doc, t, &[true; MAX_CHANNELS]);
+        let (mut bufs, mut scratch) = (ChannelBufs::default(), ReadScratch::default());
+        decode_jobs(&doc.tiff, &jobs, None, &mut bufs, &mut scratch).expect("decoded");
+        for job in &jobs {
+            let back = cache.keep(PlaneKey::of(layout, job), bufs.take(job.channel));
+            assert!(back.is_none(), "room for it");
+        }
+    }
+    let held = (cache.len(), cache.stats().kept);
+    let kept = 4 * (w * h) as u64 * 2;
+
+    let read = plan_of(&doc, caps, usize::MAX, 0);
+    let mut from_the_file = read.clone();
+    from_the_file.planes = None;
+    let build = |plan: &VolumePlan| {
+        build_volume(&doc.tiff, plan, &CancelToken::never())
+            .expect("not cancelled")
+            .expect("built")
+    };
+    let want = build(&from_the_file);
+    let got = build(&read);
+    assert_same_bits(&got.packed, &want.packed, "kept planes");
+    let all = want.stats.bytes_decoded;
+    assert_eq!(want.stats.bytes_kept, 0);
+    assert_eq!(got.stats.bytes_kept, kept);
+    assert_eq!(got.stats.bytes_decoded, all - kept);
+    assert_eq!(got.stats.ifd_reads, want.stats.ifd_reads - 4);
+    assert_eq!((cache.len(), cache.stats().kept), held, "nothing kept");
 }
 
 #[test]

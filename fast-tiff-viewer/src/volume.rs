@@ -79,7 +79,8 @@
 //! its slices across cores, and a volume is the same to the bit whichever way
 //! it was built.
 
-use crate::prefetch::{decode_jobs, ChannelBufs, ChannelJob, ReadScratch, Samples};
+use crate::planecache::LayoutPlanes;
+use crate::prefetch::{decode_having, decode_jobs, ChannelBufs, ChannelJob, ReadScratch, Samples};
 use crate::units::SampleUnits;
 use crate::worker::{CancelToken, Cancelled, LatestWorker, Unclaimed};
 use fast_tiff_lib::{Compression, Crop, TiffStack};
@@ -143,6 +144,10 @@ pub struct BuildStats {
     /// Bytes of samples borrowed where they lie in the file, rather than
     /// decoded: read off it lazily, as they are averaged and encoded.
     pub bytes_borrowed: u64,
+    /// Bytes of samples the 2D view had decoded already, read from the
+    /// document's plane cache rather than from the file. Their IFDs are not
+    /// read, and not counted in [`ifd_reads`](Self::ifd_reads).
+    pub bytes_kept: u64,
     /// Where the time went; `None` in a browser, where there is no clock to
     /// read (`std::time::Instant::now` panics on `wasm32-unknown-unknown`).
     pub phases: Option<Phases>,
@@ -251,6 +256,10 @@ pub(crate) struct VolumePlan {
     pub strides: (u32, u32, u32),
     /// The full volume, or a preview of it.
     pub level: Level,
+    /// The document's plane cache, under the channel layout the plan is of:
+    /// a plane of a full build the 2D view decoded already is read from
+    /// there. Nothing is kept there by a build. `None` reads every plane.
+    pub planes: Option<LayoutPlanes>,
 }
 
 /// Which pass over a stack a volume build is: see [the module
@@ -604,6 +613,9 @@ struct Shape {
     /// The strips a preview decodes of each plane, when it reads only some
     /// of them; `None` when it reads all of every plane.
     sampled: Option<SampledRows>,
+    /// Where a whole plane the 2D view decoded already is read from
+    /// ([`VolumePlan::planes`]).
+    planes: Option<LayoutPlanes>,
 }
 
 /// The strips of each plane a preview decodes: the first of each output
@@ -711,6 +723,7 @@ impl VolumeBuild {
             read_cost: samples.div_ceil(UNIT_SAMPLES).max(1),
             one_plane_a_slice: preview,
             sampled,
+            planes: plan.planes.clone(),
             layout,
         };
         Ok(VolumeBuild {
@@ -795,6 +808,7 @@ impl VolumeBuild {
             ifd_reads: tally.ifd_reads,
             bytes_decoded: tally.bytes_decoded,
             bytes_borrowed: tally.bytes_borrowed,
+            bytes_kept: tally.bytes_kept,
             phases: Lap::CLOCKED.then_some(Phases {
                 decode: tally.decode,
                 reduce_encode: tally.reduce_encode,
@@ -1129,12 +1143,16 @@ pub(crate) fn build_volume(
     }
 }
 
-/// How many IFDs `jobs` read: one per distinct IFD, as [`decode_jobs`] reads
-/// the planes of one together.
-fn ifds(jobs: &[ChannelJob]) -> u64 {
-    jobs.iter()
+/// How many IFDs the jobs of `jobs` that `read` selects (by index) read: one
+/// per distinct IFD, as [`decode_jobs`] reads the planes of one together.
+fn ifds(jobs: &[ChannelJob], read: impl Fn(usize) -> bool) -> u64 {
+    let read: Vec<&ChannelJob> = (0..jobs.len())
+        .filter(|&i| read(i))
+        .map(|i| &jobs[i])
+        .collect();
+    read.iter()
         .enumerate()
-        .filter(|&(i, job)| !jobs[..i].iter().any(|j| j.ifd_idx == job.ifd_idx))
+        .filter(|&(i, job)| !read[..i].iter().any(|j| j.ifd_idx == job.ifd_idx))
         .count() as u64
 }
 
@@ -1145,6 +1163,7 @@ struct Tally {
     ifd_reads: u64,
     bytes_decoded: u64,
     bytes_borrowed: u64,
+    bytes_kept: u64,
     decode: std::time::Duration,
     reduce_encode: std::time::Duration,
 }
@@ -1156,6 +1175,7 @@ impl std::ops::Add for Tally {
             ifd_reads: self.ifd_reads + other.ifd_reads,
             bytes_decoded: self.bytes_decoded + other.bytes_decoded,
             bytes_borrowed: self.bytes_borrowed + other.bytes_borrowed,
+            bytes_kept: self.bytes_kept + other.bytes_kept,
             decode: self.decode + other.decode,
             reduce_encode: self.reduce_encode + other.reduce_encode,
         }
@@ -1360,9 +1380,17 @@ impl SliceWork {
         // are decoded into this worker's buffers, which the planes before
         // left the right size. A borrowed plane is not touched until it is
         // encoded or averaged below, so the file's pages behind it are read
-        // in that lap, not this one.
+        // in that lap, not this one. A whole plane the 2D view decoded
+        // already is read from the plane cache, and not decoded again.
         let crop = shape.sampled.as_ref().map(|rows| &rows.crop);
-        let planes = decode_jobs(tiff, jobs, crop, bufs, scratch)?;
+        let have = match (&shape.planes, crop) {
+            (Some(planes), None) => planes.have(jobs),
+            _ => None,
+        };
+        let planes = match have {
+            Some(have) => decode_having(tiff, jobs, have, bufs, scratch)?,
+            None => decode_jobs(tiff, jobs, crop, bufs, scratch)?,
+        };
         if let Some(rows) = &shape.sampled {
             // Every plane is cut as the first was planned on: one that is
             // stored otherwise would be averaged out of line.
@@ -1374,9 +1402,10 @@ impl SliceWork {
             );
         }
         tally.decode += lap.lap();
-        tally.ifd_reads += ifds(jobs);
+        tally.ifd_reads += ifds(jobs, |i| !planes.kept(i));
         tally.bytes_decoded += planes.decoded_bytes(bufs) as u64;
         tally.bytes_borrowed += planes.borrowed_bytes() as u64;
+        tally.bytes_kept += planes.kept_bytes() as u64;
         let mut out = SliceOut {
             layout: &shape.layout,
             slabs,

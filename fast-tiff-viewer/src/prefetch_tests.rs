@@ -654,7 +654,7 @@ fn the_read_ahead_decodes_into_the_buffers_handed_back() {
     p.request(REV, 0, vec![job()], None, NO_RANGES);
     let first = take(0);
     let at = ptr(&first);
-    p.recycle(first);
+    p.recycle(first, None);
     for frame in 1..4 {
         p.request(REV, frame, vec![job()], None, NO_RANGES);
         let next = take(frame);
@@ -663,7 +663,7 @@ fn the_read_ahead_decodes_into_the_buffers_handed_back() {
             at,
             "frame {frame} was decoded into a fresh buffer"
         );
-        p.recycle(next);
+        p.recycle(next, None);
     }
     // Not handed back, the next frame cannot be decoded into it.
     p.request(REV, 9, vec![job()], None, NO_RANGES);

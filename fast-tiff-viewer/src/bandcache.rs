@@ -243,6 +243,14 @@ impl BandCache {
         self.evict();
     }
 
+    /// Drop least-recently-used bands until what is held is within the
+    /// account again: for a limit that has come down since the last band
+    /// was kept, when another cache opened an account of its own or the
+    /// total was lowered.
+    pub(crate) fn trim(&mut self) {
+        self.evict();
+    }
+
     /// Drop least-recently-used bands until the total is back within budget.
     fn evict(&mut self) {
         let Some(account) = &self.account else {

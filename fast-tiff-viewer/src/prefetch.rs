@@ -62,6 +62,7 @@
 use crate::display::Revision;
 use crate::document::{Document, Window};
 use crate::histogram::{Binning, Histogram};
+use crate::planecache::{DecodeTimer, PlaneCache, PlaneKey};
 use crate::worker::{CancelToken, LatestWorker, Unclaimed};
 use fast_tiff_lib::units::{CmykRgb16, CmykRgb8, Display, File, Stored, Units};
 use fast_tiff_lib::{ByteOrder, Coverage, Crop, DecodeScratch, Frame, Pixels, TiffStack};
@@ -251,24 +252,65 @@ impl ReadScratch {
 
 /// What [`decode_jobs`] produced, per job in `jobs` order: the file's own
 /// samples where a channel borrowed them, and otherwise that channel's
-/// buffer, which the read filled.
+/// buffer, which the read filled. A read through the plane cache
+/// ([`decode_having`]) also has planes it found there, or in the buffers
+/// already.
 ///
 /// Borrows the stack, never the buffers, so it can be kept beside them — the
 /// copy keeps one band of each of several IFDs at once.
 pub(crate) struct Planes<'a> {
-    /// Each job's display channel, and its samples when they are the file's.
-    got: Vec<(usize, Option<Samples<'a>>)>,
+    /// Each job's display channel, and where its samples are.
+    got: Vec<(usize, Got<'a>)>,
     /// What part of the frame a crop covers; `None` for a whole frame.
     pub(crate) coverage: Option<Coverage>,
     /// How many rows each plane holds: the frame's height, or the crop's.
     pub(crate) height: u32,
 }
 
+/// Where one job's samples are, as a read left them.
+enum Got<'a> {
+    /// Decoded by this read into the job's channel's buffer.
+    Decoded,
+    /// In the job's channel's buffer already, decoded by an earlier read.
+    Held,
+    /// The file's own, borrowed.
+    File(Samples<'a>),
+    /// A plane the cache kept ([`crate::planecache`]).
+    Kept(Arc<Decoded>),
+}
+
 impl Planes<'_> {
     /// Job `i`'s samples, with `bufs` the buffers the decode was given.
     pub(crate) fn view<'s>(&'s self, i: usize, bufs: &'s ChannelBufs) -> Samples<'s> {
-        let (channel, file) = self.got[i];
-        file.unwrap_or_else(|| bufs.view(channel))
+        let (channel, got) = &self.got[i];
+        match got {
+            Got::Decoded | Got::Held => bufs.view(*channel),
+            Got::File(samples) => *samples,
+            Got::Kept(plane) => plane.view(),
+        }
+    }
+
+    /// Whether job `i`'s samples are a plane the cache kept.
+    pub(crate) fn kept(&self, i: usize) -> bool {
+        matches!(self.got[i].1, Got::Kept(_))
+    }
+
+    /// The bytes of samples found in the plane cache rather than read.
+    pub(crate) fn kept_bytes(&self) -> usize {
+        self.got
+            .iter()
+            .filter_map(|(_, got)| match got {
+                Got::Kept(plane) => Some(plane.bytes()),
+                _ => None,
+            })
+            .sum()
+    }
+
+    /// Whether this read decoded job `i`'s samples into its buffer: neither
+    /// borrowed them from the file nor found them decoded already. What a
+    /// buffer has to hold for its plane to be worth keeping.
+    pub(crate) fn decoded(&self, i: usize) -> bool {
+        matches!(self.got[i].1, Got::Decoded)
     }
 
     /// Every job's samples, in `jobs` order.
@@ -282,15 +324,15 @@ impl Planes<'_> {
     /// Whether job `i`'s samples are the file's own, borrowed.
     #[cfg(test)]
     pub(crate) fn is_file(&self, i: usize) -> bool {
-        self.got[i].1.is_some()
+        matches!(self.got[i].1, Got::File(_))
     }
 
     /// The bytes of samples the read decoded into `bufs`, the buffers it was
-    /// given: every job's but those borrowed from the file.
+    /// given: every job's but those borrowed from the file or found decoded.
     pub(crate) fn decoded_bytes(&self, bufs: &ChannelBufs) -> usize {
         self.got
             .iter()
-            .filter(|(_, file)| file.is_none())
+            .filter(|(_, got)| matches!(got, Got::Decoded))
             .map(|&(channel, _)| bufs.get(channel).bytes())
             .sum()
     }
@@ -301,18 +343,22 @@ impl Planes<'_> {
     pub(crate) fn borrowed_bytes(&self) -> usize {
         self.got
             .iter()
-            .filter_map(|&(_, file)| file)
-            .map(Samples::bytes)
+            .filter_map(|(_, got)| match got {
+                Got::File(samples) => Some(samples.bytes()),
+                _ => None,
+            })
             .sum()
     }
 
     /// Make every job's buffer hold its samples, copying the ones borrowed
-    /// from the file into theirs: for a result that outlives the frame — a
-    /// read-ahead, a cached band.
+    /// from the file, or kept by the cache, into theirs: for a result that
+    /// outlives the frame — a read-ahead, a cached band.
     pub(crate) fn own(&self, bufs: &mut ChannelBufs) {
-        for &(channel, file) in &self.got {
-            if let Some(samples) = file {
-                bufs.slot(channel).copy_from(samples);
+        for (channel, got) in &self.got {
+            match got {
+                Got::File(samples) => bufs.slot(*channel).copy_from(*samples),
+                Got::Kept(plane) => bufs.slot(*channel).copy_from(plane.view()),
+                Got::Decoded | Got::Held => {}
             }
         }
     }
@@ -434,7 +480,7 @@ fn read_planes<'a, U>(
     wanted: &[(usize, usize)],
     channels: &[usize],
     bufs: &mut ChannelBufs,
-    got: &mut [(usize, Option<Samples<'a>>)],
+    got: &mut [(usize, Got<'a>)],
     scratch: &mut ReadScratch,
 ) -> anyhow::Result<()>
 where
@@ -450,7 +496,7 @@ where
     let mut rest: Vec<(usize, usize)> = Vec::with_capacity(wanted.len());
     for &(job, plane) in wanted {
         match frame.borrowed(units, plane) {
-            Some(Pixels::Borrowed(file)) => got[job].1 = Some(U::Sample::samples(file)),
+            Some(Pixels::Borrowed(file)) => got[job].1 = Got::File(U::Sample::samples(file)),
             _ => rest.push((job, plane)),
         }
     }
@@ -618,6 +664,70 @@ pub(crate) fn decode_jobs<'a>(
     decode_frames(&frames, jobs, coverage, bufs, scratch)
 }
 
+/// Where one job of a read through the plane cache stands before the read
+/// ([`decode_having`]).
+pub(crate) enum Have {
+    /// Neither decoded already nor kept: it is read.
+    Nothing,
+    /// Decoded into its channel's buffer by an earlier read, which still
+    /// holds it.
+    Held,
+    /// Kept by the cache ([`crate::planecache`]).
+    Kept(Arc<Decoded>),
+}
+
+/// [`decode_jobs`] of the whole frame for the jobs `have` (one each, in
+/// order) has nothing for, and the planes it has for the rest: what a reader
+/// that looks a frame's planes up in the cache first gets. With nothing for
+/// any job, it is `decode_jobs` itself.
+pub(crate) fn decode_having<'a>(
+    tiff: &'a TiffStack,
+    jobs: &[ChannelJob],
+    have: Vec<Have>,
+    bufs: &mut ChannelBufs,
+    scratch: &mut ReadScratch,
+) -> anyhow::Result<Planes<'a>> {
+    debug_assert_eq!(have.len(), jobs.len(), "one for each job");
+    if have.iter().all(|h| matches!(h, Have::Nothing)) {
+        return decode_jobs(tiff, jobs, None, bufs, scratch);
+    }
+    let unread: Vec<ChannelJob> = jobs
+        .iter()
+        .zip(&have)
+        .filter(|(_, h)| matches!(h, Have::Nothing))
+        .map(|(job, _)| job.clone())
+        .collect();
+    let read = match unread.is_empty() {
+        true => None,
+        false => Some(decode_jobs(tiff, &unread, None, bufs, scratch)?),
+    };
+    let height = match &read {
+        Some(read) => read.height,
+        None => jobs.first().map_or(0, |job| job.height),
+    };
+    let mut fresh = read.map(|read| read.got.into_iter());
+    let got = jobs
+        .iter()
+        .zip(have)
+        .map(|(job, have)| {
+            let got = match have {
+                Have::Nothing => {
+                    let next = fresh.as_mut().and_then(Iterator::next);
+                    next.expect("one read for each job with nothing").1
+                }
+                Have::Held => Got::Held,
+                Have::Kept(plane) => Got::Kept(plane),
+            };
+            (job.channel, got)
+        })
+        .collect();
+    Ok(Planes {
+        got,
+        coverage: None,
+        height,
+    })
+}
+
 fn decode_frames<'a>(
     frames: &[(usize, Frame<'a>)],
     jobs: &[ChannelJob],
@@ -633,8 +743,7 @@ fn decode_frames<'a>(
             .1
     };
     let height = jobs.first().map_or(0, |j| frame_of(j).info().height);
-    let mut got: Vec<(usize, Option<Samples<'a>>)> =
-        jobs.iter().map(|j| (j.channel, None)).collect();
+    let mut got: Vec<(usize, Got<'a>)> = jobs.iter().map(|j| (j.channel, Got::Decoded)).collect();
     let channels: Vec<usize> = jobs.iter().map(|j| j.channel).collect();
 
     // Batched: every job is a plane of one IFD with one kind.
@@ -667,9 +776,12 @@ fn decode_frames<'a>(
         let frame = frame_of(job);
         let (reading, plane) = reading(job, frame)?;
         let buf = bufs.slot(job.channel);
-        got[i].1 = with_units!(reading, units => read_one(
+        let file = with_units!(reading, units => read_one(
             frame, units, plane, buf, &mut scratch.decode
         ))?;
+        if let Some(samples) = file {
+            got[i].1 = Got::File(samples);
+        }
     }
     Ok(Planes {
         got,
@@ -782,6 +894,10 @@ pub(crate) struct DecodedChannel {
     pub height: u32,
     pub kind: ChannelKind,
     pub data: Decoded,
+    /// Whether `data` had to be decoded: not a copy of a plane the file
+    /// holds as it is. What makes it worth keeping once it has been shown
+    /// ([`Prefetcher::recycle`]).
+    pub decoded: bool,
     /// The finite range of `data`, folded by the worker while it held the
     /// plane, when the request asked for it ([`Request::ranges`]): `Some`
     /// once folded, `Some(None)` when no value of the plane is finite, so
@@ -816,6 +932,11 @@ pub(crate) struct PrefetchResult {
     /// exactly as the interface thread would have binned the same planes
     /// (see [`crate::histogram`]).
     pub histograms: Vec<Histogram>,
+    /// How long the worker took over the frame, its decode, folding and
+    /// binning: what says whether its next decode has the time to spare for
+    /// a fresh buffer ([`Pace::keeping`](crate::planecache::Pace::keeping)).
+    /// `None` for a frame read in place, and where there is no clock.
+    pub took: Option<std::time::Duration>,
 }
 
 /// What a read-ahead is asked for by: the display revision and the frame.
@@ -940,15 +1061,33 @@ impl Prefetcher {
     /// so the worker decodes a later frame into the same buffers rather than
     /// into fresh ones. Kept for at most [`FREE_FRAMES`] frames; any more are
     /// let go, as is a frame read in place, which holds none.
-    pub(crate) fn recycle(&self, result: PrefetchResult) {
+    ///
+    /// With `keep`, a plane cache and the key of each channel's plane, in
+    /// order, the planes that had to be decoded are kept there instead
+    /// ([`PlaneCache::keep`]), and the worker gets what the cache gives back
+    /// for each: the buffer of a plane it let go of to make room, the plane
+    /// itself where it was not kept, or none, and a fresh one is allocated.
+    /// While the worker's decode has no time to spare, the cache keeps a
+    /// plane only in exchange for one it lets go of, so the worker is never
+    /// left to allocate.
+    pub(crate) fn recycle(&self, result: PrefetchResult, keep: Option<(&PlaneCache, &[PlaneKey])>) {
         if result.channels.is_empty() {
             return;
         }
         let mut bufs = ChannelBufs::default();
-        for ch in result.channels {
-            bufs.put(ch.channel, ch.data);
+        for (i, ch) in result.channels.into_iter().enumerate() {
+            let key = keep.and_then(|(cache, keys)| Some((cache, *keys.get(i)?)));
+            let buffer = match key {
+                Some((cache, key)) if ch.decoded => cache.keep(key, ch.data),
+                _ => Some(ch.data),
+            };
+            if let Some(buffer) = buffer {
+                bufs.put(ch.channel, buffer);
+            }
         }
-        give_back(&self.free, bufs);
+        if bufs.held_bytes() > 0 {
+            give_back(&self.free, bufs);
+        }
     }
 }
 
@@ -995,6 +1134,7 @@ fn read_ahead(
             channels: Vec::new(),
             folded,
             histograms: Vec::new(),
+            took: None,
         });
     }
     // Into the buffers of a frame already shown, when one has come back: the
@@ -1006,15 +1146,19 @@ fn read_ahead(
         .unwrap_or_default();
     // The step is the frame: a decode overtaken while it runs finishes, and
     // the worker then drops it unpublished.
-    match decode_jobs(stack, &req.jobs, None, &mut bufs, scratch) {
+    let timer = DecodeTimer::start();
+    let decoded: Vec<bool> = match decode_jobs(stack, &req.jobs, None, &mut bufs, scratch) {
         // A channel the file holds as it is (beside one that needed
         // decoding) is copied: the result outlives this frame's borrow.
-        Ok(planes) => planes.own(&mut bufs),
+        Ok(planes) => {
+            planes.own(&mut bufs);
+            (0..req.jobs.len()).map(|i| planes.decoded(i)).collect()
+        }
         Err(_) => {
             give_back(free, bufs);
             return None;
         }
-    }
+    };
     // Overtaken while it decoded: the worker would drop it unpublished, so
     // there is nothing to bin it for, and its buffers are the next frame's.
     if cancel.is_cancelled() {
@@ -1057,12 +1201,14 @@ fn read_ahead(
         .jobs
         .iter()
         .zip(ranges)
-        .map(|(job, range)| DecodedChannel {
+        .zip(decoded)
+        .map(|((job, range), decoded)| DecodedChannel {
             channel: job.channel,
             width: job.width,
             height: job.height,
             kind: job.kind,
             data: bufs.take(job.channel),
+            decoded,
             range,
         })
         .collect();
@@ -1072,6 +1218,7 @@ fn read_ahead(
         channels,
         folded: Vec::new(),
         histograms,
+        took: timer.took(),
     })
 }
 

@@ -117,6 +117,9 @@ mod frame;
 pub mod histogram;
 mod loader;
 mod notice;
+/// Decoded planes kept under the memory budget, so going back to a frame
+/// does not decode it again.
+mod planecache;
 /// Decoding one plane as `f32` in the file's own units. One definition, so the
 /// plugin host and anything else measuring pixels cannot disagree about what a
 /// sample is worth.

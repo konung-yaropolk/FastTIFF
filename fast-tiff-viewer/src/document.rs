@@ -14,6 +14,7 @@ use crate::channels::refresh_pseudocolor;
 use crate::dimensions::apply_resolved_dimensions_reporting;
 use crate::display::{ChannelLayout, Display, DisplayMut};
 use crate::loader::LoadStage;
+use crate::planecache::PlaneCache;
 use crate::prefetch::Prefetcher;
 pub use crate::units::{SampleUnits, Window};
 use crate::volume::VolumeBuilder;
@@ -209,6 +210,12 @@ pub(crate) struct Services {
     /// ([`BandCache::hold_layout`](crate::bandcache::BandCache::hold_layout)).
     /// See [`crate::bandcache`].
     pub(crate) bands: BandCache,
+    /// Decoded planes of frames left, so that going back to one does not
+    /// decode it again: kept by the views as they leave a frame, and looked
+    /// up by them, by the copy and by the volume build. Only planes that had
+    /// to be decoded: one borrowed from the file is never kept. See
+    /// [`crate::planecache`].
+    pub(crate) planes: PlaneCache,
     /// The histograms of the frame on screen; see [`Document::histograms`].
     pub(crate) histograms: crate::histogram::FrameHistograms,
 }
@@ -228,6 +235,7 @@ impl Services {
             window_worker: None,
             volume_builder: None,
             bands: BandCache::new(&memory),
+            planes: PlaneCache::new(&memory),
             histograms: Default::default(),
             memory,
         }
@@ -264,6 +272,19 @@ impl Services {
             }
         }
         self.window_worker.as_ref()
+    }
+
+    /// Hold every cache here to its account: for a limit that has come down
+    /// since it last kept anything, when another cache opened an account,
+    /// or the total was lowered. The 2D and 3D views do it at every sync,
+    /// so a cut is honoured by the next, whichever cache is in use: a lock
+    /// for each that holds anything, nothing for the others.
+    pub(crate) fn trim_caches(&mut self) {
+        self.planes.trim();
+        self.bands.trim();
+        if let Some(worker) = &self.window_worker {
+            worker.trim();
+        }
     }
 
     /// The volume builder over `tiff`, started if it is not running.

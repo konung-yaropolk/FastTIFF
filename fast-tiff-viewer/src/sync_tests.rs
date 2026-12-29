@@ -20,7 +20,7 @@ use crate::recorder::{Call, Recorder};
 use crate::roi::{Roi, VramShare};
 use crate::units::Window;
 use crate::{FrameInputs, Viewer};
-use fast_tiff_lib::{SampleType, StackMetaWrite, TiffWriter, WriterOptions};
+use fast_tiff_lib::{Compression, SampleType, StackMetaWrite, TiffWriter, WriterOptions};
 use scivis_render::budget::{Class, GpuLedger};
 use scivis_render::pack::{PackedVolume, TexelFormat, VolumeLayout};
 use scivis_render::uniforms::{ChannelParams, CompositeParams};
@@ -70,7 +70,21 @@ const FLOAT_RISE: f64 = 1000.0;
 /// `channels` channels by `slices` by `frames` of `ty` samples, `W` x `H`,
 /// in file order as ImageJ writes them: channels fastest, then slices.
 fn stack_of(ty: SampleType, channels: u32, slices: u32, frames: u32) -> Vec<u8> {
+    compressed_stack_of(ty, channels, slices, frames, Compression::None)
+}
+
+/// [`stack_of`]'s stack, its planes stored with `compression`: an LZW one's
+/// are decoded to be shown, where an uncompressed one's are borrowed from
+/// the file.
+fn compressed_stack_of(
+    ty: SampleType,
+    channels: u32,
+    slices: u32,
+    frames: u32,
+    compression: Compression,
+) -> Vec<u8> {
     let opts = WriterOptions::new(W, H, ty)
+        .compression(compression)
         .metadata(StackMetaWrite::new(channels as usize, slices as usize));
     let mut w = TiffWriter::new(std::io::Cursor::new(Vec::new()), opts).unwrap();
     let n = (W * H) as usize;
@@ -2979,9 +2993,11 @@ fn opened_lzw() -> Viewer {
 
 /// A volume the RAM it is built in reduces leaves the 2D textures, and the
 /// frame in them, where it keeps its detail beside them, but not what the
-/// 2D view holds on this side: the buffers the frame was decoded into, and
-/// the read-ahead's, go before it is planned again, so the RAM they held
-/// counts free. The way back to the 2D view uploads nothing.
+/// 2D view holds on this side: the buffers the frame was decoded into, the
+/// read-ahead's, and the planes of the frames left that the plane cache
+/// kept, go before it is planned again, so the RAM they held counts free.
+/// They are dropped, not handed to the plane cache, which holds nothing
+/// after. The way back to the 2D view uploads nothing.
 #[test]
 fn a_volume_reduced_for_ram_has_the_2d_views_buffers_given_back_not_its_textures() {
     let mut viewer = opened_lzw();
@@ -2990,9 +3006,15 @@ fn a_volume_reduced_for_ram_has_the_2d_views_buffers_given_back_not_its_textures
         ..Default::default()
     };
     let inputs = FrameInputs::default();
-    viewer.sync(&mut r, &inputs);
+    // Frames left keep their planes; the one shown is in the buffers.
+    for t in [1, 2, 0] {
+        viewer.document_mut().unwrap().set_frame(t);
+        viewer.sync(&mut r, &inputs);
+    }
     assert_eq!(r.ledger.used(Class::Frame2d), FRAME);
     assert!(viewer.residency.decode.held_bytes() >= FRAME as usize);
+    let kept = plane_cache(&viewer).used();
+    assert_eq!(kept, 2 * FRAME, "frames 1 and 2 kept");
     // Half of what is free is what a volume may be built in.
     RAM.set(Some(Some(2 * 3000)));
     r.take();
@@ -3009,6 +3031,10 @@ fn a_volume_reduced_for_ram_has_the_2d_views_buffers_given_back_not_its_textures
     assert_eq!(viewer.residency.decode.held_bytes(), 0);
     assert!(viewer.document().unwrap().services.prefetch.is_none());
     assert_eq!(r.ledger.used(Class::Frame2d), FRAME);
+    assert_eq!(plane_cache(&viewer).used(), 0, "neither kept nor held");
+    let planes = viewer.memory_budget().report();
+    let planes = planes.iter().find(|a| a.name == "decoded planes");
+    assert_eq!(planes.map(|a| a.used), Some(0));
 
     viewer.view_mode = ViewMode::Movie;
     viewer.sync(&mut r, &inputs);
@@ -4122,4 +4148,463 @@ fn playback_whose_full_builds_lag_shows_previews() {
     let full = volumes(&calls);
     assert_eq!(full.last(), Some(&((W, H, 16), unorm(rest * 16))));
     assert!(!viewer.volume_preview());
+}
+
+// ---------------------------------------------------------- the plane cache
+
+/// A viewer with an LZW-compressed stack of [`stack_of`]'s open: its planes
+/// are decoded to be shown, so a frame left keeps them in the plane cache.
+fn opened_compressed(channels: u32, slices: u32, frames: u32) -> Viewer {
+    let mut viewer = Viewer::new();
+    let bytes = compressed_stack_of(SampleType::U16, channels, slices, frames, Compression::Lzw);
+    viewer.load_bytes(bytes, "lzw.tif".into()).unwrap();
+    viewer
+}
+
+/// Show frame `t` and say what was uploaded.
+fn show_frame(viewer: &mut Viewer, r: &mut Recorder, t: usize) -> Vec<(usize, f64)> {
+    viewer.document_mut().unwrap().set_frame(t);
+    viewer.sync(r, &FrameInputs::default());
+    uploads(&r.take())
+}
+
+/// The plane cache of `viewer`'s document.
+fn plane_cache(viewer: &Viewer) -> &crate::planecache::PlaneCache {
+    &viewer.document().unwrap().services.planes
+}
+
+/// Scrubbing from a frame of a compressed stack to another and back decodes
+/// the first once: its planes were kept when it was left, and are uploaded
+/// from there. Each was decoded again every time it was shown. Nothing is
+/// looked up on a sync that shows the frame it showed.
+#[test]
+fn going_back_to_a_frame_decodes_it_once() {
+    let mut viewer = opened_compressed(2, 1, 3);
+    let mut r = Recorder::default();
+    let a = [(0, sample(0)), (1, sample(1))];
+    let b = [(0, sample(2)), (1, sample(3))];
+    assert_eq!(show_frame(&mut viewer, &mut r, 0), a);
+    assert_eq!(viewer.residency.decode.decoded, 2);
+    assert_eq!(show_frame(&mut viewer, &mut r, 1), b);
+    assert_eq!(viewer.residency.decode.decoded, 4);
+    assert_eq!(show_frame(&mut viewer, &mut r, 0), a, "the frame asked for");
+    assert_eq!(viewer.residency.decode.decoded, 4, "A decoded once");
+    assert_eq!(show_frame(&mut viewer, &mut r, 1), b);
+    assert_eq!(viewer.residency.decode.decoded, 4, "and B");
+
+    let looked = |v: &Viewer| {
+        let stats = plane_cache(v).stats();
+        stats.hits + stats.misses
+    };
+    let before = looked(&viewer);
+    viewer.sync(&mut r, &FrameInputs::default());
+    assert!(uploads(&r.take()).is_empty());
+    assert_eq!(looked(&viewer), before, "nothing looked up");
+}
+
+/// In the 3D view of a 4D stack, with the histograms open, from a timepoint
+/// to another and back: the way back decodes nothing for its histograms,
+/// which are binned from the planes kept and are the first visit's. The
+/// view decoded the planes again every time.
+#[test]
+fn going_back_to_a_timepoint_in_3d_decodes_nothing_for_its_histograms() {
+    let mut viewer = opened_compressed(2, 3, 2);
+    viewer.view_mode = ViewMode::Volume;
+    let mut r = Recorder::default();
+    let inputs = FrameInputs {
+        histograms: true,
+        ..FrameInputs::default()
+    };
+    let bins = |v: &Viewer| -> Vec<(usize, f32, f32, u64)> {
+        let doc = v.document().unwrap();
+        let shown = doc.histograms().shown(doc);
+        shown
+            .iter()
+            .map(|h| (h.channel, h.lo, h.hi, h.counted))
+            .collect()
+    };
+    let at = |viewer: &mut Viewer, r: &mut Recorder, t: usize| {
+        viewer.document_mut().unwrap().set_frame(t);
+        let version = viewer.document().unwrap().histograms().version();
+        sync_until(viewer, r, &inputs, |v, _| {
+            v.document().unwrap().histograms().version() > version && !v.volume_building()
+        });
+    };
+    sync_until(&mut viewer, &mut r, &inputs, |v, _| {
+        v.volume_built()
+            && !v
+                .document()
+                .unwrap()
+                .histograms()
+                .shown(v.document().unwrap())
+                .is_empty()
+    });
+    let first = bins(&viewer);
+    assert_eq!(first.len(), 2, "both channels binned");
+    let decoded = viewer.residency.decode.decoded;
+    assert_eq!(decoded, 2, "the two planes of the slice shown");
+
+    at(&mut viewer, &mut r, 1);
+    assert_eq!(viewer.residency.decode.decoded, decoded + 2, "t' decoded");
+    at(&mut viewer, &mut r, 0);
+    assert_eq!(
+        viewer.residency.decode.decoded,
+        decoded + 2,
+        "the way back decodes nothing"
+    );
+    assert_eq!(bins(&viewer), first);
+}
+
+/// Whether the accounts of `viewer`'s budget are all within their limits.
+fn all_within(viewer: &Viewer) -> bool {
+    let report = viewer.memory_budget().report();
+    report.iter().all(|a| a.used <= a.limit)
+}
+
+/// What the budget's account `name` holds, and may.
+fn account(viewer: &Viewer, name: &str) -> Option<(u64, u64)> {
+    let report = viewer.memory_budget().report();
+    let line = report.iter().find(|a| a.name == name)?;
+    Some((line.used, line.limit))
+}
+
+/// Wait for the window worker, if there is one, to have built what it was
+/// asked for, and sync once more: what it did on its own thread meanwhile
+/// (its bands' account opened, cutting the plane cache's) is then honoured.
+fn settle_bands(viewer: &mut Viewer, r: &mut Recorder, inputs: &FrameInputs) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let busy = |v: &Viewer| {
+        let worker = v.document().unwrap().services.window_worker.as_ref();
+        worker.is_some_and(|w| w.busy())
+    };
+    while busy(viewer) {
+        assert!(
+            Instant::now() < deadline,
+            "the window worker never finished"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    viewer.sync(r, inputs);
+    r.take();
+}
+
+/// The plane cache and the band caches stay within the accounts the budget
+/// gives them, whatever is scrubbed to and panned over, the frame fitting
+/// its textures (decoded whole, its planes kept) or not (decoded in bands):
+/// all of them, after every step.
+///
+/// The plane cache's account is a leftover one, of what the bands' shares
+/// leave. At a total the bands' shares come to more than, it has nothing
+/// once they open theirs, and they are cut among themselves; at one just
+/// past the window worker's, they have all of theirs, and it the rest (the
+/// interface thread here builds no window, and opens no account). Filled
+/// while its
+/// account was the only one, it is cut when the bands open theirs, and
+/// honours the cut at the next sync: a view working in bands does not use
+/// it, and it stayed over its account until a frame was next decoded whole.
+/// The window worker opens its account on its own thread, whenever it first
+/// keeps a band (and again after a lower VRAM limit has it started afresh),
+/// so the accounts are looked at once it is done, after the sync after.
+#[test]
+fn the_plane_and_band_caches_stay_within_their_accounts() {
+    use crate::bandcache::MAX_CACHE_BYTES;
+    const ROOM: u64 = 24 << 10;
+    for total in [ROOM, MAX_CACHE_BYTES + ROOM / 2] {
+        let mut viewer = opened_compressed(2, 1, 12);
+        viewer.set_memory_budget(total);
+        // Room for the whole frame at the highest VRAM limit, and for a
+        // window of it at the lowest.
+        let mut r = Recorder {
+            memory: Some(2400),
+            ..Default::default()
+        };
+        let mut inputs = FrameInputs::default();
+
+        // Every frame shown whole: the plane cache's is the one account.
+        for t in 0..12 {
+            show_frame(&mut viewer, &mut r, t);
+        }
+        let alone = plane_cache(&viewer).len();
+        assert!(alone >= 12, "{total}: planes kept: {alone}");
+        assert!(all_within(&viewer), "{total}: every frame shown whole");
+        // Shown in bands: the bands' accounts open, and the plane cache's
+        // comes down.
+        viewer.vram_share = VramShare::Percent25;
+        sync_until(&mut viewer, &mut r, &inputs, |v, _| {
+            v.over_texture_limit() && v.resident_window().is_some()
+        });
+        settle_bands(&mut viewer, &mut r, &inputs);
+        assert!(all_within(&viewer), "{total}: {:?}", viewer.memory_budget());
+        let cut = plane_cache(&viewer).len();
+        assert!(cut < alone, "{total}: planes kept: {alone}, then {cut}");
+
+        // A small generator, the same run every time.
+        let mut seed = 0x2545_f491_u32;
+        let mut next = move |n: u32| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed % n
+        };
+        let (mut banded, mut kept) = (false, false);
+        for step in 0..300 {
+            match next(4) {
+                0 | 1 => {
+                    let t = next(12) as usize;
+                    viewer.document_mut().unwrap().set_frame(t);
+                }
+                2 => {
+                    let scale = [1.0, 0.5, 0.25][next(3) as usize];
+                    let at = |n: u32| (n as f32 / 8.0) * (1.0 - scale);
+                    inputs.image.uv_scale = [scale; 2];
+                    inputs.image.uv_offset = [at(next(9)), at(next(9))];
+                }
+                _ => {
+                    // The frame fits its textures, or is shown a window of
+                    // it at a time.
+                    viewer.vram_share = match next(2) {
+                        0 => VramShare::Percent25,
+                        _ => VramShare::Percent95,
+                    };
+                }
+            }
+            sync_until(&mut viewer, &mut r, &inputs, |v, _| {
+                v.resident_window().is_some()
+            });
+            settle_bands(&mut viewer, &mut r, &inputs);
+            assert!(
+                all_within(&viewer),
+                "{total}, step {step}: {:?}",
+                viewer.memory_budget()
+            );
+            let used = |name| account(&viewer, name).is_some_and(|(used, _)| used > 0);
+            banded |= used("decoded bands");
+            kept |= used("decoded planes");
+        }
+        assert!(banded, "{total}: bands kept");
+        assert!(kept || total == ROOM, "{total}: planes kept beside them");
+    }
+}
+
+/// Bands kept by the window worker before the plane cache keeps a plane,
+/// then whole frames shown: the plane cache's account, opened then, takes
+/// only what the bands' shares leave, and cuts none of them, so the
+/// worker's bands, which no window asks anything of while frames are shown
+/// whole, are not left over a limit cut under them. It cut theirs, and the
+/// worker's bands stayed over it until their next window, which never came.
+#[test]
+fn bands_kept_before_any_plane_are_not_cut_by_the_planes() {
+    use crate::bandcache::{IDLE_CACHE_BYTES, MAX_CACHE_BYTES};
+    for total in [24 << 10, MAX_CACHE_BYTES + IDLE_CACHE_BYTES + (12 << 10)] {
+        let mut viewer = opened_compressed(2, 1, 12);
+        viewer.set_memory_budget(total);
+        let mut r = Recorder {
+            memory: Some(2400),
+            ..Default::default()
+        };
+        let mut inputs = FrameInputs::default();
+        viewer.vram_share = VramShare::Percent25;
+        for t in 0..12 {
+            viewer.document_mut().unwrap().set_frame(t);
+            for (scale, at) in [(1.0f32, 0.0f32), (0.5, 0.25), (0.25, 0.5)] {
+                inputs.image.uv_scale = [scale; 2];
+                inputs.image.uv_offset = [at; 2];
+                sync_until(&mut viewer, &mut r, &inputs, |v, _| {
+                    v.over_texture_limit() && v.resident_window().is_some()
+                });
+                settle_bands(&mut viewer, &mut r, &inputs);
+            }
+        }
+        assert_eq!(account(&viewer, "decoded planes"), None, "{total}");
+        // The interface thread's, and the worker's.
+        let bands = |v: &Viewer| -> Vec<u64> {
+            let report = v.memory_budget().report();
+            let bands = report.iter().filter(|a| a.name == "decoded bands");
+            bands.map(|a| a.used).collect()
+        };
+        let before = bands(&viewer);
+        assert!(before.iter().sum::<u64>() > 0, "{total}: bands kept");
+
+        inputs.image.uv_scale = [1.0; 2];
+        inputs.image.uv_offset = [0.0; 2];
+        viewer.vram_share = VramShare::Percent95;
+        for t in 0..12 {
+            viewer.document_mut().unwrap().set_frame(t);
+            sync_until(&mut viewer, &mut r, &inputs, |v, _| !v.over_texture_limit());
+            assert!(
+                all_within(&viewer),
+                "{total}, frame {t}: {:?}",
+                viewer.memory_budget()
+            );
+        }
+        let report = viewer.memory_budget().report();
+        let used: u64 = report.iter().map(|a| a.used).sum();
+        assert!(used <= total, "{used} of {total}: {report:?}");
+        assert_eq!(bands(&viewer), before, "{total}: the bands as they were");
+        assert!(account(&viewer, "decoded planes").is_some(), "{total}");
+    }
+}
+
+/// A total lowered under bands the window worker keeps, while no window is
+/// asked of it, is honoured at the next sync: the worker's bands are held
+/// to their account without waiting for its next window.
+#[test]
+fn the_window_workers_bands_honour_a_lower_total_at_the_next_sync() {
+    let mut viewer = opened_compressed(2, 1, 12);
+    viewer.set_memory_budget(64 << 10);
+    let mut r = Recorder {
+        memory: Some(2400),
+        ..Default::default()
+    };
+    let mut inputs = FrameInputs::default();
+    viewer.vram_share = VramShare::Percent25;
+    for t in 0..12 {
+        viewer.document_mut().unwrap().set_frame(t);
+        for (scale, at) in [(1.0f32, 0.0f32), (0.5, 0.25), (0.25, 0.5)] {
+            inputs.image.uv_scale = [scale; 2];
+            inputs.image.uv_offset = [at; 2];
+            sync_until(&mut viewer, &mut r, &inputs, |v, _| {
+                v.over_texture_limit() && v.resident_window().is_some()
+            });
+            settle_bands(&mut viewer, &mut r, &inputs);
+        }
+    }
+    let before = viewer.memory_budget().report();
+    let held: u64 = before.iter().map(|a| a.used).sum();
+    assert!(held > 16 << 10, "bands kept: {before:?}");
+    viewer.set_memory_budget(8 << 10);
+    assert!(!all_within(&viewer), "over the new total");
+    viewer.sync(&mut r, &inputs);
+    assert!(all_within(&viewer), "{:?}", viewer.memory_budget());
+}
+
+/// While a movie plays with its decode taking more than half the frame
+/// interval, a frame left keeps its planes only in exchange for planes the
+/// cache lets go of: until its account is full, nothing is kept, and the
+/// view decodes into its own buffers again, as before there was a cache.
+/// With the time to spare, or paused, it keeps them. (A rate of a million
+/// frames a second leaves no decode the time; one frame in ten seconds
+/// leaves these tiny frames all of it, however loaded the machine.)
+#[test]
+fn a_movie_short_of_time_keeps_planes_only_in_exchange() {
+    let mut viewer = opened_compressed(2, 1, 6);
+    let mut r = Recorder::default();
+    // On this thread: the decode latched across cores, as playback that
+    // fell behind left it.
+    viewer.decode_parallel = true;
+    viewer.playback.playing = true;
+    viewer.playback.set_fps(1e6);
+    for t in 0..6 {
+        show_frame(&mut viewer, &mut r, t);
+    }
+    let stats = plane_cache(&viewer).stats();
+    assert_eq!((stats.kept, stats.declined), (0, 10), "{stats:?}");
+    assert_eq!(plane_cache(&viewer).len(), 0);
+    assert!(viewer.residency.decode_took.is_some(), "timed");
+
+    // Full, a plane left is kept for the one let go of, whose buffer the
+    // next decode takes.
+    viewer.set_memory_budget(4 * (W * H * 2) as u64);
+    viewer.playback.set_fps(0.1);
+    for t in 0..3 {
+        show_frame(&mut viewer, &mut r, t);
+    }
+    assert_eq!(plane_cache(&viewer).len(), 4, "the account full");
+    viewer.playback.set_fps(1e6);
+    let kept = plane_cache(&viewer).stats().kept;
+    for t in 3..6 {
+        assert_eq!(
+            show_frame(&mut viewer, &mut r, t),
+            [(0, sample(2 * t as u32)), (1, sample(2 * t as u32 + 1))]
+        );
+    }
+    assert_eq!(plane_cache(&viewer).stats().kept, kept + 6, "in exchange");
+    assert_eq!(plane_cache(&viewer).len(), 4);
+
+    // Paused, it is kept however long the decode took.
+    viewer.playback.playing = false;
+    viewer.set_memory_budget(u64::MAX);
+    show_frame(&mut viewer, &mut r, 0);
+    assert_eq!(plane_cache(&viewer).len(), 6);
+}
+
+/// Where a decode's time is not known (a browser has no clock), a movie
+/// behind its rate by more than 5%, as the smoothed demand says, keeps
+/// planes only in exchange; one keeping up keeps them.
+#[test]
+fn untimed_the_pace_goes_by_the_demand() {
+    use crate::planecache::{Keeping, Pace};
+    let interval = Some(Duration::from_millis(33));
+    let pace = |demand| Pace { interval, demand };
+    assert_eq!(pace(1.0).keeping(None), Keeping::Always);
+    assert_eq!(pace(1.2).keeping(None), Keeping::InExchange);
+    // Timed, the decode says, whatever the demand.
+    let took = Some(Duration::from_millis(10));
+    assert_eq!(pace(1.2).keeping(took), Keeping::Always);
+    assert_eq!(
+        pace(1.0).keeping(Some(Duration::from_millis(20))),
+        Keeping::InExchange
+    );
+    // Not playing: always.
+    let paused = Pace {
+        interval: None,
+        demand: 3.0,
+    };
+    assert_eq!(
+        paused.keeping(Some(Duration::from_secs(1))),
+        Keeping::Always
+    );
+}
+
+/// After the axes are reassigned, the frame shown is the file's plane its
+/// new index says, decoded anew, and the planes kept under the old channel
+/// layout are let go of at the first look under the new one. What this pins
+/// is that the layout is part of a plane's key: a plane's samples depend
+/// only on its IFD, sample plane and kind (and whether it is read as RGB,
+/// which only moves with the layout), so a plane found under the old one
+/// would be the right samples of its IFD, but it is not looked for. The
+/// unit tests (`planecache_tests.rs`) show that no plane kept under one
+/// layout is served under another.
+#[test]
+fn no_plane_of_the_old_axes_is_shown_after_they_are_reassigned() {
+    let mut viewer = opened_compressed(2, 1, 3);
+    let mut r = Recorder::default();
+    for t in 0..3 {
+        show_frame(&mut viewer, &mut r, t);
+    }
+    assert_eq!(plane_cache(&viewer).len(), 4, "frames 0 and 1 kept");
+    let decoded = viewer.residency.decode.decoded;
+
+    // One channel, six timepoints: timepoint 1 is the file's plane 1, where
+    // it was planes 2 and 3.
+    viewer.set_dimension_order(1, 1, 6);
+    assert_eq!(show_frame(&mut viewer, &mut r, 1), [(0, sample(1))]);
+    assert_eq!(viewer.residency.decode.decoded, decoded + 1, "decoded anew");
+    assert_eq!(
+        plane_cache(&viewer).len(),
+        0,
+        "the old axes' planes let go of"
+    );
+    // And kept under the new ones.
+    assert_eq!(show_frame(&mut viewer, &mut r, 2), [(0, sample(2))]);
+    assert_eq!(show_frame(&mut viewer, &mut r, 1), [(0, sample(1))]);
+    assert_eq!(viewer.residency.decode.decoded, decoded + 2);
+}
+
+/// A copy of a frame the view left and came back to is composed from the
+/// planes kept, a whole plane at a time, and is the picture a copy that
+/// decodes it is.
+#[test]
+fn a_copy_of_a_frame_kept_is_composed_from_its_planes() {
+    let mut viewer = opened_compressed(2, 1, 3);
+    let mut r = Recorder::default();
+    show_frame(&mut viewer, &mut r, 0);
+    let fresh = crate::snapshot::of_frame(viewer.document().unwrap()).expect("composed");
+    show_frame(&mut viewer, &mut r, 1);
+    viewer.document_mut().unwrap().set_frame(0);
+    let hits = plane_cache(&viewer).stats().hits;
+    let kept = crate::snapshot::of_frame(viewer.document().unwrap()).expect("composed");
+    assert_eq!(plane_cache(&viewer).stats().hits, hits + 2, "both planes");
+    assert_eq!((kept.width, kept.height), (fresh.width, fresh.height));
+    assert!(kept.rgba == fresh.rgba, "the same picture");
 }

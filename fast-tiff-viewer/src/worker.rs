@@ -225,6 +225,10 @@ mod threaded {
         /// Cleared when the thread ends, whether it was dropped or a job
         /// panicked.
         alive: bool,
+        /// Set while a job runs, from when it is taken to when what it made
+        /// is published or dropped: for tests that wait for the worker to be
+        /// done rather than race it.
+        running: bool,
     }
 
     impl<K, Req, Out> Shared<K, Req, Out> {
@@ -261,6 +265,7 @@ mod threaded {
                     done: None,
                     closed: false,
                     alive: true,
+                    running: false,
                 }),
                 wake: Condvar::new(),
                 epoch: Arc::new(AtomicU64::new(0)),
@@ -325,6 +330,14 @@ mod threaded {
         pub(crate) fn holds_result(&self) -> bool {
             self.shared.lock().done.is_some()
         }
+
+        /// Whether a job is running or waiting to: for tests that have to
+        /// wait for the worker to be done.
+        #[cfg(test)]
+        pub(crate) fn busy(&self) -> bool {
+            let s = self.shared.lock();
+            s.running || s.queued.is_some()
+        }
     }
 
     impl<K, Req, Out> Drop for LatestWorker<K, Req, Out> {
@@ -358,6 +371,7 @@ mod threaded {
                         return;
                     }
                     if let Some(next) = s.queued.take() {
+                        s.running = true;
                         break next;
                     }
                     s = shared.wake.wait(s).unwrap_or_else(PoisonError::into_inner);
@@ -385,6 +399,7 @@ mod threaded {
                 Some(out) if !token.is_cancelled() => s.done.replace((key, out)).map(|(_, o)| o),
                 cancelled => cancelled,
             };
+            s.running = false;
             drop(s);
             drop(unwanted);
         }
@@ -439,6 +454,11 @@ where
     }
 
     pub(crate) fn holds_result(&self) -> bool {
+        match self.never {}
+    }
+
+    #[cfg(test)]
+    pub(crate) fn busy(&self) -> bool {
         match self.never {}
     }
 }

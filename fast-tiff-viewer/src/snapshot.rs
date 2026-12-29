@@ -60,6 +60,10 @@
 //! them, and an IFD's next band is decoded only when the rows reach the end of
 //! its last, so no strip is decoded twice.
 //!
+//! A frame the view has shown and left keeps its decoded planes in the
+//! document's plane cache for a while; a copy of it then is composed from
+//! those, a channel's whole plane at once, and decodes nothing.
+//!
 //! A frame whose image would be past 256 MiB (8192 x 8192 pixels) is refused,
 //! before anything is decoded or allocated for it, with a message saying so.
 //! It is not copied from the window on screen instead: that is a viewport at
@@ -68,8 +72,10 @@
 //! happened, and cropping the frame first gives a copy that is the image.
 
 use crate::document::Document;
+use crate::planecache::PlaneKey;
 use crate::prefetch::{
-    build_jobs, decode_jobs, ChannelBufs, ChannelJob, Planes, ReadScratch, Samples,
+    build_jobs, decode_having, decode_jobs, ChannelBufs, ChannelJob, Have, Planes, ReadScratch,
+    Samples,
 };
 use anyhow::{Context, Result};
 use fast_tiff_lib::{Crop, PARALLEL_MIN_PIXELS};
@@ -387,6 +393,28 @@ fn compose(
 
     // One for the whole copy: the bands decode one after another.
     let mut scratch = ReadScratch::default();
+    // An IFD whose planes the view kept, having decoded them to show the
+    // frame and left it since, is composed from those, all of it, with
+    // nothing decoded.
+    let layout = stack.display.revision().layout;
+    for source in &mut sources {
+        let keys = PlaneKey::of_jobs(layout, &source.jobs);
+        let kept: Option<Vec<Have>> = keys
+            .iter()
+            .map(|key| stack.services.planes.get(key).map(Have::Kept))
+            .collect();
+        let Some(kept) = kept else { continue };
+        let planes = decode_having(
+            &stack.tiff,
+            &source.jobs,
+            kept,
+            &mut source.bufs,
+            &mut scratch,
+        )
+        .context("could not read the frame on screen")?;
+        source.rows = 0..planes.height;
+        source.planes = Some(planes);
+    }
     let mut y = 0;
     while y < height {
         // Each IFD whose band ends at `y` decodes its next. The decode snaps

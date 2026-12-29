@@ -44,6 +44,24 @@ pub fn inline_decode_bytes(viewer: &crate::Viewer) -> usize {
     viewer.residency.decode.held_bytes()
 }
 
+/// How the plane cache of `viewer`'s document has been used since the
+/// document opened: what the views looked up and found in it, what they
+/// kept, and what it let go of. The cache keeps the decoded planes of frames
+/// shown and left, so that going back to one does not decode it again. The
+/// plane cache bench (`examples/plane_cache_bench.rs`) reports its hit rate.
+pub fn plane_cache_stats(viewer: &crate::Viewer) -> Option<PlaneCacheStats> {
+    Some(viewer.document.as_ref()?.services.planes.stats())
+}
+
+/// How many planes `viewer`'s view has decoded on the interface thread for
+/// its document, to show its frames and bin their histograms: what the
+/// plane cache saves shows as planes not decoded.
+pub fn planes_decoded(viewer: &crate::Viewer) -> u64 {
+    viewer.residency.decode.decoded
+}
+
+pub use crate::planecache::PlaneCacheStats;
+
 /// Give the channels of `doc` these LUTs, in order, as a reinterpretation of
 /// its channels does. A frontend picks a LUT from the presets; the PNG
 /// exporter's tests need one of their own — pure green, say — to show that

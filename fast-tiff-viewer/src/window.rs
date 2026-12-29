@@ -20,7 +20,7 @@ use crate::units::Window;
 use crate::worker::{CancelToken, Cancelled, LatestWorker, Unclaimed};
 use fast_tiff_lib::{Coverage, Crop, FrameInfo, TiffStack};
 use scivis_render::{ChannelKind, MAX_CHANNELS};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError, TryLockError};
 
 /// How many strips to step over when sampling at `stride`, or `None` when
 /// stepping does not apply and the band must be read contiguously.
@@ -558,7 +558,13 @@ struct Job {
 /// file has nothing to fall back on, so that one is built inline and waited for.
 /// `new` returns `None` without the `threads` feature, and every window is then
 /// built inline.
-pub(crate) struct WindowWorker(LatestWorker<WindowKey, Job, Built>);
+pub(crate) struct WindowWorker {
+    worker: LatestWorker<WindowKey, Job, Built>,
+    /// The worker's bands, which it holds for as long as it builds a
+    /// window: what the interface thread holds to a limit that has come
+    /// down meanwhile ([`trim`](Self::trim)).
+    bands: Arc<Mutex<BandCache>>,
+}
 
 impl WindowWorker {
     /// Spawn a worker over `tiff` — the window's own, shared. `None` if the
@@ -566,14 +572,20 @@ impl WindowWorker {
     /// as before.
     ///
     /// `bands` is a cache of the worker's own, so the two threads never contend
-    /// over one. Nothing else can reach it, so it is `assemble` that empties it
+    /// over one: the interface thread only trims it, and only while no window
+    /// is being built ([`trim`](Self::trim)). It is `assemble` that empties it
     /// when a request arrives under another channel layout.
-    pub(crate) fn new(tiff: Arc<TiffStack>, mut bands: BandCache) -> Option<Self> {
+    pub(crate) fn new(tiff: Arc<TiffStack>, bands: BandCache) -> Option<Self> {
+        let bands = Arc::new(Mutex::new(bands));
+        let held = Arc::clone(&bands);
         // A scratch of its own too, kept from window to window.
         let mut scratch = ReadScratch::default();
         let build =
             move |(frame_index, roi, revision): &WindowKey, job: Job, cancel: &CancelToken| {
                 fast_tiff_lib::set_thread_parallel_decode(Some(job.parallel));
+                // Nothing is left half written in the bands by a panic, which
+                // ends this thread anyway.
+                let mut bands = held.lock().unwrap_or_else(PoisonError::into_inner);
                 match assemble(
                     &tiff,
                     &mut bands,
@@ -616,7 +628,28 @@ impl WindowWorker {
                     }
                 }
             };
-        LatestWorker::spawn("fasttiff-window", Unclaimed::Keep, build).map(WindowWorker)
+        let worker = LatestWorker::spawn("fasttiff-window", Unclaimed::Keep, build)?;
+        Some(WindowWorker { worker, bands })
+    }
+
+    /// Whether a window is being built or waiting to be: for tests that
+    /// have to wait for the worker to be done.
+    #[cfg(test)]
+    pub(crate) fn busy(&self) -> bool {
+        self.worker.busy()
+    }
+
+    /// Hold the worker's bands to their account again, for a limit that has
+    /// come down since its last window (the total lowered, or another cache
+    /// opened an account): its next window may be a long way off, never while
+    /// frames are shown whole. Not while it builds one, which honours the
+    /// limit as it keeps bands, and nothing is waited on.
+    pub(crate) fn trim(&self) {
+        match self.bands.try_lock() {
+            Ok(mut bands) => bands.trim(),
+            Err(TryLockError::Poisoned(bands)) => bands.into_inner().trim(),
+            Err(TryLockError::WouldBlock) => {}
+        }
     }
 
     /// Ask for a window of `jobs`, built under display `revision`, and the
@@ -634,7 +667,7 @@ impl WindowWorker {
         jobs: Vec<ChannelJob>,
         fold: [bool; MAX_CHANNELS],
     ) {
-        self.0.request(
+        self.worker.request(
             (frame_index, roi, revision),
             Job {
                 jobs,
@@ -669,7 +702,7 @@ impl WindowWorker {
         required: &Roi,
         revision: Revision,
     ) -> Option<Built> {
-        self.0.take_if(|(frame, roi, built_under)| {
+        self.worker.take_if(|(frame, roi, built_under)| {
             *frame == frame_index && *built_under == revision && roi.serves(required)
         })
     }

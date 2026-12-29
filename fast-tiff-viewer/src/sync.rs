@@ -27,7 +27,8 @@ use crate::document::{Document, Window};
 use crate::frame::{FrameInputs, ImageInputs, VolumeInputs};
 use crate::histogram::{self, Binning, HistogramSource};
 use crate::notice::{Notice, Notices, VolumeNote};
-use crate::prefetch::{build_jobs, decode_jobs, ChannelJob, Decoded, PrefetchResult, Samples};
+use crate::planecache::{DecodeTimer, LayoutPlanes, Pace, PlaneKey};
+use crate::prefetch::{build_jobs, ChannelJob, Decoded, PrefetchResult, Samples};
 use crate::residency::{InlineBuild, Planned, Residency, VolumeResidency};
 use crate::roi::{self, Roi, Serving};
 use crate::viewer::{DecodeMode, ViewMode, Viewer, VolumeSettings};
@@ -81,6 +82,7 @@ impl Viewer {
             None
         };
         let histograms_wanted = inputs.histograms;
+        let pace = self.playback.pace();
         let Some(loaded) = &mut self.document else {
             return outcome;
         };
@@ -93,6 +95,11 @@ impl Viewer {
         // what is to be sent first is what it returns.
         let residency = &mut self.residency;
         let pending = residency.begin_sync(&loaded.display, loaded.plane_key(loaded.frame()));
+        // While a movie plays with its decode taking more than half the
+        // frame interval, a plane left is kept only in exchange for one let
+        // go of: a fresh buffer for the next decode would cost it frames.
+        let keeping = pace.keeping(residency.decode_took);
+        loaded.services.planes.set_keeping(keeping);
         // A volume of another document, or of the axes before an override, is no
         // use to this one: its GPU memory goes back now, this being the first
         // call that has the renderer.
@@ -227,7 +234,7 @@ impl Viewer {
             if residency.image_budget.is_some_and(|old| bytes < old) {
                 // An older worker result or retained overview can bypass the
                 // new plan. Keep the current pixels if they still fit.
-                discard_image_work(loaded, residency);
+                discard_image_work(loaded, residency, true);
                 if residency.roi.is_some_and(|r| r.texture_bytes(bpt) > bytes) {
                     residency.roi = None;
                     residency.frame = None;
@@ -311,11 +318,20 @@ impl Viewer {
                 // volume, or never made), they go again once binned, so a
                 // frame moved on in this view, a timepoint of a movie played
                 // in it included, keeps no plane of each channel in the RAM
-                // the volume is built in.
+                // the volume is built in beyond what the plane cache's
+                // account allows, where they go, so that coming back to a
+                // timepoint decodes nothing for its histograms. Not where
+                // that RAM is what limits the volume: they are dropped.
                 if renderer.gpu_ledger().used(Class::Frame2d) == 0 {
-                    residency.decode = Default::default();
+                    let short_of_ram = residency
+                        .volume
+                        .planned
+                        .is_some_and(|p| p.reduction.cause == ReductionCause::HostMemory);
+                    let planes = &loaded.services.planes;
+                    residency.decode.give_up((!short_of_ram).then_some(planes));
                 }
             }
+            loaded.services.trim_caches();
             outcome.needs_repaint |= note_histograms(loaded, histograms_before, current, clock);
             return outcome;
         }
@@ -339,7 +355,7 @@ impl Viewer {
             let read_ahead = self.playback.playing && !self.decode_parallel;
             let moving = inputs.moving;
             match sync_movie(
-                loaded, residency, renderer, current, read_ahead, r, large_mode, moving,
+                loaded, residency, renderer, current, pace, read_ahead, r, large_mode, moving,
             ) {
                 Ok(movie) => {
                     outcome.needs_repaint |= movie.pending || movie.widened;
@@ -359,6 +375,13 @@ impl Viewer {
             if current.histograms.inline {
                 histogram::complete(loaded, residency, clock.is_none());
             }
+            // An account comes down when another cache opens one, or the
+            // total is lowered: the window worker's bands, the first time
+            // the view works in bands, cut the plane cache's. Every cache
+            // honours a cut here, at every sync, rather than when next used,
+            // which for the plane cache of a view working in bands, or the
+            // worker's bands while frames are shown whole, is never.
+            loaded.services.trim_caches();
         }
         outcome.needs_repaint |= note_histograms(loaded, histograms_before, current, clock);
 
@@ -465,11 +488,28 @@ enum ImageSize {
     Retry,
 }
 
-fn discard_image_work(loaded: &mut Document, residency: &mut Residency) {
+/// Drop the 2D view's work under way, the window worker and the read-ahead
+/// with their buffers, and the buffers this thread decodes into: for a plan
+/// they may not fit, or a 3D volume that needs what they hold. With
+/// `keep_planes`, the planes decoded into those buffers go to the plane
+/// cache, as they would when their frame is left; without, they are
+/// dropped, and the RAM they held is free.
+fn discard_image_work(loaded: &mut Document, residency: &mut Residency, keep_planes: bool) {
     residency.pending_window = None;
-    residency.decode = Default::default();
+    let planes = &loaded.services.planes;
+    residency.decode.give_up(keep_planes.then_some(planes));
     loaded.services.window_worker = None;
     loaded.services.prefetch = None;
+}
+
+/// Make room in RAM for a 3D volume that what is free there reduces: the 2D
+/// view's work under way and its buffers go ([`discard_image_work`]), and
+/// the planes the plane cache kept, which a volume built at the detail the
+/// screen asks for matters more than. The 2D textures, and the frame in
+/// them, stay.
+fn make_room_in_ram(loaded: &mut Document, residency: &mut Residency) {
+    discard_image_work(loaded, residency, false);
+    loaded.services.planes.clear();
 }
 
 /// Size the 2D textures for `roi` of the frame, in channels of `kinds`: ready,
@@ -517,7 +557,7 @@ fn size_image<R: VolumeRenderer>(
     // Neither the retained overview nor an in-flight decode is guaranteed
     // to fit the smaller budget. Discard them before planning another view.
     residency.overview = None;
-    discard_image_work(loaded, residency);
+    discard_image_work(loaded, residency, true);
     if w == 1 && h == 1 {
         residency.image_budget = Some(0);
         anyhow::bail!("GPU could not allocate even a 1x1 image texture: {why}");
@@ -676,6 +716,7 @@ fn sync_movie<R: VolumeRenderer>(
     residency: &mut Residency,
     renderer: &mut R,
     current: Current,
+    pace: Pace,
     read_ahead: bool,
     plan: Serving,
     mode: roi::LargeImageMode,
@@ -806,9 +847,20 @@ fn sync_movie<R: VolumeRenderer>(
                     }
                 }
                 // Uploaded and binned, or of no use: either way its buffers
-                // are the worker's to decode a later frame into.
+                // are the worker's to decode a later frame into. Of a frame
+                // shown, the planes it had to decode are the plane cache's
+                // instead, and the worker gets what that gives back: only
+                // planes let go of, where the worker took more than half the
+                // frame interval over this one.
+                if used_prefetch {
+                    residency.decode_took = ready.took.or(residency.decode_took);
+                    let keeping = pace.keeping(residency.decode_took);
+                    loaded.services.planes.set_keeping(keeping);
+                }
                 if let Some(p) = &loaded.services.prefetch {
-                    p.recycle(ready);
+                    let keys = used_prefetch.then(|| PlaneKey::of_jobs(revision.layout, &jobs));
+                    let cache = &loaded.services.planes;
+                    p.recycle(ready, keys.as_deref().map(|keys| (cache, keys)));
                 }
             }
             if !used_prefetch {
@@ -816,16 +868,19 @@ fn sync_movie<R: VolumeRenderer>(
                 // single decompression pass. Into this view's buffers, which
                 // last frame's decode left the right size; and borrowed where
                 // the file holds a plane as it is, so an uncompressed plane
-                // goes from the mapping straight into its texture.
+                // goes from the mapping straight into its texture. A plane of
+                // a frame left and come back to is the plane cache's, and is
+                // not decoded again.
                 let inline = &mut residency.decode;
-                match decode_jobs(
-                    &loaded.tiff,
-                    &jobs,
-                    None,
-                    &mut inline.bufs,
-                    &mut inline.scratch,
-                ) {
+                let keys = PlaneKey::of_jobs(revision.layout, &jobs);
+                let timer = DecodeTimer::start();
+                match inline.read(&loaded.tiff, &jobs, &keys, &loaded.services.planes) {
                     Ok(planes) => {
+                        // Timed where it decoded: a frame found kept says
+                        // nothing of what the next decode costs.
+                        if (0..jobs.len()).any(|i| planes.decoded(i)) {
+                            residency.decode_took = timer.took().or(residency.decode_took);
+                        }
                         for (job, data) in jobs.iter().zip(planes.views(&inline.bufs)) {
                             let range = folded.iter().find(|(c, _)| *c == job.channel);
                             seen.note(job.channel, data, range.map(|&(_, r)| r));
@@ -876,9 +931,23 @@ fn sync_movie<R: VolumeRenderer>(
         // Started on the first frame read ahead: a stack that is never played
         // needs no thread for it.
         loaded.services.start_prefetch(&loaded.tiff);
-        if let Some(p) = &loaded.services.prefetch {
-            let next = (loaded.frame() + 1) % n;
-            let next_jobs = build_jobs(loaded, next, enabled);
+        let next = (loaded.frame() + 1) % n;
+        let next_jobs = build_jobs(loaded, next, enabled);
+        // Nothing to read ahead of a frame whose planes are all decoded
+        // already: the second time round a loop that fits the plane cache.
+        // Looked at when the frame or the channels move, not at every
+        // repaint between two frames.
+        let keys = PlaneKey::of_jobs(revision.layout, &next_jobs);
+        let decoded = match &residency.next_held {
+            Some((asked, held)) if *asked == keys => *held,
+            _ => {
+                let held = loaded.services.planes.holds_all(&keys)
+                    || residency.decode.holds_all(&next_jobs, &keys);
+                residency.next_held = Some((keys, held));
+                held
+            }
+        };
+        if let Some(p) = loaded.services.prefetch.as_ref().filter(|_| !decoded) {
             // The worker bins the next frame when this thread could have
             // binned this one and did not: once a throttle interval, and
             // with the binning off this thread. Not every frame, since a
@@ -1776,6 +1845,10 @@ pub(crate) fn plan_volume(
         time,
         strides,
         level,
+        planes: Some(LayoutPlanes::new(
+            &loaded.services.planes,
+            loaded.display.revision().layout,
+        )),
     }
 }
 
@@ -1918,11 +1991,12 @@ fn log_build(volume: &crate::volume::BuiltVolume, (_, time, level): BuildKey) {
     let stats = &volume.stats;
     log::debug!(
         "3D {level:?} volume {:?} (timepoint {time}) built: {} IFD reads, {} bytes decoded, \
-         {} borrowed from the file, {:?}",
+         {} borrowed from the file, {} from the plane cache, {:?}",
         volume.packed.layout.dims,
         stats.ifd_reads,
         stats.bytes_decoded,
         stats.bytes_borrowed,
+        stats.bytes_kept,
         stats.phases
     );
 }
@@ -1949,8 +2023,9 @@ fn log_build(volume: &crate::volume::BuiltVolume, (_, time, level): BuildKey) {
 /// driver is asked, and the volume planned in their place. Where the RAM it
 /// is built in reduces it, what the 2D view holds on this side goes first
 /// (the buffers this thread decodes into, the read-ahead's, the window's
-/// work), and it is planned again of what is free then; the textures, and
-/// the frame in them, stay.
+/// work, and the planes the plane cache kept: [`make_room_in_ram`]), and it
+/// is planned again of what is free then; the textures, and the frame in
+/// them, stay.
 ///
 /// The driver is asked once a generation, and once more where the 2D
 /// textures are given back for it; it can cost a system call or two, and on
@@ -1973,14 +2048,21 @@ fn plan_volume_generation<R: VolumeRenderer>(
     }
     ask_the_driver(renderer, share);
     let mut planned = plan_with_2d(loaded, caps, renderer.gpu_ledger(), cap, view, inputs);
+    let mut room_made = false;
     if planned.reduction.cause == ReductionCause::HostMemory {
-        discard_image_work(loaded, residency);
+        make_room_in_ram(loaded, residency);
+        room_made = true;
         planned = plan_with_2d(loaded, caps, renderer.gpu_ledger(), cap, view, inputs);
     }
     if wants_2d_room(renderer.gpu_ledger(), &planned) {
         give_back_image(renderer, loaded, residency);
         ask_the_driver(renderer, share);
         planned = plan_with_2d(loaded, caps, renderer.gpu_ledger(), cap, view, inputs);
+        // In the textures' place, it is the RAM that limits it now.
+        if planned.reduction.cause == ReductionCause::HostMemory && !room_made {
+            make_room_in_ram(loaded, residency);
+            planned = plan_with_2d(loaded, caps, renderer.gpu_ledger(), cap, view, inputs);
+        }
     }
     log::debug!(
         "3D volume ceiling {} bytes, {:?} voxels; GPU memory {}",
@@ -2127,7 +2209,8 @@ fn costs_detail(
 /// they held, so the 2D view sizes them and uploads the frame again when it
 /// comes back, and the work under way for them, with the buffers this
 /// thread decodes into ([`InlineDecode`](crate::residency::InlineDecode))
-/// and the read-ahead's.
+/// and the read-ahead's. Those are dropped, not given to the plane cache:
+/// the volume they are given back for is built in RAM too.
 fn give_back_image<R: ImageRenderer>(
     renderer: &mut R,
     loaded: &mut Document,
@@ -2136,7 +2219,7 @@ fn give_back_image<R: ImageRenderer>(
     renderer.release_image();
     residency.roi = None;
     residency.frame = None;
-    discard_image_work(loaded, residency);
+    discard_image_work(loaded, residency, false);
 }
 
 /// What a volume generation of `loaded` is built to on a renderer with

@@ -51,6 +51,39 @@ fn shares_past_the_total_are_cut_in_proportion() {
     assert_eq!(a.limit(), 0);
 }
 
+/// A leftover account has what the others' shares leave, at most its own,
+/// and cuts none of them: they keep their whole shares, or the cut the total
+/// makes among them alone. Two leftover accounts share the rest in
+/// proportion.
+#[test]
+fn a_leftover_account_has_what_the_others_leave() {
+    let memory = MemoryBudget::new(GIB);
+    let rest = memory.register_leftover("rest", GIB);
+    assert_eq!(rest.limit(), GIB, "alone");
+    let bands = memory.register("bands", 384 * MIB);
+    assert_eq!((bands.limit(), rest.limit()), (384 * MIB, 640 * MIB));
+    let idle = memory.register("idle", 32 * MIB);
+    assert_eq!(rest.limit(), 608 * MIB);
+    assert_eq!(bands.limit(), 384 * MIB, "not cut by the leftover");
+    // At most its own share.
+    rest.set_share(100 * MIB);
+    assert_eq!(rest.limit(), 100 * MIB);
+    rest.set_share(GIB);
+    // Two of them split the rest in proportion.
+    let more = memory.register_leftover("more", 608 * MIB);
+    assert_eq!(rest.limit() + more.limit(), 608 * MIB - 1);
+    assert_eq!(rest.limit(), 400_021_463);
+    drop(more);
+    // The others past the total: they are cut among themselves, and nothing
+    // is left.
+    memory.set_total(200 * MIB);
+    assert_eq!(rest.limit(), 0);
+    assert_eq!(bands.limit() + idle.limit(), 200 * MIB - 1, "rounded down");
+    assert!(bands.limit() > 0 && idle.limit() > 0);
+    drop((bands, idle));
+    assert_eq!(rest.limit(), 200 * MIB);
+}
+
 /// Whatever is registered, resized and dropped, in whatever order, the limits
 /// never come to more than the total: what the budget is for.
 #[test]
@@ -73,7 +106,8 @@ fn limits_never_add_up_to_more_than_the_total() {
             _ => size,
         };
         match random(5) {
-            0 | 1 if open.len() < 12 => open.push(memory.register("x", share)),
+            0 if open.len() < 12 => open.push(memory.register("x", share)),
+            1 if open.len() < 12 => open.push(memory.register_leftover("y", share)),
             2 if !open.is_empty() => drop(open.swap_remove(random(open.len() as u64) as usize)),
             3 if !open.is_empty() => open[random(open.len() as u64) as usize].set_share(share),
             _ => memory.set_total(size),

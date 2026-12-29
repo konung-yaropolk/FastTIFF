@@ -1,7 +1,7 @@
 //! What playing a compressed movie allocates: nothing frame-sized, once the
-//! first frames have been shown. And what the batch readers allocate: a 3D
-//! volume build no plane-sized buffer beyond the volume, and a save nothing
-//! frame-sized after its first batch.
+//! plane cache's account is full, and nothing at all for frames it kept. And
+//! what the batch readers allocate: a 3D volume build no plane-sized buffer
+//! beyond the volume, and a save nothing frame-sized after its first batch.
 //!
 //! A test binary of its own because it replaces the global allocator with one
 //! that counts, which would count every other suite's allocations too. The
@@ -17,6 +17,11 @@
 //! view keeps, and the worker into the buffers of the frames handed back to
 //! it after they were shown. The volume build copied every plane out of the
 //! file before packing it, even one it could have read where it lay.
+//!
+//! A frame left keeps its decoded planes in the document's plane cache, so
+//! until the cache's account is full, the next frame is decoded into a fresh
+//! buffer; from then on, into the buffer of the frame the cache lets go of.
+//! A frame whose planes are borrowed from the file keeps nothing there.
 //!
 //! And what the 3D view holds of the 2D view's: the buffers the frame was
 //! decoded into go with the 2D textures when it gives them back.
@@ -240,17 +245,47 @@ fn show(viewer: &mut Viewer, renderer: &mut Staging, frame: usize) {
     viewer.sync(renderer, &FrameInputs::default());
 }
 
+/// What the plane cache may hold of the movie, in a budget it has to
+/// itself: two frames of its two channels.
+const KEPT_PLANES: u64 = 4;
+
+/// The bytes the plane cache holds.
+fn kept_bytes(viewer: &Viewer) -> u64 {
+    let report = viewer.memory_budget().report();
+    let planes = report.iter().filter(|a| a.name == "decoded planes");
+    planes.map(|a| a.used).sum()
+}
+
+/// A rate no decode of the movie keeps up with: a frame interval of a
+/// microsecond, less than twice what any frame takes to decode.
+const TOO_FAST: f64 = 1e6;
+
+/// A rate that leaves any decode of the movie the time to spare, however
+/// loaded the machine: a frame in ten seconds, the slowest a movie plays.
+const AT_LEISURE: f64 = 0.1;
+
+/// Tick `viewer`'s playback clock on by three frames' worth from `clock`:
+/// a movie playing at a third of its rate, behind it.
+fn fall_behind(viewer: &mut Viewer, clock: &mut f64) {
+    *clock += 3.0 / viewer.playback.fps();
+    viewer.tick_playback(*clock);
+}
+
 /// Scrubbing through the movie, every frame decoded on the interface thread:
-/// after the first, none allocates a buffer for a channel.
+/// once the plane cache holds what its account allows, none allocates a
+/// buffer for a channel. Each is decoded into the buffer of a plane the cache
+/// let go of to keep the last frame's.
 #[test]
-fn showing_frames_inline_allocates_nothing_frame_sized() {
+fn showing_frames_inline_allocates_nothing_frame_sized_once_the_cache_is_full() {
     let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let mut viewer = opened();
+    viewer.set_memory_budget(KEPT_PLANES * PLANE_BYTES as u64);
     let mut renderer = Staging::new();
-    show(&mut viewer, &mut renderer, 0);
-    show(&mut viewer, &mut renderer, 1);
+    for t in 0..4 {
+        show(&mut viewer, &mut renderer, t);
+    }
     let n = frame_sized(|| {
-        for t in 2..TIMEPOINTS {
+        for t in 4..TIMEPOINTS {
             show(&mut viewer, &mut renderer, t);
         }
     });
@@ -258,21 +293,68 @@ fn showing_frames_inline_allocates_nothing_frame_sized() {
         n,
         0,
         "frame-sized allocations over {} frames",
-        TIMEPOINTS - 2
+        TIMEPOINTS - 4
     );
+    let used: u64 = viewer.memory_budget().report().iter().map(|a| a.used).sum();
+    assert_eq!(used, KEPT_PLANES * PLANE_BYTES as u64);
 }
 
-/// Playing the movie, every frame decoded ahead by the read-ahead worker and
-/// taken from it: after the first two, the worker decodes each into the
-/// buffers of one already shown. (Without threads there is no worker, and a
-/// played frame is decoded as a scrubbed one is.)
-#[cfg(feature = "threads")]
+/// Scrubbing back over frames the plane cache kept decodes nothing, and
+/// allocates nothing frame-sized: each is uploaded from the planes kept.
 #[test]
-fn playing_through_the_read_ahead_allocates_nothing_frame_sized() {
-    use std::time::{Duration, Instant};
+fn going_back_over_frames_kept_decodes_and_allocates_nothing() {
+    use fast_tiff_viewer::testing::planes_decoded;
     let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let mut viewer = opened();
     let mut renderer = Staging::new();
+    for t in 0..TIMEPOINTS {
+        show(&mut viewer, &mut renderer, t);
+    }
+    let decoded = planes_decoded(&viewer);
+    assert_eq!(decoded, (TIMEPOINTS * CHANNELS) as u64);
+    let n = frame_sized(|| {
+        for t in (0..TIMEPOINTS).rev() {
+            show(&mut viewer, &mut renderer, t);
+        }
+    });
+    assert_eq!(n, 0, "frame-sized allocations going back");
+    assert_eq!(
+        planes_decoded(&viewer),
+        decoded,
+        "planes decoded going back"
+    );
+    // And what was shown is the frame asked for: frame 0's first channel.
+    let first = renderer.planes[0][..2].to_vec();
+    show(&mut viewer, &mut renderer, 1);
+    show(&mut viewer, &mut renderer, 0);
+    assert_eq!(renderer.planes[0][..2], first[..]);
+}
+
+/// Playing the movie, every frame decoded ahead by the read-ahead worker and
+/// taken from it: once the plane cache holds what its account allows, the
+/// worker decodes each into the buffers of a frame the cache let go of to
+/// keep one shown, whether the movie leaves its decode the time to spare or
+/// not. (Without threads there is no worker, and a played frame is decoded
+/// as a scrubbed one is.)
+///
+/// The cache is filled at a rate that leaves every decode the time, so that
+/// every frame left is kept. At the default rate, how full the first frames
+/// left it turned on how long the machine took to decode them: after a
+/// decode over half the frame interval, a plane is kept only in exchange,
+/// which a cache with room declines. On a loaded machine the cache could
+/// then fill in the frames counted, each plane kept leaving the worker a
+/// fresh buffer to decode into, as it should while the decode has the time.
+#[cfg(feature = "threads")]
+#[test]
+fn playing_through_the_read_ahead_allocates_nothing_frame_sized_once_the_cache_is_full() {
+    use fast_tiff_viewer::testing::plane_cache_stats;
+    use std::time::{Duration, Instant};
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let mut viewer = opened();
+    let full = KEPT_PLANES * PLANE_BYTES as u64;
+    viewer.set_memory_budget(full);
+    let mut renderer = Staging::new();
+    viewer.playback.set_fps(AT_LEISURE);
     viewer.playback.play();
     // Each frame is shown once the worker has the next one ready, so that it
     // is the read-ahead that is measured rather than the race between it and
@@ -292,8 +374,16 @@ fn playing_through_the_read_ahead_allocates_nothing_frame_sized() {
     for t in 0..3 {
         next(&mut viewer, &mut renderer, t);
     }
+    assert_eq!(kept_bytes(&viewer), full, "frames 1 and 2 kept");
+    let before = plane_cache_stats(&viewer).expect("open");
+    // Half the frames counted at leisure, half faster than any decode, when
+    // a plane is kept only in exchange for one let go of.
+    let faster = 3 + (TIMEPOINTS - 4) / 2;
     let n = frame_sized(|| {
         for t in 3..TIMEPOINTS - 1 {
+            if t == faster {
+                viewer.playback.set_fps(TOO_FAST);
+            }
             next(&mut viewer, &mut renderer, t);
         }
     });
@@ -303,6 +393,142 @@ fn playing_through_the_read_ahead_allocates_nothing_frame_sized() {
         "frame-sized allocations over {} frames",
         TIMEPOINTS - 4
     );
+    // Every plane shown kept, for one let go of: none declined.
+    let stats = plane_cache_stats(&viewer).expect("open");
+    let shown = ((TIMEPOINTS - 4) * CHANNELS) as u64;
+    assert_eq!(stats.kept - before.kept, shown, "{stats:?}");
+    assert_eq!(stats.evicted - before.evicted, shown, "{stats:?}");
+    assert_eq!(stats.declined, before.declined, "{stats:?}");
+    assert_eq!(kept_bytes(&viewer), full);
+}
+
+/// Playing the movie faster than it decodes, on the interface thread as the
+/// parallel decode the delay latched does it: no frame left is kept in the
+/// plane cache while its account has room, which would leave the next
+/// decode a fresh buffer to fault in, so after the first frame none
+/// allocates a buffer for a channel, as before there was a cache. At a rate
+/// that leaves the decode the time, the frames left are kept.
+#[test]
+fn playing_faster_than_it_decodes_allocates_nothing_frame_sized_with_room_in_the_cache() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let mut viewer = opened();
+    viewer.decode_mode = DecodeMode::Auto;
+    let mut renderer = Staging::new();
+    viewer.playback.set_fps(TOO_FAST);
+    viewer.playback.play();
+    let mut clock = 0.0;
+    viewer.tick_playback(clock);
+    for _ in 0..3 {
+        fall_behind(&mut viewer, &mut clock);
+    }
+    assert!(viewer.decodes_in_parallel(), "latched");
+    show(&mut viewer, &mut renderer, 0);
+    let n = frame_sized(|| {
+        for t in 1..TIMEPOINTS {
+            fall_behind(&mut viewer, &mut clock);
+            show(&mut viewer, &mut renderer, t);
+        }
+    });
+    assert_eq!(
+        n,
+        0,
+        "frame-sized allocations over {} frames",
+        TIMEPOINTS - 1
+    );
+    assert_eq!(kept_bytes(&viewer), 0, "nothing kept");
+
+    // At a frame in ten seconds, which leaves any decode the time.
+    viewer.playback.set_fps(AT_LEISURE);
+    show(&mut viewer, &mut renderer, 0);
+    show(&mut viewer, &mut renderer, 1);
+    assert_eq!(
+        kept_bytes(&viewer),
+        4 * PLANE_BYTES as u64,
+        "frames left kept"
+    );
+}
+
+/// The same through the read-ahead worker, which decodes ahead in the
+/// threaded regime whether or not playback keeps up: faster than it
+/// decodes, the planes of a frame shown go back to the worker's free list
+/// rather than to the plane cache, and after the first frames the worker
+/// decodes each into the buffers of one shown, allocating nothing
+/// frame-sized.
+#[cfg(feature = "threads")]
+#[test]
+fn playing_faster_than_the_read_ahead_decodes_allocates_nothing_frame_sized() {
+    use std::time::{Duration, Instant};
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let mut viewer = opened();
+    let mut renderer = Staging::new();
+    viewer.playback.set_fps(TOO_FAST);
+    viewer.playback.play();
+    let mut clock = 0.0;
+    viewer.tick_playback(clock);
+    let next = |viewer: &mut Viewer, renderer: &mut Staging, clock: &mut f64, t: usize| {
+        fall_behind(viewer, clock);
+        show(viewer, renderer, t);
+        let start = Instant::now();
+        while !fast_tiff_viewer::testing::read_ahead_ready(viewer) {
+            assert!(
+                start.elapsed() < Duration::from_secs(20),
+                "the read-ahead never answered for frame {}",
+                t + 1
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+    for t in 0..3 {
+        next(&mut viewer, &mut renderer, &mut clock, t);
+    }
+    let n = frame_sized(|| {
+        for t in 3..TIMEPOINTS - 1 {
+            next(&mut viewer, &mut renderer, &mut clock, t);
+        }
+    });
+    assert_eq!(
+        n,
+        0,
+        "frame-sized allocations over {} frames",
+        TIMEPOINTS - 4
+    );
+    assert_eq!(kept_bytes(&viewer), 0, "nothing kept");
+}
+
+/// A movie whose planes are borrowed from the file (uncompressed, in the
+/// host's byte order) keeps nothing in the plane cache, which asks the
+/// budget for nothing, and showing or playing it allocates nothing
+/// plane-sized: the zero-copy path is as it was.
+#[test]
+fn an_uncompressed_movie_keeps_no_plane_and_allocates_nothing_plane_sized() {
+    use fast_tiff_viewer::testing::plane_cache_stats;
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let mut viewer = Viewer::new();
+    viewer
+        .load_bytes(
+            stack(SIDE, SIDE, TIMEPOINTS, Compression::None),
+            "uncompressed.tif".into(),
+        )
+        .expect("the movie opens");
+    viewer.decode_mode = DecodeMode::Threaded;
+    let mut renderer = Staging::new();
+    let n = frame_sized(|| {
+        for t in (0..TIMEPOINTS).chain((0..TIMEPOINTS).rev()) {
+            show(&mut viewer, &mut renderer, t);
+        }
+        viewer.playback.play();
+        for t in 0..TIMEPOINTS {
+            show(&mut viewer, &mut renderer, t);
+        }
+    });
+    assert_eq!(n, 0, "plane-sized allocations");
+    assert!(
+        viewer.memory_budget().report().is_empty(),
+        "{:?}",
+        viewer.memory_budget()
+    );
+    let stats = plane_cache_stats(&viewer).expect("open");
+    assert_eq!(stats.kept, 0, "{stats:?}");
 }
 
 // ------------------------------------------------------------ batch readers
@@ -423,11 +649,13 @@ fn saving_allocates_nothing_frame_sized_after_the_first_batch() {
 /// a volume the VRAM limit would reduce beside them, whole in their place.
 /// Here the movie's volume (12 frames deep, 55 MiB with its mip chain) and
 /// its frame's two 2 MiB planes, on a device with 60 MiB for the process,
-/// 57 at the default limit. Nor are they held again once a frame moved on
-/// in the 3D view is decoded for its histograms. Where the volume fits
-/// beside them, as on a device with a GiB, the textures stay, with the frame
-/// in them, and so do the buffers, for scrubbing on in the 2D view without
-/// faulting their pages in again.
+/// 57 at the default limit. They are dropped, not handed to the plane
+/// cache, which holds nothing more for them. Nor are they held again once a
+/// frame moved on in the 3D view is decoded for its histograms: those
+/// planes go to the plane cache, for the way back to that timepoint. Where
+/// the volume fits beside them, as on a device with a GiB, the textures
+/// stay, with the frame in them, and so do the buffers, for scrubbing on in
+/// the 2D view without faulting their pages in again.
 #[test]
 fn the_3d_view_gives_back_the_decode_buffers_with_the_2d_textures() {
     use fast_tiff_viewer::scivis_render::pack::{TexelFormat, VolumeLayout};
@@ -451,6 +679,7 @@ fn the_3d_view_gives_back_the_decode_buffers_with_the_2d_textures() {
         if given_back {
             assert_eq!(renderer.ledger.used(Class::Frame2d), 0, "{what}");
             assert_eq!(inline_decode_bytes(&viewer), 0, "{what}");
+            assert_eq!(kept_bytes(&viewer), 0, "{what}: nor kept");
         } else {
             assert_eq!(renderer.ledger.used(Class::Frame2d), frame, "{what}");
             assert_eq!(inline_decode_bytes(&viewer), held, "{what}");
@@ -470,6 +699,8 @@ fn the_3d_view_gives_back_the_decode_buffers_with_the_2d_textures() {
         let after = inline_decode_bytes(&viewer);
         if given_back {
             assert_eq!(after, 0, "{what}: after a frame moved on in 3D");
+            let kept = kept_bytes(&viewer);
+            assert_eq!(kept, frame, "{what}: frame 1's planes kept");
         } else {
             assert_eq!(after, held, "{what}: after a frame moved on in 3D");
         }

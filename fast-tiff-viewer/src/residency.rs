@@ -48,10 +48,14 @@
 //! change asks of the renderer is answered without one, and tested so.
 
 use crate::display::{Display, Revision};
+use crate::planecache::{PlaneCache, PlaneKey};
+use crate::prefetch::{decode_having, ChannelBufs, ChannelJob, Have, Planes};
 use crate::roi::{Roi, VramShare};
 use crate::volume::{BuildKey, VolumeBuild, VolumeReduction};
 use crate::window::Overview;
+use fast_tiff_lib::TiffStack;
 use scivis_render::pack::PackedVolume;
+use scivis_render::MAX_CHANNELS;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
@@ -113,6 +117,18 @@ pub(crate) struct Residency {
     pub(crate) volume: VolumeResidency,
     /// What this view's frames are decoded into on the interface thread.
     pub(crate) decode: InlineDecode,
+    /// How long the last frame decoded for this view took to decode, on
+    /// this thread or by the read-ahead: what says whether a movie's decode
+    /// has the time to spare for a fresh buffer, as a plane kept leaves it
+    /// ([`Pace::keeping`](crate::planecache::Pace::keeping)). `None` before
+    /// one was timed, and always where there is no clock.
+    pub(crate) decode_took: Option<std::time::Duration>,
+    /// The planes of the frame after the one on screen, as the read-ahead
+    /// last asked for them, and whether they were all decoded already then
+    /// (in the plane cache or these buffers), so not read ahead: worked out
+    /// when the frame, or the channels read, move, and not at every sync
+    /// while a movie plays.
+    pub(crate) next_held: Option<(Vec<PlaneKey>, bool)>,
 }
 
 /// What the interface thread decodes the frame on screen into, kept from one
@@ -129,21 +145,124 @@ pub(crate) struct Residency {
 /// a big-endian, 32-bit or interleaved one is decoded into it like any other.
 ///
 /// The sync's decode and the histograms' decode of the channels switched off
-/// ([`histogram::complete`](crate::histogram::complete)) use all of it; a
-/// window built on this thread, when there is no window worker, uses the
-/// scratch, and gives it back afterwards, since a band's worth is not worth
-/// keeping for a frame nobody plays. One view's, like everything here, and
-/// gone with the residency when the document changes.
+/// ([`histogram::complete`](crate::histogram::complete)) use all of it,
+/// through [`read`](Self::read); a window built on this thread, when there
+/// is no window worker, uses the scratch, and gives it back afterwards, since
+/// a band's worth is not worth keeping for a frame nobody plays. One view's,
+/// like everything here, and gone with the residency when the document
+/// changes.
+///
+/// A plane decoded here stays in its buffer until the buffer is decoded into
+/// again, which is when its frame has been left, and it is then kept by the
+/// document's plane cache ([`crate::planecache`]) rather than overwritten:
+/// the buffer is the cache's, and the decode goes into whatever the cache
+/// gives back for it. While a movie's decode has no time to spare and the
+/// cache is not full
+/// ([`Keeping::InExchange`](crate::planecache::Keeping::InExchange)), it
+/// gives the plane back, and the buffer is decoded into again as before.
 #[derive(Default)]
 pub(crate) struct InlineDecode {
-    pub(crate) bufs: crate::prefetch::ChannelBufs,
+    pub(crate) bufs: ChannelBufs,
     pub(crate) scratch: crate::prefetch::ReadScratch,
+    /// The plane each channel's buffer holds, decoded here: `None` for a
+    /// buffer that holds none, or one a decode that failed may have half
+    /// written.
+    held: [Option<PlaneKey>; MAX_CHANNELS],
+    /// How many planes were decoded here: for the tests, which count what
+    /// the plane cache saves.
+    pub(crate) decoded: u64,
 }
 
 impl InlineDecode {
     /// Bytes its buffers hold, filled or not: what keeping them costs.
     pub(crate) fn held_bytes(&self) -> usize {
         self.bufs.held_bytes() + self.scratch.held_bytes()
+    }
+
+    /// Whether every one of `jobs`, whose planes `keys` names, is decoded in
+    /// these buffers already.
+    pub(crate) fn holds_all(&self, jobs: &[ChannelJob], keys: &[PlaneKey]) -> bool {
+        jobs.iter()
+            .zip(keys)
+            .all(|(job, key)| self.held.get(job.channel) == Some(&Some(*key)))
+    }
+
+    /// The planes of `jobs` of `tiff`, whose keys `keys` gives in the same
+    /// order: each from these buffers when one holds it already, from
+    /// `cache` when it has it, and otherwise read: borrowed from the file
+    /// where it holds the plane as it is, decoded into its channel's buffer
+    /// where it does not. A buffer decoded into holds a plane of a frame
+    /// left, which `cache` is given first.
+    pub(crate) fn read<'a>(
+        &mut self,
+        tiff: &'a TiffStack,
+        jobs: &[ChannelJob],
+        keys: &[PlaneKey],
+        cache: &PlaneCache,
+    ) -> anyhow::Result<Planes<'a>> {
+        let have: Vec<Have> = jobs
+            .iter()
+            .zip(keys)
+            .map(|(job, key)| {
+                if self.held.get(job.channel) == Some(&Some(*key)) {
+                    return Have::Held;
+                }
+                cache.get(key).map_or(Have::Nothing, Have::Kept)
+            })
+            .collect();
+        for (job, have) in jobs.iter().zip(&have) {
+            if matches!(have, Have::Nothing) {
+                self.leave(job.channel, cache);
+            }
+        }
+        let planes = decode_having(tiff, jobs, have, &mut self.bufs, &mut self.scratch)?;
+        for (i, (job, key)) in jobs.iter().zip(keys).enumerate() {
+            if planes.decoded(i) {
+                if let Some(held) = self.held.get_mut(job.channel) {
+                    *held = Some(*key);
+                }
+                self.decoded += 1;
+            }
+        }
+        Ok(planes)
+    }
+
+    /// The frame channel `channel`'s buffer holds a plane of has been left:
+    /// give the plane to `cache`, and decode the next one into what it gives
+    /// back. A buffer holding no plane is decoded into as it is.
+    fn leave(&mut self, channel: usize, cache: &PlaneCache) {
+        let Some(slot) = self.held.get_mut(channel) else {
+            return;
+        };
+        if let Some(key) = slot.take() {
+            let plane = self.bufs.take(channel);
+            if let Some(back) = cache.keep(key, plane) {
+                self.bufs.put(channel, back);
+            }
+        }
+    }
+
+    /// Let go of everything held: the buffers and scratch, for a view that
+    /// has given back the textures they fill, or for a 3D volume that the
+    /// RAM it is built in reduces. With `keep`, the planes decoded here go
+    /// to that cache as they would when their frame is left; without, they
+    /// are dropped with the buffers, and the RAM they held is free. The
+    /// count of planes decoded is kept.
+    pub(crate) fn give_up(&mut self, keep: Option<&PlaneCache>) {
+        if let Some(cache) = keep {
+            for (channel, slot) in self.held.iter_mut().enumerate() {
+                if let Some(key) = slot.take() {
+                    // What the cache gives back is not wanted: nothing is
+                    // decoded here until the textures are back.
+                    let _ = cache.keep(key, self.bufs.take(channel));
+                }
+            }
+        }
+        let decoded = self.decoded;
+        *self = InlineDecode {
+            decoded,
+            ..Default::default()
+        };
     }
 }
 
@@ -164,6 +283,8 @@ impl Default for Residency {
             pending_window: None,
             volume: VolumeResidency::default(),
             decode: InlineDecode::default(),
+            decode_took: None,
+            next_held: None,
         }
     }
 }

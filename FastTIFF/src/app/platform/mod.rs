@@ -341,13 +341,15 @@ const TOO_LARGE: &str =
 
 /// What the caches may hold on a desktop that does not say how much memory is
 /// free: the decoded bands' share and more, as they kept before there was a
-/// budget.
+/// budget. The decoded planes have what the bands' shares leave: 608 MiB.
 const UNKNOWN_MEMORY_BUDGET: u64 = 1 << 30;
 
 /// The least the caches may hold on the desktop, however little is free: the
 /// decoded bands' 384 MiB and the interface thread's 32 more, rounded up.
 /// Cut below that, the window being looked at no longer fits, and every pan
-/// across a frame too large for one texture decodes it all again.
+/// across a frame too large for one texture decodes it all again. The
+/// decoded planes take only what the bands' shares leave, 96 MiB here, so
+/// they never cut the bands.
 const LEAST_MEMORY_BUDGET: u64 = 512 << 20;
 
 /// What the caches may hold in a browser tab, whatever the machine has: a

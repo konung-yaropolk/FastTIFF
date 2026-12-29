@@ -66,8 +66,9 @@
 //! against, and what a caller without a renderer, and so without a sync, uses.
 
 use crate::document::Document;
-use crate::prefetch::{build_jobs, decode_jobs, Decoded, Samples};
-use crate::residency::{InlineDecode, Residency};
+use crate::planecache::PlaneKey;
+use crate::prefetch::{build_jobs, decode_jobs, ChannelBufs, Decoded, ReadScratch, Samples};
+use crate::residency::Residency;
 use crate::units::{SampleUnits, Window};
 use crate::window::Overview;
 use scivis_render::{Lut, MAX_CHANNELS};
@@ -563,13 +564,17 @@ pub(crate) fn complete(stack: &mut Document, residency: &mut Residency, start: b
     // a channel switched off keeps a buffer beside the shown ones', so
     // neither is resized for the other. And borrowed where the file holds a
     // plane as it is: an uncompressed plane is binned straight out of the
-    // mapping, with no copy.
-    let InlineDecode { bufs, scratch } = &mut residency.decode;
-    let binned = match decode_jobs(&stack.tiff, &jobs, None, bufs, scratch) {
+    // mapping, with no copy. A plane of a frame left and come back to is
+    // binned from the plane cache, with no decode.
+    let keys = PlaneKey::of_jobs(stack.display.revision().layout, &jobs);
+    let inline = &mut residency.decode;
+    let binned = match inline.read(&stack.tiff, &jobs, &keys, &stack.services.planes) {
         Ok(planes) => bin_shown(
             stack,
             &missing,
-            jobs.iter().map(|job| job.channel).zip(planes.views(bufs)),
+            jobs.iter()
+                .map(|job| job.channel)
+                .zip(planes.views(&inline.bufs)),
         ),
         // A frame that does not decode has nothing to show; the image is
         // reporting it already.
@@ -650,10 +655,8 @@ pub fn frame_histograms(stack: &Document) -> Vec<Histogram> {
     let jobs = build_jobs(stack, stack.frame(), &every);
     // A decode of its own, made for this call: it is not on any path that
     // runs every frame.
-    let InlineDecode {
-        mut bufs,
-        mut scratch,
-    } = InlineDecode::default();
+    let mut bufs = ChannelBufs::default();
+    let mut scratch = ReadScratch::default();
     let Ok(planes) = decode_jobs(&stack.tiff, &jobs, None, &mut bufs, &mut scratch) else {
         return Vec::new();
     };

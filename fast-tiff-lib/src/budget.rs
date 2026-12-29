@@ -41,6 +41,13 @@
 //! or not anything is charged to it, so an account is best opened when there
 //! is something to keep.
 //!
+//! An account opened with [`register_leftover`](MemoryBudget::register_leftover)
+//! takes only what the others leave: its limit is what is left of the total
+//! once their shares are counted, at most its own share, and it cuts nobody
+//! else's. It is for a cache that is cheap to do without beside the others,
+//! which should not cost them what they hold for its sake: the leftover
+//! accounts share the rest between them, in proportion where it is short.
+//!
 //! A limit moves when the total is set or another account comes or goes, and
 //! the account finds out when it next asks.
 //!
@@ -73,6 +80,9 @@ struct Line {
     name: &'static str,
     share: u64,
     used: u64,
+    /// Opened with [`MemoryBudget::register_leftover`]: of what the other
+    /// accounts' shares leave.
+    leftover: bool,
 }
 
 impl Books {
@@ -86,18 +96,26 @@ impl Books {
         line.expect("an account is in the books until it is dropped")
     }
 
-    /// What an account of `share` may hold, beside the others open.
-    fn limit(&self, share: u64) -> u64 {
+    /// What the account of `line` may hold, beside the others open: of the
+    /// total, or for a leftover account, of what the others' shares leave.
+    fn limit(&self, line: &Line) -> u64 {
         // In u128: the shares of a few accounts with no limit of their own do
         // not add up in a u64, nor do two figures of 4 GiB multiply in one.
-        let asked: u128 = self.open.iter().map(|l| u128::from(l.share)).sum();
+        let asked = |leftover: bool| -> u128 {
+            let open = self.open.iter().filter(|l| l.leftover == leftover);
+            open.map(|l| u128::from(l.share)).sum()
+        };
         let total = u128::from(self.total);
-        if asked <= total {
-            return share;
+        let (pool, asked) = match line.leftover {
+            false => (total, asked(false)),
+            true => (total.saturating_sub(asked(false)), asked(true)),
+        };
+        if asked <= pool {
+            return line.share;
         }
         // Rounded down, so the limits come to the total at most. No larger
-        // than `share`, so it fits.
-        (u128::from(share) * total / asked) as u64
+        // than the share, so it fits.
+        (u128::from(line.share) * pool / asked) as u64
     }
 }
 
@@ -128,6 +146,18 @@ impl MemoryBudget {
     /// `name` is for [`report`](Self::report); two accounts may have the same
     /// one.
     pub fn register(&self, name: &'static str, share: u64) -> Account {
+        self.open(name, share, false)
+    }
+
+    /// Open an account for something that has a use for up to `share` bytes
+    /// of what the accounts opened with [`register`](Self::register) leave:
+    /// its limit is the total less their shares, at most `share`, and it
+    /// cuts none of theirs. See the [module](self#shares-and-limits).
+    pub fn register_leftover(&self, name: &'static str, share: u64) -> Account {
+        self.open(name, share, true)
+    }
+
+    fn open(&self, name: &'static str, share: u64, leftover: bool) -> Account {
         let mut books = self.lock();
         let id = books.next_id;
         books.next_id += 1;
@@ -136,6 +166,7 @@ impl MemoryBudget {
             name,
             share,
             used: 0,
+            leftover,
         });
         drop(books);
         Account {
@@ -151,7 +182,7 @@ impl MemoryBudget {
         let open = books.open.iter();
         open.map(|l| AccountReport {
             name: l.name,
-            limit: books.limit(l.share),
+            limit: books.limit(l),
             used: l.used,
         })
         .collect()
@@ -228,14 +259,15 @@ impl Account {
     pub fn over_budget(&self) -> bool {
         let books = self.budget.lock();
         let line = books.line(self.id);
-        line.used > books.limit(line.share)
+        line.used > books.limit(line)
     }
 
     /// The bytes the account may hold: its share, or the part of it that is
-    /// left where the shares come to more than the total.
+    /// left where the shares come to more than the total (for a leftover
+    /// account, more than the others leave).
     pub fn limit(&self) -> u64 {
         let books = self.budget.lock();
-        books.limit(books.line(self.id).share)
+        books.limit(books.line(self.id))
     }
 
     /// The bytes charged and not released.
