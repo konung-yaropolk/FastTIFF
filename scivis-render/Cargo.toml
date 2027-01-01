@@ -64,7 +64,7 @@ bytemuck = { workspace = true, features = ["derive"], optional = true }
 # pass between them. `ash` only where wgpu builds that backend by default
 # (`wgpu-core-deps-windows-linux-android`): Apple platforms have none.
 [target.'cfg(windows)'.dependencies]
-windows = { version = "0.62", default-features = false, features = ["Win32_Graphics_Dxgi"], optional = true }
+windows = { version = "0.101", default-features = false, features = ["Win32_Graphics_Dxgi"], optional = true }
 
 [target.'cfg(any(windows, target_os = "linux", target_os = "android", target_os = "freebsd"))'.dependencies]
 ash = { version = "0.38", optional = true }
